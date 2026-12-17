@@ -172,8 +172,13 @@ class UnraidTemplateTests(unittest.TestCase):
         # A missing secret must fail with a clear message BEFORE the login step, never a vague login error.
         self.assertLess(text.index("Kontrollera att Docker Hub-nyckeln når fram"), text.index("docker/login-action"))
         self.assertIn("HUB_USER: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME || 'fb3rg' }}", text)
-        self.assertIn("SECRET_NAMES: ${{ toJSON(secrets) }}", text)
-        self.assertIn("HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}", text)
+        self.assertNotRegex(text, r"(?i)tojson\s*\(\s*(secrets|vars)\s*\)")
+        steps = workflow["jobs"]["publish"]["steps"]
+        check = next(s for s in steps if s.get("name") == "Kontrollera att Docker Hub-nyckeln når fram")
+        self.assertEqual(check["env"], {"HUB_TOKEN": "${{ secrets.DOCKERHUB_TOKEN }}"})
+        self.assertNotRegex(check["run"], r"(?i)(echo|printf)[^\n]*\$")
+        self.assertIn("::error::", check["run"])
+        self.assertIn("exit 1", check["run"])
         self.assertNotRegex(text, r"echo[^\n]*secrets\.")
         for action in re.findall(r"uses: ([^\s]+)", text):
             self.assertRegex(action, r"@v\d+$", action)

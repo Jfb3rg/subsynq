@@ -69,25 +69,13 @@ jobs:
       - name: Kontrollera att Docker Hub-nyckeln når fram
         env:
           HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          SECRET_NAMES: ${{ toJSON(secrets) }}
-          VARIABLE_NAMES: ${{ toJSON(vars) }}
         run: |
-          # Visar bara OM och hur långt värdet är, aldrig själva värdet.
-          echo "Användarnamn som används: $HUB_USER (${#HUB_USER} tecken)"
-          problem=""
           if [ -z "$HUB_TOKEN" ]; then
-            problem="DOCKERHUB_TOKEN saknas eller är tom."
-          else
-            echo "DOCKERHUB_TOKEN finns (${#HUB_TOKEN} tecken)"
-            case "$HUB_TOKEN" in *[[:space:]]*) problem="DOCKERHUB_TOKEN innehåller mellanslag eller radbrytning.";; esac
+            echo "::error::DOCKERHUB_TOKEN saknas eller är tom. Kontrollera inställningarna för GitHub Actions."
+            exit 1
           fi
-          case "$HUB_USER" in *[[:space:]]*) problem="$problem DOCKERHUB_USERNAME innehåller mellanslag.";; esac
-          if [ -n "$problem" ]; then
-            echo "::error::$problem Lägg in nyckeln som Repository secret under Settings > Secrets and variables > Actions (inte Variables, Dependabot eller Codespaces) och kör om."
-            echo "Hemligheter roboten kan se (bara namn):"
-            printf '%s' "$SECRET_NAMES" | jq -r 'keys[]' | sed 's/^/  - /'
-            echo "Variabler roboten kan se (bara namn):"
-            printf '%s' "$VARIABLE_NAMES" | jq -r 'keys[]' | sed 's/^/  - /'
+          if [[ "$HUB_TOKEN" =~ [[:space:]] || "$HUB_USER" =~ [[:space:]] ]]; then
+            echo "::error::Docker Hub-uppgifterna innehåller blanksteg eller radbrytningar."
             exit 1
           fi
 
