@@ -210,6 +210,11 @@ def cloud_optional_models():
     return names
 
 
+def configured_ollama_models():
+    """Local model names protected from removal, including optional and overridden roles."""
+    return {MODEL_NAME, REVIEW_MODEL_NAME, translation_model_name(), *cloud_optional_models()}
+
+
 def active_gemma_models():
     """(translation, review) as they really run: the rented server's models when there are any, else the home ones."""
     shown = getattr(MODEL_JOB, 'cloud_models', None)
@@ -819,7 +824,7 @@ def start_measurement(job, preference, use_gpu):
     MODEL_JOB.attempt = number
     MODEL_JOB.speed_tracker = (inference_speed.SpeedTracker(exclude_cold=True, shared_engine=device != 'cpu' or LLM_PARALLEL > 1)
                                if inference_speed.mode() != '0' else None)
-    performance.begin(CONFIG, DATABASE, job, number, '0.8.546', device)
+    performance.begin(CONFIG, DATABASE, job, number, '0.8.547', device)
 
 
 def select_job_hardware(job, preference):
@@ -9382,7 +9387,8 @@ def main():
     model_downloads = None
     if os.environ.get('SUBSYNQ_MODEL_AUTODOWNLOAD', '1') != '0':
         model_downloads = model_manager.build_manager(
-            log=lambda message: print(f'[modeller] {message}', flush=True), is_busy=any_job_active)
+            log=lambda message: print(f'[modeller] {message}', flush=True), is_busy=any_job_active,
+            active_ollama=configured_ollama_models())
         threading.Thread(target=model_downloads.run_forever, daemon=True).start()
     last_probe = time.monotonic()
     last_waiting_note = 0.0

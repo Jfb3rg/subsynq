@@ -41,7 +41,7 @@ import auth
 import subtitle_cleanup
 from subtitle_paths import subtitle_candidates, isolated as isolated_outputs
 
-VERSION = "0.8.546"
+VERSION = "0.8.547"
 CLEANUP_ROOTS = (Path("/movies"), Path("/tv"), Path("/extra"))
 # Vast.ai and Runpod.io can both rent a server running the whole AI chain
 # (ai/worker.py rent_cloud_chain() via cloud_gpu.py's provider facade). A saved
@@ -2068,24 +2068,36 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if self.path in ('/models/remove', '/models/update') and model_manager.read_only_models():
+            self.respond(403, 'text/plain', 'Modellerna är skrivskyddade.')
+            return
         if self.path == '/models/update':
             # Only a request: the worker checks for newer versions and, for the models you ticked,
             # downloads the new version and removes the old one once no subtitle job is running.
             keys = [key for key in form.get('key', []) if 0 < len(key) <= 300][:50]
             check = form.get('check', [''])[0] == '1'
-            if not keys and not check:
+            fetch = form.get('fetch', [''])[0]
+            if fetch:
+                status = models_card.load_status(CONFIG) or {}
+                allowed = {f"{m['kind']}|{m['name']}" for m in status.get('models', [])
+                           if m.get('inactive') and m.get('state') in ('pending', 'error')}
+                if keys or check or fetch not in allowed:
+                    self.respond(400, 'text/plain', 'Modellen kan inte hämtas separat.')
+                    return
+            if not keys and not check and not fetch:
                 self.respond(400, 'text/plain', 'Inget markerat.')
                 return
             try:
-                (CONFIG / 'models-update-request.json').write_text(
-                    json.dumps({'keys': keys, 'check': check,
-                                'requested_at': datetime.now(timezone.utc).isoformat()}), encoding='utf-8')
+                request = {'keys': keys, 'check': check, 'requested_at': datetime.now(timezone.utc).isoformat()}
+                if fetch:
+                    request['fetch'] = fetch
+                model_manager._write_json(CONFIG / model_manager.UPDATE_REQUEST_FILE, request)
             except OSError as error:
                 self.respond(503, 'text/plain', f'Begäran kunde inte sparas: {error}')
                 return
             logging.info('Modelluppdatering begärd: %d modeller, kontroll=%s', len(keys), check)
             self.send_response(303)
-            self.send_header('Location', '/settings/models?requested=' + ('update' if keys else 'check'))
+            self.send_header('Location', '/settings/models?requested=' + ('fetch' if fetch else 'update' if keys else 'check'))
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
@@ -2117,16 +2129,14 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.path == '/models/remove':
-            # Only asks the worker to remove old models; the worker re-checks that each one is
-            # no longer listed in models.json and was installed by SubSynq itself.
+            # The worker rechecks the installation ledger and active roles before removing anything.
             keys = [key for key in form.get('key', []) if 0 < len(key) <= 300][:50]
             if not keys:
                 self.respond(400, 'text/plain', 'Inga modeller är markerade.')
                 return
             try:
-                (CONFIG / 'models-remove-request.json').write_text(
-                    json.dumps({'keys': keys, 'requested_at': datetime.now(timezone.utc).isoformat()}),
-                    encoding='utf-8')
+                model_manager._write_json(CONFIG / model_manager.REMOVE_REQUEST_FILE,
+                                          {'keys': keys, 'requested_at': datetime.now(timezone.utc).isoformat()})
             except OSError as error:
                 self.respond(503, 'text/plain', f'Begäran kunde inte sparas: {error}')
                 return

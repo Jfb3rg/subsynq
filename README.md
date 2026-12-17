@@ -132,6 +132,12 @@ Whisper large-v2 är pausad från början.
 i samma vy. En paus tar inte bort några modellfiler. Under ett jobb kan du
 följa prestanda och se rapporterade avvikelser i ljudet när rapporter finns.
 
+För en inaktiv översättningsmodell som TranslateGemma kan du välja **Ta bort från disken**.
+Bekräfta borttagningen i dialogrutan. Modellen hämtas inte igen så länge den är inaktiv,
+om du inte själv väljer **Hämta till disken**. Båda åtgärderna bevarar ditt pausval.
+Om en aktiv uppgift behöver modellen skyddas den även när den är pausad.
+Ett skrivskyddat modellager tillåter inga ändringar av filerna.
+
 **Grundmodellerna laddas ner automatiskt** första gången workern startar (cirka 28 GB:
 Whisper och Qwen från Hugging Face, Gemma via Ollama). Det kräver internet och
 ledigt utrymme i `data/models`. Undertextjobb väntar tills grundmodellerna och de språk

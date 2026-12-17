@@ -6,6 +6,12 @@ De äldre posterna nedan beskriver läget vid respektive version. Senare
 rättelser gäller framför äldre slutsatser. Detta är inte en fullständig lista
 över varje version; mellanliggande ändringar finns i Git-historiken.
 
+## 0.8.547
+
+* Ta bort en inaktiv översättningsmodell från disken och hämta den igen med separata knappar. Pausvalet ligger kvar.
+* Undvik att automatiskt hämta en oanvänd kandidatmodell. Skydda aktiva modellroller och förklara när modellagret är skrivskyddat.
+* Visa TranslateGemma med ett neutralt namn och håll pausval åtskilda från språkpaketens aktivering.
+
 ## 0.8.546
 
 - Modellsidan grupperar modeller efter uppgift. Pausa och återuppta modeller och hantera språkpaketen i samma vy.

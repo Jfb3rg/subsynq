@@ -7,9 +7,11 @@ import json
 import os
 from datetime import datetime, timezone
 from html import escape
+import re
 from pathlib import Path
 
 from i18n import t
+from model_manager import read_only_models
 
 STALE_SECONDS = 15 * 60
 
@@ -44,7 +46,10 @@ def _age_seconds(status, now=None):
 
 
 def _state_text(model, lang):
-    if model.get("paused"):
+    if model.get("inactive") and model.get("state") in ("present", "pending"):
+        disk = t("models_on_disk" if model["state"] == "present" else "models_off_disk", lang)
+        return (t("models_state_paused", lang) + " · " if model.get("paused") else "") + disk
+    if model.get("paused") and not model.get("inactive"):
         return t("models_state_paused", lang)
     state = model.get("state")
     if state == "present":
@@ -97,7 +102,7 @@ def render_models_banner(status, lang="sv", now=None):
         f"<table><tbody>{''.join(rows)}</tbody></table>{notes}</div>")
 
 
-_REQUEST_NOTICE = {"pack": "models_pack_saved", "1": "models_remove_requested", "remove": "models_remove_requested",
+_REQUEST_NOTICE = {"fetch": "models_fetch_requested", "pack": "models_pack_saved", "1": "models_remove_requested", "remove": "models_remove_requested",
                    "update": "models_update_requested", "check": "models_check_requested"}
 
 
@@ -146,6 +151,10 @@ def _standard_group_heading(name):
 
 
 def _standard_function(model):
+    if model.get('inactive'):
+        return (6, 1, 'models_function_inactive')
+    if model.get('inactive') is False and model.get('id') in ('translategemma-candidate', 'translategemma-translation'):
+        return (3, 0, 'models_function_translate') if model.get('role') == 'translation' else (4, 3, 'models_function_candidate')
     if model.get('id') in _PIPELINE_FUNCTIONS:
         return _PIPELINE_FUNCTIONS[model['id']]
     return {'translation': (3, 0, 'models_function_translate'),
@@ -171,7 +180,7 @@ def _language_switch(model, token, lang):
     if not model.get("optional") or not model.get("language"):
         return ""
     token_field = f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
-    enabled = bool(model.get("enabled"))
+    enabled = bool(model.get("pack_enabled", model.get("enabled")))
     if enabled:
         button = f"<button type='submit' class='small-button'>{escape(t('models_pack_disable', lang))}</button>"
     else:
@@ -181,7 +190,7 @@ def _language_switch(model, token, lang):
     switch = ("<form action='/models/pack' method='post' style='display:inline'>" + token_field
               + f"<input type='hidden' name='language' value='{escape(str(model['language']), quote=True)}'>"
               f"<input type='hidden' name='enabled' value='{'0' if enabled else '1'}'>{button}</form>")
-    if enabled or model.get("state") != "present":
+    if enabled or model.get("state") != "present" or read_only_models():
         return switch
     confirm = escape(t("models_remove_confirm", lang), quote=True)
     return (switch + "<form action='/models/remove' method='post' style='display:inline'>" + token_field
@@ -190,11 +199,28 @@ def _language_switch(model, token, lang):
             f"{escape(t('models_pack_remove', lang))}</button></form>")
 
 
+def _storage_action(model, token, lang):
+    if not model.get("inactive") or read_only_models() or model.get("state") not in ("present", "pending", "error"):
+        return ""
+    remove = model["state"] == "present"
+    action, field = ("remove", "key") if remove else ("update", "fetch")
+    key = escape(model["kind"] + "|" + model["name"], quote=True)
+    label = t("models_pack_remove" if remove else "models_fetch", lang)
+    confirm = t("models_remove_confirm" if remove else "models_fetch_confirm", lang)
+    style = "danger small-button" if remove else "small-button"
+    return (f"<form action='/models/{action}' method='post' style='display:inline'>"
+            f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
+            f"<input type='hidden' name='{field}' value='{key}'>"
+            f"<button type='submit' class='{style}' onclick=\"return confirm('{escape(confirm, quote=True)}')\">"
+            f"{escape(label)}</button></form>")
+
+
 def _actions(model, token, lang):
-    return f"<div class='mactions'>{_pause_button(model, token, lang)}{_language_switch(model, token, lang)}</div>"
+    return f"<div class='mactions'>{_pause_button(model, token, lang)}{_language_switch(model, token, lang)}{_storage_action(model, token, lang)}</div>"
 
 
 def _row_state(model, lang):
+    """Report pause, installation and language-pack state independently."""
     if model.get("paused"):
         return _state_text(model, lang)
     if model.get("optional") and not model.get("enabled"):
@@ -294,6 +320,11 @@ def render_models_page(status, token, lang="sv", requested=""):
         return (f"<div class='card'>{heading}<p class='muted'>{escape(t('models_page_no_status', lang))}</p></div>")
     standard = os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard'
     models = list(status.get("models", [])) if standard else [m for m in status.get("models", []) if not m.get("optional")]
+    # Older saved catalogues may still contain the original experiment label.
+    models = [dict(m, label=t("models_translation_label", lang))
+              if m.get("id") == "translategemma-translation" and m.get("name") == "translategemma:12b"
+              and re.fullmatch(r"TranslateGemma 12B \(\w+\.\d+ översättning\)", str(m.get("label", "")))
+              else m for m in models]
     rows = _model_table_body(models, lang, standard, token)
     groups_html = render_model_groups(models, lang, standard, token)
     errors = "".join(f"<p class='error'>{escape(t('models_catalogue_error', lang).format(error=e))}</p>"
@@ -315,6 +346,8 @@ def render_models_page(status, token, lang="sv", requested=""):
         f"{rows}</table></div>")
 
     # --- newer versions
+    if read_only_models():
+        return listed + f"<p class='muted'>{escape(t('models_read_only', lang))}</p>"
     available = [m for m in models if m.get("update") == "available"]
     checked = status.get("update_checked_at") or ""
     token_field = f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"

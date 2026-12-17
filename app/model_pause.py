@@ -50,5 +50,10 @@ def overlay(status,config):
     models=[]
     for model in status.get('models',[]):
         value=selected.get(model['id'],model.get('paused',defaults.get(model['id'],False)))
-        models.append({**model,'paused':value,'enabled':False if value else (True if model['id'] in selected and not model.get('optional') else model.get('enabled',True))})
+        enabled = model.get('enabled', True)
+        if model.get('optional'):
+            model = {**model, 'pack_enabled': enabled}
+        elif model['id'] in selected and not model.get('inactive'):
+            enabled = True
+        models.append({**model, 'paused': value, 'enabled': enabled and not value})
     return {**status,'models':models}

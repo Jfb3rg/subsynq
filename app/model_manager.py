@@ -600,10 +600,23 @@ class OllamaBackend:
 
 # ----------------------------------------------------------------------- manager
 
+def read_only_models():
+    return os.environ.get("SUBSYNQ_MODEL_AUTODOWNLOAD") == "0"
+
+
+def ollama_tag(name):
+    """Ollama accepts an omitted :latest tag and the default registry/namespace."""
+    name = name.lower().removeprefix('registry.ollama.ai/').removeprefix('library/')
+    return name if ':' in name.rsplit('/', 1)[-1] else name + ':latest'
+
+
 class ModelManager:
     def __init__(self, catalogue_loader, backends, config_dir, models_dir, *, free_bytes=None,
-                 sleep=time.sleep, log=print, is_busy=None, now=time.time):
+                 sleep=time.sleep, log=print, is_busy=None, now=time.time, active_ollama=None):
         self.catalogue_loader = catalogue_loader
+        # The worker selects the roles at startup. Without its selection keep all models.
+        self.active_ollama = None if active_ollama is None else {ollama_tag(n) for n in active_ollama if n}
+        self._protected = set()
         self.backends = backends
         self.config_dir = Path(config_dir)
         self.status_path = self.config_dir / STATUS_FILE
@@ -637,8 +650,12 @@ class ModelManager:
         return self._ready
 
     def _is_wanted(self, spec):
-        """Every listed model except an optional language pack that is switched off."""
-        return not spec.optional or spec.id in self._enabled
+        return not self._inactive(spec) and (not spec.optional or spec.id in self._enabled)
+
+    def _inactive(self, spec):
+        # Pausing affects inference only. Storage is decided by the actual model roles.
+        return (spec.kind == "ollama" and not spec.optional and self.active_ollama is not None
+                and not self._catalogue_errors and ollama_tag(spec.name) not in self._protected)
 
     def _packs_stamp(self):
         try:
@@ -675,6 +692,14 @@ class ModelManager:
         self.specs = list(catalogue.specs)
         self._source = str(catalogue.source) if catalogue.source else ""
         self._catalogue_errors = list(catalogue.errors or [])
+        self._protected = set(self.active_ollama or ())
+        for spec in self.specs:
+            if spec.kind != "ollama":
+                continue
+            # Protect shared models and unknown custom roles even if the worker has
+            # not restarted since the catalogue changed.
+            if spec.role not in ("candidate", "alternative") or spec.optional:
+                self._protected.add(ollama_tag(spec.name))
         try:
             self._enabled = migrate_packs(self.config_dir, self.specs, set(self._ledger()))
         except OSError as error:
@@ -685,7 +710,7 @@ class ModelManager:
                 s.id: self._models.get(s.id, {}) | {
                     "id": s.id, "label": s.label, "used_by": s.used_by, "size_gb": s.size_gb,
                     "name": s.name, "kind": s.kind, "role": s.role, "optional": s.optional, "language": s.language,
-                    "extra": s.extra, "enabled": self._is_wanted(s)}
+                    "extra": s.extra, "enabled": self._is_wanted(s), "inactive": self._inactive(s)}
                 for s in self.specs}
             for model in self._models.values():
                 model.setdefault("update", "")          # "" | current | available | unknown
@@ -714,22 +739,31 @@ class ModelManager:
             except OSError as error:
                 self.log(f"Kunde inte spara listan över installerade modeller: {error}")
         wanted = {s.key for s in self.specs}
-        self._obsolete = [dict(entry, key=key) for key, entry in sorted(ledger.items()) if key not in wanted]
+        self._obsolete = [dict(entry, key=key) for key, entry in sorted(ledger.items())
+                          if key not in wanted and not self._protected_entry(entry)]
+
+    def _protected_entry(self, entry):
+        return entry.get("kind") == "ollama" and ollama_tag(entry["name"]) in self._protected
 
     def _process_removals(self):
         """Carry out a removal the user asked for on the Models page; never anything else."""
-        if not self.request_path.exists():
+        if read_only_models() or not self.request_path.exists():
+            return
+        if self.is_busy():
+            self._notice = "Borttagningen väntar tills pågående undertextjobb är klara."
             return
         request = _read_json(self.request_path, {})
         keys = request.get("keys", []) if isinstance(request, dict) else []
         ledger = self._ledger()
         wanted = {s.key for s in self.specs if self._is_wanted(s)}      # a switched-off language pack may be removed
         messages = []
-        for key in keys:
+        for key in dict.fromkeys(keys):
             entry = ledger.get(key)
             if entry is None:
                 messages.append(f"{key}: okänd modell, ingenting togs bort")
-            elif key in wanted:
+            elif (key in wanted or self._catalogue_errors
+                  or key != f"{entry.get('kind')}|{entry.get('name')}"
+                  or self._protected_entry(entry)):
                 messages.append(f"{entry.get('label', key)}: används fortfarande, ingenting togs bort")
             else:
                 spec = ModelSpec(entry.get("id", key), entry["kind"], entry["name"], entry.get("label", key),
@@ -737,6 +771,11 @@ class ModelManager:
                 try:
                     self.backends[spec.kind].remove(spec)
                     del ledger[key]
+                    # Do not let the pre-removal inventory reinsert the model in the ledger.
+                    for current in self.specs:
+                        if current.key == key:
+                            self._set(current, state="pending", percent=None, detail="",
+                                      installed="", latest="", update="")
                     messages.append(f"{spec.label}: borttagen")
                     self.log(f"Tog bort {spec.label} ({key})")
                 except Exception as error:  # noqa: BLE001 - report, keep the model in the list
@@ -775,11 +814,12 @@ class ModelManager:
 
     def _process_update_request(self):
         """Carry out a request from the Models page: check now, and/or update the chosen models."""
-        if not self.update_request_path.exists():
+        if read_only_models() or not self.update_request_path.exists():
             return
         request = _read_json(self.update_request_path, {})
         keys = request.get("keys", []) if isinstance(request, dict) else []
-        if keys and self.is_busy():
+        fetch = request.get("fetch") if isinstance(request, dict) else None
+        if (keys or fetch) and self.is_busy():
             self._notice = "Uppdateringen väntar tills pågående undertextjobb är klara"
             return                                   # keep the request; try again when idle
         try:
@@ -787,6 +827,14 @@ class ModelManager:
         except OSError as error:
             self.log(f"Kunde inte avsluta uppdateringsbegäran: {error}")
         messages = []
+        if fetch:
+            spec = next((s for s in self.specs if s.key == fetch and self._inactive(s)), None)
+            if not spec or self._models[spec.id]["state"] not in ("pending", "error"):
+                messages.append("Modellen kan inte hämtas separat.")
+            elif self._download_one(spec):
+                messages.append(f"{spec.label}: hämtad")
+            else:
+                messages.append(self._message)
         if isinstance(request, dict) and request.get("check"):
             self._check_updates()
             messages.append("Kontrollerade efter nya versioner")
@@ -983,11 +1031,11 @@ class ModelManager:
                 delay = min(delay * 2, RETRY_MAX)
 
 
-def build_manager(*, config_dir="/config", models_dir="/models", ollama_url=None, log=print, is_busy=None):
+def build_manager(*, config_dir="/config", models_dir="/models", ollama_url=None, log=print, is_busy=None, active_ollama=None):
     base = (ollama_url or os.environ.get("SUBSYNQ_TRANSLATE_URL", "http://translate-engine:11434/api/generate"))
     base = base.split("/api/")[0]
     hub_dir = Path(os.environ.get("HF_HOME", f"{models_dir}/huggingface")) / "hub"
     backends = {"faster-whisper": FasterWhisperBackend(models_dir), "hf": HubBackend(hub_dir),
                 "hf-files": FilesBackend(models_dir), "ollama": OllamaBackend(base), "bundled": BundledBackend()}
     return ModelManager(lambda: load_catalogue(catalogue_paths(config_dir)), backends, config_dir, models_dir,
-                        log=log, is_busy=is_busy)
+                        log=log, is_busy=is_busy, active_ollama=active_ollama)
