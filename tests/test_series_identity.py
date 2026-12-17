@@ -14,8 +14,8 @@ def episode(path, series="Animation", season_number=1, number=1):
 
 class SeriesIdentityTests(unittest.TestCase):
     def test_a_category_folder_above_the_series_is_not_the_series(self):
-        self.assertEqual(server.series_identity(episode("/tv/Animation/Gummi Bears/Season 1/a.mkv")), ("Gummi Bears", "Animation"))
-        self.assertEqual(server.series_identity(episode("/tv/Tv Shows/Grimm/Season 2/b.mkv", series="Tv Shows")), ("Grimm", "Tv Shows"))
+        self.assertEqual(server.series_identity(episode("/tv/Animation/Sample Series B/Season 1/a.mkv")), ("Sample Series B", "Animation"))
+        self.assertEqual(server.series_identity(episode("/tv/Tv Shows/Sample Series C/Season 2/b.mkv", series="Tv Shows")), ("Sample Series C", "Tv Shows"))
         self.assertEqual(server.series_identity(episode("/tv/A/B/Show/Säsong 3/c.mkv")), ("Show", "A / B"))
 
     def test_the_plain_layout_is_unchanged(self):
@@ -23,16 +23,16 @@ class SeriesIdentityTests(unittest.TestCase):
 
     def test_layouts_without_a_season_folder_or_outside_the_libraries_keep_what_the_scan_decided(self):
         self.assertEqual(server.series_identity(episode("/tv/Some Show/a.mkv", series="Some Show")), ("Some Show", ""))
-        self.assertEqual(server.series_identity(episode("/tv/Animation/Gummi Bears/a.mkv", series="Gummi Bears")), ("Gummi Bears", ""))
+        self.assertEqual(server.series_identity(episode("/tv/Animation/Sample Series B/a.mkv", series="Sample Series B")), ("Sample Series B", ""))
         self.assertEqual(server.series_identity(episode("/data/Animation/Show/Season 1/a.mkv", series="Fallback")), ("Fallback", ""))
         self.assertEqual(server.series_identity({"path": "/tv/x.mkv"}), ("", ""))
         self.assertEqual(server.series_identity({}), ("", ""))
 
     def test_an_episode_in_its_own_folder_inside_the_season_and_files_directly_in_the_series_folder(self):
-        self.assertEqual(server.series_identity(episode("/tv/Tv Shows/Brotherhood/Season 1/Brotherhood S01E02/e.mkv",
-                                                        series="Tv Shows")), ("Brotherhood", "Tv Shows"))
-        self.assertEqual(server.series_identity(episode("/tv/Tv Shows/The Big Bang Theory/Bonus S01E0 pilot.mkv",
-                                                        series="Tv Shows")), ("The Big Bang Theory", "Tv Shows"))
+        self.assertEqual(server.series_identity(episode("/tv/Tv Shows/Sample Series D/Season 1/Sample Series D S01E02/e.mkv",
+                                                        series="Tv Shows")), ("Sample Series D", "Tv Shows"))
+        self.assertEqual(server.series_identity(episode("/tv/Tv Shows/Sample Series E/Bonus S01E0 pilot.mkv",
+                                                        series="Tv Shows")), ("Sample Series E", "Tv Shows"))
         self.assertEqual(server.series_identity(episode("/tv/Tv Shows/Some Show/Extras/x.mkv", series="Tv Shows")),
                          ("Some Show", "Tv Shows"))
         self.assertEqual(server.series_identity(episode("/tv/Some Show/Extras/x.mkv", series="Some Show")), ("Some Show", ""))
@@ -44,23 +44,23 @@ class LibraryGroupingTests(unittest.TestCase):
         return server.render_library(items, "episode", token="", jobs={}, ignore_existing=False, lang="sv")
 
     def test_every_series_gets_its_own_heading_with_its_own_seasons_even_in_a_category_folder(self):
-        items = [episode("/tv/Animation/Gummi Bears/Season 1/Gummi Bears - S01E01.mkv"),
-                 episode("/tv/Animation/Gummi Bears/Season 2/Gummi Bears - S02E01.mkv", season_number=2),
-                 episode("/tv/Animation/Dororo (2019)/Season 1/Dororo - S01E01.mkv")]
+        items = [episode("/tv/Animation/Sample Series B/Season 1/Sample Series B - S01E01.mkv"),
+                 episode("/tv/Animation/Sample Series B/Season 2/Sample Series B - S02E01.mkv", season_number=2),
+                 episode("/tv/Animation/Sample Series A (2019)/Season 1/Sample Series A - S01E01.mkv")]
         html = self.render(items)
-        self.assertIn("<h3>Gummi Bears</h3>", html)
-        self.assertIn("<h3>Dororo (2019)</h3>", html)
+        self.assertIn("<h3>Sample Series B</h3>", html)
+        self.assertIn("<h3>Sample Series A (2019)</h3>", html)
         self.assertNotIn("<h3>Animation</h3>", html)
         self.assertIn("Animation · 2 säsonger", html)
         self.assertIn("Animation · 1 säsonger", html)
-        self.assertLess(html.index("<h3>Dororo (2019)</h3>"), html.index("<h3>Gummi Bears</h3>"))
+        self.assertLess(html.index("<h3>Sample Series A (2019)</h3>"), html.index("<h3>Sample Series B</h3>"))
 
     def test_the_same_series_name_in_two_categories_stays_two_groups(self):
-        items = [episode("/tv/Animation/Heroes/Season 1/a.mkv"), episode("/tv/Tv Shows/Heroes/Season 1/b.mkv", series="Tv Shows")]
+        items = [episode("/tv/Animation/Sample Series F/Season 1/a.mkv"), episode("/tv/Tv Shows/Sample Series F/Season 1/b.mkv", series="Tv Shows")]
         html = self.render(items)
-        self.assertEqual(html.count("<h3>Heroes</h3>"), 2)
-        self.assertIn("data-series='Animation / Heroes'", html)
-        self.assertIn("data-series='Tv Shows / Heroes'", html)
+        self.assertEqual(html.count("<h3>Sample Series F</h3>"), 2)
+        self.assertIn("data-series='Animation / Sample Series F'", html)
+        self.assertIn("data-series='Tv Shows / Sample Series F'", html)
 
     def test_a_plain_layout_renders_as_before(self):
         html = self.render([episode("/tv/My Show/Season 1/a.mkv", series="My Show")])
@@ -96,14 +96,14 @@ class LazySeriesTests(unittest.TestCase):
         self.assertEqual(html.count("bulk-check"), 10)
 
     def test_one_series_can_be_rendered_on_its_own(self):
-        items = self.big() + [episode("/tv/Animation/Heroes/Season 2/h.mkv", season_number=2)]
+        items = self.big() + [episode("/tv/Animation/Sample Series F/Season 2/h.mkv", season_number=2)]
         body = server.render_series_body(items, "Tv Shows / Show 03", token="tok", jobs={}, ignore_existing=False, lang="sv")
         self.assertEqual(body.count("bulk-check"), 30)
         self.assertIn("Säsong 1", body)
         self.assertNotIn("Show 04", body)
-        heroes = server.render_series_body(items, "Animation / Heroes", token="tok")
+        heroes = server.render_series_body(items, "Animation / Sample Series F", token="tok")
         self.assertIn("Säsong 2", heroes)
-        self.assertIsNone(server.render_series_body(items, "Heroes", token="tok"))
+        self.assertIsNone(server.render_series_body(items, "Sample Series F", token="tok"))
         self.assertIsNone(server.render_series_body(items, "Nope", token="tok"))
 
     def test_the_page_script_loads_a_series_when_it_opens_and_keeps_the_other_scripts_working(self):

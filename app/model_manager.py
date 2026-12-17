@@ -45,6 +45,8 @@ UPDATE_CHECK_SECONDS = 12 * 3600   # how often to look for newer versions of the
 OLLAMA_REGISTRY = "https://registry.ollama.ai"
 OLLAMA_MANIFEST_TYPE = "application/vnd.docker.distribution.manifest.v2+json"
 ROLE_ENVIRONMENT = {"translation": "SUBSYNQ_TRANSLATION_MODEL", "review": "SUBSYNQ_REVIEW_MODEL"}
+def required_language_models():
+    return frozenset()
 # Same file filter faster-whisper uses, so the progress total matches what is fetched.
 FASTER_WHISPER_PATTERNS = ["config.json", "preprocessor_config.json", "model.bin",
                            "tokenizer.json", "vocabulary.*"]
@@ -113,7 +115,7 @@ def parse_catalogue(data):
             raise CatalogueError(f'modell {number}: size_gb måste vara ett tal') from None
         specs.append(ModelSpec(entry["id"], entry["kind"], entry["name"].strip(), entry["label"], size,
                                str(entry.get("used_by", "")), str(entry.get("role", "")),
-                               entry.get("optional") is True, str(entry.get("language", "")),
+                               entry.get("optional") is True and entry["id"] not in required_language_models(), str(entry.get("language", "")),
                                _file_patterns(entry, number), entry.get("extra") is True))
     return specs
 
@@ -191,20 +193,55 @@ def _read_json(path, default):
 
 # ------------------------------------------------------------- optional language packs
 
+def _pack_file(config_dir):
+    data = _read_json(Path(config_dir) / PACKS_FILE, {})
+    data = data if isinstance(data, dict) else {}
+    enabled = {entry for entry in data.get("enabled", []) if isinstance(entry, str)} if isinstance(data.get("enabled"), list) else set()
+    known = {entry for entry in data.get("known", []) if isinstance(entry, str)} if isinstance(data.get("known"), list) else set()
+    return enabled, known
+
+
+def _save_packs(config_dir, enabled, known):
+    _write_json(Path(config_dir) / PACKS_FILE, {"enabled": sorted(enabled), "known": sorted(known | enabled)})
+
+
 def enabled_packs(config_dir="/config"):
     """Ids of the optional language packs the user has switched on (Settings > Models); none until then."""
-    data = _read_json(Path(config_dir) / PACKS_FILE, {})
-    ids = data.get("enabled", []) if isinstance(data, dict) else []
-    return {entry for entry in ids if isinstance(entry, str)}
+    return _pack_file(config_dir)[0] | set(required_language_models())
 
 
 def set_pack(config_dir, spec_id, enabled):
-    ids = enabled_packs(config_dir)
+    ids, known = _pack_file(config_dir)
     if enabled:
         ids.add(spec_id)
     else:
         ids.discard(spec_id)
-    _write_json(Path(config_dir) / PACKS_FILE, {"enabled": sorted(ids)})
+    _save_packs(config_dir, ids, known | {spec_id})
+
+
+def pack_codes(language_field):
+    return {code.strip() for code in str(language_field or "").split("/") if code.strip()}
+
+
+def set_language(config_dir, language, enabled, specs):
+    ids = {spec.id for spec in specs if spec.optional and language
+           and (spec.language == language or language in pack_codes(spec.language))}
+    if not ids:
+        raise ValueError(f"Okänt språkpaket: {language!r}")
+    current, known = _pack_file(config_dir)
+    current = (current | ids) if enabled else (current - ids)
+    _save_packs(config_dir, current, known | ids)
+
+
+def migrate_packs(config_dir, specs, installed_keys):
+    enabled, known = _pack_file(config_dir)
+    new = {spec.id for spec in specs if spec.optional and spec.id not in known}
+    if not new:
+        return enabled | set(required_language_models())
+    keep_on = {spec.id for spec in specs if spec.id in new and spec.key in installed_keys}
+    enabled |= keep_on
+    _save_packs(config_dir, enabled, known | new)
+    return enabled | set(required_language_models())
 
 
 # ---------------------------------------------------------------- disk helpers
@@ -627,7 +664,11 @@ class ModelManager:
         self.specs = list(catalogue.specs)
         self._source = str(catalogue.source) if catalogue.source else ""
         self._catalogue_errors = list(catalogue.errors or [])
-        self._enabled = enabled_packs(self.config_dir)
+        try:
+            self._enabled = migrate_packs(self.config_dir, self.specs, set(self._ledger()))
+        except OSError as error:
+            self.log(f"Kunde inte spara språkpaketen: {error}")
+            self._enabled = enabled_packs(self.config_dir)
         with self._lock:
             self._models = {
                 s.id: self._models.get(s.id, {}) | {

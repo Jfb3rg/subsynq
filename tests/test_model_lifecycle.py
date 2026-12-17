@@ -37,6 +37,30 @@ class ModelLifecycleTests(unittest.TestCase):
                                   'construct v2', 'read v2', 'unload v2', 'load v3',
                                   'read v3', 'unload v3'])
 
+    def test_local_specialist_reuses_only_the_current_model_with_matching_settings(self):
+        events = []
+        first = self.reading_model('first', events)
+        second = self.reading_model('second', events)
+        session = worker.SequentialASRModels(None)
+        with patch.object(worker, 'trim_cpu_allocator'), \
+                patch.object(worker, 'WhisperModel', side_effect=[first, second]) as constructor:
+            session.create_whisper('first', device='cpu', reuse=True).transcribe('one')
+            session.create_whisper('first', device='cpu', reuse=True).transcribe('two')
+            session.create_whisper('second', device='cpu', reuse=True).transcribe('three')
+            session.close()
+        self.assertEqual(constructor.call_count, 2)
+        self.assertEqual(events, ['read first', 'read first', 'unload first', 'read second', 'unload second'])
+
+    def test_failed_cleanup_preserves_the_original_asr_error(self):
+        session = Mock(active=None)
+        session.close.side_effect = RuntimeError('unload failed')
+        with patch.object(worker, 'ASR_JOB', SimpleNamespace()), \
+                patch.object(worker, 'SequentialASRModels', return_value=session), \
+                patch.object(worker, '_transcribe', side_effect=RuntimeError('connection lost')):
+            with self.assertRaisesRegex(RuntimeError, 'connection lost'):
+                worker.transcribe({}, 'clip', None)
+            self.assertIs(worker.ASR_JOB.pending, session)
+
     def test_filename_probe_switches_to_qwen_and_reloads_whisper_for_main_pass(self):
         events = []
         model = self.reading_model('v3', events)

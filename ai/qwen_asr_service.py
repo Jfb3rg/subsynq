@@ -5,6 +5,7 @@ idle period.  This keeps the service visible to SubSynq without permanently
 occupying the computer's RAM while no subtitle job is running.
 """
 import gc
+import hashlib
 import ctypes
 import json
 import os
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import torch
 from qwen_asr import Qwen3ASRModel, Qwen3ForcedAligner
@@ -50,6 +52,9 @@ if DTYPE_NAME not in DTYPES:
     raise ValueError(f"Unsupported dtype: {DTYPE_NAME}")
 
 model = None
+vad_model = None
+VAD_PATH = Path('/opt/silero-v6.jit')
+VAD_SHA256 = 'b178b4bc39467ecd5e9eb0bc6f2fcc291c1cc1cc55a68fea8c0c2c0d5fbbe66c'
 model_id = None
 last_used = 0.0
 loaded_since_start = False      # a model has been loaded by this process (then a hard unload restarts it)
@@ -65,9 +70,17 @@ def language_model(language):
     return ASR_MODEL, language or None
 
 
+def release_parakeet():
+    process = sys.modules.get('parakeet_process')
+    if process is not None:
+        process.release()
+
+
 def release_model():
-    global model, model_id
+    global model, model_id, vad_model
+    release_parakeet()
     model = None
+    vad_model = None
     model_id = None
     gc.collect()
     if torch.cuda.is_available():
@@ -76,6 +89,42 @@ def release_model():
         ctypes.CDLL('libc.so.6').malloc_trim(0)
     except (OSError, AttributeError):
         pass
+
+
+def silero_scores(active, audio):
+    state = torch.zeros((2, 1, 128), device=audio.device, dtype=torch.float32)
+    padded = torch.nn.functional.pad(audio.reshape(1, -1), (64, 0))
+    scores = []
+    with torch.inference_mode():
+        for start in range(0, audio.numel(), 512):
+            score, state = active(padded[:, start:start + 576], state)
+            scores.append(score)
+    return torch.cat(scores, 1).reshape(-1)
+
+
+def gpu_vad(payload):
+    global vad_model, loaded_since_start, last_used
+    if DEVICE != 'cuda':
+        raise RuntimeError('Silero VAD kräver CUDA; CPU-reserv är inte tillåten.')
+    # is_available() hides the driver error; init() reports it and is a no-op once initialized.
+    torch.cuda.init()
+    if not payload or len(payload) % 2048:
+        raise ValueError('Ogiltigt VAD-underlag.')
+    if vad_model is None:
+        if hashlib.sha256(VAD_PATH.read_bytes()).hexdigest() != VAD_SHA256:
+            raise RuntimeError('Fel kontrollsumma för Silero VAD.')
+        vad_model = torch.jit.load(str(VAD_PATH), map_location='cuda').eval()._model
+    if any(not value.is_cuda for value in (*vad_model.parameters(), *vad_model.buffers())):
+        raise RuntimeError('Silero VAD är inte helt laddad på CUDA.')
+    loaded_since_start = True
+    audio = torch.frombuffer(bytearray(payload), dtype=torch.float32).to('cuda')
+    if not torch.isfinite(audio).all():
+        raise ValueError('Ogiltigt VAD-underlag.')
+    scores = silero_scores(vad_model, audio)
+    if not scores.is_cuda:
+        raise RuntimeError('Silero VAD gav inget CUDA-resultat.')
+    last_used = time.monotonic()
+    return {'device': 'cuda', 'scores': scores.cpu().tolist()}
 
 
 def restart_process():
@@ -158,13 +207,18 @@ def item_value(item, name):
 
 
 def unload_when_idle():
-    global model
+    global last_used
     while True:
         time.sleep(30)
         with model_lock:
-            if model is not None and time.monotonic() - last_used >= IDLE_SECONDS:
+            if last_used and time.monotonic() - last_used >= IDLE_SECONDS:
                 print("Unloading idle Qwen models", flush=True)
                 release_model()
+                last_used = 0.0
+
+
+def align_text(handler):
+    return __import__('forced_alignment').handle(handler, globals())
 
 
 def result_payload(result):
@@ -184,20 +238,33 @@ def result_payload(result):
 
 
 def run_child(path, wav_path, language):
-    """Serve one /transcribe or /identify request in a fresh process; return the payload."""
+    meter = None
+    if os.environ.get("SUBSYNQ_QWEN_PERF") == "1":
+        try:
+            from parakeet_process import ServiceMeter
+            meter = ServiceMeter(path, wav_path, DEVICE)
+        except Exception:                   # an image without the measurement answers without it
+            meter = None
+    if path == '/specialist/parakeet-en-v2':
+        from parakeet_process import read
+        return read(wav_path, DEVICE, CHILD_TIMEOUT_SECONDS, release_model, **({"perf": meter} if meter else {}))
+    release_parakeet()
     handle, out_path = tempfile.mkstemp(suffix=".json")
     os.close(handle)
     command = [sys.executable, "-u", os.path.abspath(__file__), "--child", path, wav_path,
                language or "", out_path]
     try:
-        completed = subprocess.run(command, timeout=CHILD_TIMEOUT_SECONDS)
+        completed = subprocess.run(command, timeout=CHILD_TIMEOUT_SECONDS,
+                                   **(meter.child_options(out_path) if meter else {}))
+        if meter:
+            meter.child_exit()
         try:
             with open(out_path, encoding="utf-8") as saved:
                 data = json.load(saved)
         except (OSError, ValueError):
             data = None
         if completed.returncode == 0 and isinstance(data, dict) and data.get("status") == "ok":
-            return data
+            return meter.finish(data) if meter else data
         reason = data.get("error") if isinstance(data, dict) else None
         if not reason:
             reason = f"Qwen-processen avslutades utan svar (kod {completed.returncode}"
@@ -210,23 +277,41 @@ def run_child(path, wav_path, language):
             os.unlink(out_path)
         except OSError:
             pass
+        if meter:
+            meter.close()
 
 
 def child_main(arguments):
-    """Entry point of the per-request process: load, transcribe, write the payload, exit."""
     path, wav_path, language, out_path = arguments
+    meter = None
+    if os.environ.get("SUBSYNQ_QWEN_PERF_FILE"):
+        try:
+            from parakeet_process import ChildMeter
+            meter = ChildMeter(os.environ["SUBSYNQ_QWEN_PERF_FILE"])
+        except Exception:
+            meter = None
     try:
+        if path == '/languages':
+            from qwen_languages import run
+            return run(wav_path,out_path,language,load_model,DEVICE,ASR_MODEL)
         checkpoint, passed_language = language_model(language)
         stamped = path == "/transcribe" and checkpoint == ASR_MODEL
         active_model = load_model(with_alignment=stamped, **({'language': language} if checkpoint != ASR_MODEL else {}))
+        if meter:
+            meter.loaded(active_model, checkpoint == ASR_MODEL, stamped)
         result = active_model.transcribe(
             audio=wav_path, language=passed_language,
             return_time_stamps=stamped)[0]
+        if meter:
+            meter.mark("transcribe")
         data = result_payload(result)
         code = 0
     except Exception as error:
         print(f"Qwen transcription error: {error!r}", flush=True)
         data, code = {"status": "error", "error": str(error)[:1000]}, 1
+    finally:
+        if meter:
+            meter.write()
     with open(out_path, "w", encoding="utf-8") as saved:
         json.dump(data, saved, ensure_ascii=False)
     return code
@@ -256,6 +341,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         global last_used
         route, _, query = self.path.partition("?")
+        if route == '/vad':
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 64 * 1024 * 1024:
+                    raise ValueError('Ogiltigt VAD-underlag.')
+                with model_lock:
+                    answer = gpu_vad(self.rfile.read(length))
+                self.send_json(200, answer)
+            except Exception as error:
+                self.send_json(500, {'error': str(error)[:500]})
+            return
         if route == "/unload":
             with model_lock:
                 release_model()
@@ -264,7 +360,9 @@ class Handler(BaseHTTPRequestHandler):
             if hard:
                 restart_process()
             return
-        if self.path not in ("/transcribe", "/identify"):
+        if self.path == '/align':
+            return align_text(self)
+        if self.path not in ("/transcribe", "/identify", "/languages", "/specialist/parakeet-en-v2"):
             self.send_json(404, {"status": "not_found"})
             return
         try:
@@ -279,11 +377,7 @@ class Handler(BaseHTTPRequestHandler):
                 audio.write(payload)
                 audio.flush()
                 with model_lock:
-                    if SEQUENTIAL:
-                        # One short-lived process per request: when it exits ALL its memory goes
-                        # back to the machine. Freeing weights inside this long-lived process was
-                        # measured NOT to work (2.6 GiB stayed behind after one request, and the
-                        # next request hit the container limit), see STATUS.
+                    if SEQUENTIAL or self.path not in ('/transcribe','/identify'):
                         response = run_child(self.path, audio.name, language)
                     else:
                         checkpoint, passed_language = language_model(language)
@@ -294,7 +388,7 @@ class Handler(BaseHTTPRequestHandler):
                             return_time_stamps=stamped
                         )[0]
                         response = result_payload(result)
-                        last_used = time.monotonic()
+                    last_used = time.monotonic()
             self.send_json(200, response)
         except Exception as error:
             print(f"Qwen transcription error: {error!r}", flush=True)

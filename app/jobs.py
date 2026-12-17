@@ -1,11 +1,17 @@
 """Persistent subtitle job queue shared by the read-only web UI and AI worker."""
 import json
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from subtitle_paths import subtitle_candidates
 
 ACTIVE = ("queued", "transcribing", "translating", "verifying", "writing",
           "cancel_requested", "delete_queued", "deleting", "restart_queued", "restarting")
+
+CANCELLABLE_WAITING = ("queued", "restart_queued", "delete_queued")
+CANCELLABLE_RUNNING = ("transcribing", "translating", "verifying", "writing")
+CANCELLABLE = CANCELLABLE_WAITING + CANCELLABLE_RUNNING
 
 
 def now():
@@ -42,6 +48,8 @@ def initialize_jobs(database):
         # The audio track (ffprobe stream index) the user picked by hand; NULL = the worker chooses (English first).
         if "audio_track" not in existing:
             db.execute("ALTER TABLE subtitle_jobs ADD COLUMN audio_track INTEGER")
+        if 'execution_mode' not in existing:
+            db.execute('ALTER TABLE subtitle_jobs ADD COLUMN execution_mode TEXT')
         # Recreate it because SQLite cannot alter an index predicate in place.
         db.execute("DROP INDEX IF EXISTS one_active_subtitle_job")
         db.execute("""CREATE UNIQUE INDEX one_active_subtitle_job
@@ -54,12 +62,16 @@ def initialize_jobs(database):
 def enqueue_job(database, media_path, media_name, audio_track=None):
     """Queue a subtitle job. `audio_track` is the audio stream the user picked; None lets the worker choose."""
     stamp = now()
+    execution_mode = None
+    if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1':
+        from job_execution import load
+        execution_mode = load(database)
     try:
         with sqlite3.connect(database, timeout=5) as db:
             cursor = db.execute(
                 "INSERT INTO subtitle_jobs(media_path,media_name,status,progress,message,created_at,updated_at,"
-                "audio_track) VALUES (?,?, 'queued',0,'Väntar på AI-worker',?,?,?)",
-                (media_path, media_name, stamp, stamp, audio_track),
+                "audio_track,execution_mode) VALUES (?,?, 'queued',0,'Väntar på AI-worker',?,?,?,?)",
+                (media_path, media_name, stamp, stamp, audio_track, execution_mode),
             )
             return cursor.lastrowid
     except sqlite3.IntegrityError as error:
@@ -93,7 +105,7 @@ def delete_subtitle_now(database, media_path, media_name, subtitle_path, roots=M
     if not any(media.is_relative_to(root) for root in roots) or Path(media_path).is_symlink():
         raise ValueError('Borttagningen avvisades: videon ligger utanför de anslutna biblioteken.')
     requested = Path(subtitle_path or '')
-    if requested.resolve() not in {media.with_suffix('.ai.sv.srt'), media.with_suffix('.sv.ai.srt')}:
+    if requested.resolve() not in {p.resolve() for p in subtitle_candidates(media)}:
         raise ValueError('Borttagningen avvisades: filnamnet är inte en SubSynq-undertext.')
     if requested.is_symlink():
         raise ValueError('Borttagningen avvisades: symboliska länkar är inte tillåtna.')
@@ -121,6 +133,10 @@ def enqueue_restart(database, media_path, media_name, subtitle_path):
     """Delete the existing AI subtitle and immediately re-run the file, in one
     step -- used when the video itself changed under the same filename."""
     stamp = now()
+    execution_mode = None
+    if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1':
+        from job_execution import load
+        execution_mode = load(database)
     try:
         with sqlite3.connect(database, timeout=5) as db:
             # A re-run keeps the audio track the user picked for the earlier run of this file.
@@ -128,9 +144,9 @@ def enqueue_restart(database, media_path, media_name, subtitle_path):
                                  "ORDER BY id DESC LIMIT 1", (media_path,)).fetchone()
             cursor = db.execute(
                 "INSERT INTO subtitle_jobs(media_path,media_name,status,progress,message,output_path,created_at,"
-                "updated_at,audio_track) "
-                "VALUES (?,?, 'restart_queued',0,'Väntar på säker borttagning innan omkörning',?,?,?,?)",
-                (media_path, media_name, subtitle_path, stamp, stamp, earlier[0] if earlier else None),
+                "updated_at,audio_track,execution_mode) "
+                "VALUES (?,?, 'restart_queued',0,'Väntar på säker borttagning innan omkörning',?,?,?,?,?)",
+                (media_path, media_name, subtitle_path, stamp, stamp, earlier[0] if earlier else None, execution_mode),
             )
             return cursor.lastrowid
     except sqlite3.IntegrityError as error:
@@ -140,11 +156,12 @@ def enqueue_restart(database, media_path, media_name, subtitle_path):
 def request_cancel(database, job_id, media_path):
     stamp = now()
     with sqlite3.connect(database, timeout=5) as db:
+        db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT status FROM subtitle_jobs WHERE id=? AND media_path=?",
                          (job_id, media_path)).fetchone()
-        if not row or row[0] not in ('queued', 'transcribing', 'translating', 'verifying', 'writing'):
+        if not row or row[0] not in CANCELLABLE:
             raise ValueError('Jobbet arbetar inte längre och kan därför inte avbrytas.')
-        status = 'cancelled' if row[0] == 'queued' else 'cancel_requested'
+        status = 'cancelled' if row[0] in CANCELLABLE_WAITING else 'cancel_requested'
         message = ('Avbruten innan bearbetningen startade' if status == 'cancelled'
                    else 'Avbryter efter den pågående AI-delen · ingen SRT kommer att sparas')
         db.execute("UPDATE subtitle_jobs SET status=?,message=?,updated_at=? WHERE id=?",

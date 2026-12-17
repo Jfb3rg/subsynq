@@ -155,20 +155,32 @@ class TranslationPatchTests(unittest.TestCase):
 
 
 class ReviewMemoryTests(unittest.TestCase):
-    def test_cpu_review_releases_previous_blocks_without_skipping_any_cue(self):
+    def test_cpu_review_keeps_the_model_loaded_between_blocks_without_skipping_any_cue(self):
         rows = [{'id': i, 'start': i * 2, 'end': i * 2 + 1,
                  'source': 'Hello there.', 'sv': 'Hej där.'} for i in range(30)]
-        for device, expected_releases in [('cpu', 3), ('cloud-vast', 0), ('nvidia', 0)]:
+        for device in ('cpu', 'cloud-vast', 'nvidia'):
             with self.subTest(device=device), patch.object(worker, 'MODEL_JOB') as state, \
                     patch.object(worker, 'FOCUSED_REVIEW', False), \
                     patch.object(worker, 'release_language_model_before_asr') as release, \
                     patch.object(worker, 'call_ollama', return_value={'response': '{"flags":[]}'}) as model:
                 state.device = device
+                state.engine_slow = False
                 audit = []
                 worker.assess_translation_quality(rows, audit=audit)
-                self.assertEqual(release.call_count, expected_releases)
+                self.assertEqual(release.call_count, 0)
                 self.assertEqual(model.call_count, 4)
                 self.assertEqual({i for block in audit for i in block['ids']}, set(range(30)))
+
+    def test_an_engine_that_has_collapsed_is_unloaded_before_the_next_block(self):
+        rows = [{'id': i, 'start': i * 2, 'end': i * 2 + 1, 'source': 'Hello there.', 'sv': 'Hej där.'} for i in range(30)]
+        with patch.object(worker, 'MODEL_JOB') as state, patch.object(worker, 'FOCUSED_REVIEW', False), \
+                patch.object(worker, 'release_language_model_before_asr') as release, \
+                patch.object(worker, 'call_ollama', return_value={'response': '{"flags":[]}'}) as model:
+            state.device = 'cpu'
+            state.engine_slow = True
+            worker.assess_translation_quality(rows)
+            self.assertEqual(release.call_count, 1)
+            self.assertEqual(model.call_count, 4)
 
     def test_failed_release_stops_review_instead_of_loading_over_previous_weights(self):
         rows = [{'id': i, 'start': i * 2, 'end': i * 2 + 1,
@@ -177,10 +189,10 @@ class ReviewMemoryTests(unittest.TestCase):
                 patch.object(worker, 'release_language_model_before_asr', side_effect=RuntimeError('unload failed')), \
                 patch.object(worker, 'call_ollama', return_value={'response': '{"flags":[]}'}) as model:
             state.device = 'cpu'
+            state.engine_slow = True
             with self.assertRaisesRegex(RuntimeError, 'unload failed'):
                 worker.assess_translation_quality(rows)
         self.assertEqual(model.call_count, 1)
-
 
 if __name__ == '__main__':
     unittest.main()

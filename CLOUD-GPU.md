@@ -43,7 +43,7 @@ kosta separat. Kontrollera resurser och saldo hos leverantören efteråt.
 
 ## Data och anslutning
 
-De ljuddelar och den dialogtext som behövs skickas till den hyrda servern.
+Den dialogtext och det ljud som behövs skickas till den hyrda servern. Vid analys av ett helt ljudspår kan det innebära hela det valda ljudspåret.
 Behandla även filnamn och jobbmetadata som uppgifter som kan förekomma där.
 Välj lokal körning om materialet inte får lämna din värd.
 

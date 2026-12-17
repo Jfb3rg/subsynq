@@ -23,6 +23,18 @@ class JobTests(unittest.TestCase):
             self.assertEqual(latest_jobs(database)['/tv/show/S01E01.mkv']['status'],
                              'cancel_requested')
 
+    def test_waiting_restart_and_delete_can_be_cancelled_before_touching_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            database = root / 'test.db'
+            initialize_jobs(database)
+            subtitle = root / 'existing.srt'
+            subtitle.write_text('Existing subtitle')
+            for enqueue in (enqueue_restart, enqueue_delete):
+                job = enqueue(database, '/tv/test.mkv', 'test', str(subtitle))
+                self.assertEqual(request_cancel(database, job, '/tv/test.mkv'), 'cancelled')
+                self.assertEqual(subtitle.read_text(), 'Existing subtitle')
+
     def test_queue_is_persistent_and_rejects_duplicate_active_job(self):
         with tempfile.TemporaryDirectory() as folder:
             database = Path(folder) / 'test.db'

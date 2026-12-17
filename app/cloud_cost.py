@@ -1,6 +1,7 @@
 """Local, user-editable cloud GPU estimates; no provider billing or rentals."""
 import json
 import math
+import os
 import re
 from html import escape
 
@@ -93,6 +94,26 @@ def load_profile(raw):
         return dict(DEFAULT_PROFILE)
 
 
+def cloud_models_note(vram):
+    models = cloud_auto_models(vram)
+    who = 'översättaren och granskaren' if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1' else 'granskaren'
+    if not vram:
+        models_note = ''
+    elif models and models[1] == 'gemma4:31b':
+        models_note = (f'<p class="muted">Med inställningen auto (Moln: större modeller) får kortet ({vram:g} GB) {who} '
+                       'gemma4:31b. I mätprovet 2026-10-15 hittade den färre påhittade fel än gemma4:26b (24 GB-kort), men '
+                       'ingen granskare är felfri: en rad med otydligt tal kan fortfarande stoppa en fil.</p>')
+    elif models:
+        models_note = (f'<p class="muted">Med auto får kortet ({vram:g} GB) {who} {escape(models[1])}. I mätprovet '
+                       '2026-10-15 hittade den fler påhittade fel än gemma4:31b (som kort med minst 32 GB får). 24 GB-kort '
+                       'ska fungera: fynd som raden själv motsäger sätts åt sidan, men en enstaka falsk flagga kan '
+                       'fortfarande stoppa en fil.</p>')
+    else:
+        models_note = (f'<p class="muted">Kortet ({vram:g} GB) har för lite minne för de stora modellerna; med auto används '
+                       'de vanliga 12B-modellerna.</p>')
+    return models_note
+
+
 def render_cloud_cost(profile, token, saved=False):
     profile = load_profile(json.dumps(profile))
     legacy_currency = profile['currency'] != 'USD'
@@ -121,21 +142,7 @@ def render_cloud_cost(profile, token, saved=False):
                      ' plus lagring och eventuell dataöverföring.'))
     saved_notice = '<p class="success" role="status">✓ Kostnadsantaganden sparade.</p>' if saved else ''
     vram = profile['vram_gb']
-    models = cloud_auto_models(vram)
-    if not vram:
-        models_note = ''
-    elif models and models[1] == 'gemma4:31b':
-        models_note = (f'<p class="muted">Med inställningen auto (Moln: större modeller) får kortet ({vram:g} GB) granskaren '
-                       'gemma4:31b. I mätprovet 2026-10-15 hittade den färre påhittade fel än gemma4:26b (24 GB-kort), men '
-                       'ingen granskare är felfri: en rad med otydligt tal kan fortfarande stoppa en fil.</p>')
-    elif models:
-        models_note = (f'<p class="muted">Med auto får kortet ({vram:g} GB) granskaren {escape(models[1])}. I mätprovet '
-                       '2026-10-15 hittade den fler påhittade fel än gemma4:31b (som kort med minst 32 GB får). 24 GB-kort '
-                       'ska fungera: fynd som raden själv motsäger sätts åt sidan, men en enstaka falsk flagga kan '
-                       'fortfarande stoppa en fil.</p>')
-    else:
-        models_note = (f'<p class="muted">Kortet ({vram:g} GB) har för lite minne för de stora modellerna; med auto används '
-                       'de vanliga 12B-modellerna.</p>')
+    models_note = cloud_models_note(vram)
     country = profile['country']
     if country:
         machine = profile['machine_id']

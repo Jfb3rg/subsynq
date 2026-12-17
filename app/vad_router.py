@@ -2,6 +2,7 @@
 import dataclasses
 import json
 import math
+import urllib.error
 import urllib.request
 
 
@@ -21,8 +22,15 @@ def cloud_speech_timestamps(base, audio, options, *, expected_device=None, sampl
     try:
         with urllib.request.urlopen(request, timeout=900) as response:
             result = json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            detail = str(json.loads(error.read()).get('error') or '')
+        except Exception:
+            detail = ''
+        raise RuntimeError(f"Moln-VAD misslyckades; ingen lokal CPU-reserv används. (servern svarade {error.code}"
+                           + (f": {detail[:240]}" if detail else '') + ')') from error
     except Exception as error:
-        raise RuntimeError("Moln-VAD misslyckades; ingen lokal CPU-reserv används.") from error
+        raise RuntimeError(f"Moln-VAD misslyckades; ingen lokal CPU-reserv används. ({type(error).__name__}: {str(error)[:200]})") from error
     if (not isinstance(result, dict) or result.get('status') != 'ok'
             or result.get('device') not in ('cpu', 'cuda')
             or (expected_device and result.get('device') != expected_device)):

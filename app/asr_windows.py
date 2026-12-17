@@ -1711,7 +1711,7 @@ _STOCK_PHRASES = {
 _BOILERPLATE = ('한글자막', '자막 제공', '시청해 주셔서', '시청해주셔서', '구독과 좋아요', 'thanks for watching',
                 'thank you for watching', 'subtitles by', 'subtitled by', 'amara org', 'sous titrage', 'sous titres',
                 'ご視聴', '字幕', 'undertexter från', 'untertitel',
-                # the Nordic credits Whisper writes into music and silence ("Teksting av Nicolai Winther" in the test case, "Teksting av" in the test case)
+                'societe radio', 'société radio',
                 'teksting av', 'tekstet af', 'tekster af', 'textning av', 'undertextning', 'undertekster af')
 
 

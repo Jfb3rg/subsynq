@@ -1,11 +1,5 @@
-"""A cloud session: the user rents one server with the Start button, runs as many jobs as they like on it and ends it with Stop.
-
-Every ordinary cloud job rents a server and waits 10-20 minutes while about 20 GB of models are downloaded (traffic is billed: 0.8-1.2 USD a
-start). A session pays that once. The web page only writes a request; the worker rents, keeps and destroys the server (the same rental code
-as a job, ai/worker.py `run_cloud_session`). The server is destroyed when the user presses Stop, after IDLE_SECONDS with no job, after a
-technical fault in a job, and when the worker stops or restarts. The state lives in the `metadata` table so the web page and the worker share it.
-"""
 import json
+import os
 import sqlite3
 import time
 from html import escape
@@ -17,40 +11,76 @@ IDLE_SECONDS = 3600             # the user: "är den inaktiv i 1 timme så stän
 ACTIVE = ('starting', 'ready')
 
 
-def load(database):
-    """The session state: {'state': 'off' | 'starting' | 'ready' | 'failed', 'message', 'since', 'ready_at', 'last_activity', 'price', ...}."""
+def read_state(db):
+    row = db.execute('SELECT value FROM metadata WHERE key=?', (STATE_KEY,)).fetchone()
     try:
-        with sqlite3.connect(database, timeout=10) as db:
-            row = db.execute('SELECT value FROM metadata WHERE key=?', (STATE_KEY,)).fetchone()
         state = json.loads(row[0]) if row and row[0] else {}
-    except (sqlite3.Error, ValueError, TypeError):
+    except (ValueError, TypeError):
         state = {}
     return state if isinstance(state, dict) and state.get('state') else {'state': 'off'}
 
 
-def save(database, state):
+def load(database):
+    try:
+        with sqlite3.connect(database, timeout=10) as db:
+            return read_state(db)
+    except sqlite3.Error:
+        return {'state': 'off'}
+
+
+def active_gpu(state):
+    provider = state.get('provider')
+    if state.get('state') == 'ready' and not state.get('stop_requested') and provider in ('vast', 'runpod'):
+        return f'cloud-{provider}'
+    return None
+
+
+def starting_gpu(state):
+    return state.get('state') == 'starting' and not state.get('stop_requested')
+
+
+def write_state(db, state):
+    db.execute('INSERT OR REPLACE INTO metadata VALUES (?, ?)', (STATE_KEY, json.dumps(state, ensure_ascii=False)))
+
+
+def save(database, state, *, reset_cloud_default=False):
     with sqlite3.connect(database, timeout=10) as db:
-        db.execute('INSERT OR REPLACE INTO metadata VALUES (?, ?)', (STATE_KEY, json.dumps(state, ensure_ascii=False)))
+        db.execute('BEGIN IMMEDIATE')
+        if state['state'] in ACTIVE:
+            request_row = db.execute('SELECT value FROM metadata WHERE key=?', (REQUEST_KEY,)).fetchone()
+            if request_row and request_row[0] == 'stop':
+                state = {**state, 'stop_requested': True}
+        elif reset_cloud_default:
+            from job_execution import restore_local_default
+            restore_local_default(db)
+        write_state(db, state)
     return state
 
 
 def update(database, **fields):
-    state = load(database)
-    state.update(fields)
-    return save(database, state)
+    with sqlite3.connect(database, timeout=10) as db:
+        db.execute('BEGIN IMMEDIATE')
+        state = read_state(db)
+        state.update(fields)
+        write_state(db, state)
+    return state
 
 
-def request(database, action):
-    """The web page asks the worker to start or stop the session."""
+def request(database, action, *, reset_cloud_default=False):
     if action not in ('start', 'stop'):
         raise ValueError('Okänd begäran för molnsessionen.')
     with sqlite3.connect(database, timeout=10) as db:
+        db.execute('BEGIN IMMEDIATE')
+        state = read_state(db)
         db.execute('INSERT OR REPLACE INTO metadata VALUES (?, ?)', (REQUEST_KEY, action))
-    state = load(database)
-    if action == 'start' and state.get('state') not in ACTIVE:
-        save(database, {'state': 'starting', 'message': 'Väntar på att arbetaren tar emot startbegäran', 'since': time.time()})
-    elif action == 'stop' and state.get('state') in ACTIVE:
-        update(database, stop_requested=True)
+        if action == 'start' and state.get('state') not in ACTIVE:
+            write_state(db, {'state': 'starting', 'message': 'Väntar på att arbetaren tar emot startbegäran', 'since': time.time()})
+        elif action == 'stop':
+            if reset_cloud_default:
+                from job_execution import restore_local_default
+                restore_local_default(db)
+            if state.get('state') in ACTIVE:
+                write_state(db, {**state, 'stop_requested': True})
 
 
 def pending(database):
@@ -63,12 +93,12 @@ def pending(database):
 
 
 def take(database):
-    """The pending request (and removes it), or None."""
-    action = pending(database)
-    if action:
-        with sqlite3.connect(database, timeout=10) as db:
+    with sqlite3.connect(database, timeout=10) as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT value FROM metadata WHERE key=?', (REQUEST_KEY,)).fetchone()
+        if row:
             db.execute('DELETE FROM metadata WHERE key=?', (REQUEST_KEY,))
-    return action
+    return row[0] if row else None
 
 
 def idle_seconds(state, now=None):
@@ -79,10 +109,10 @@ def _clock(stamp):
     return time.strftime('%H:%M', time.localtime(stamp)) if stamp else ''
 
 
-def render(state, preference, token, now=None):
-    """The card on the overview and queue pages: the state, what it has cost so far and the Start or Stop button."""
+def render(state, preference, token, now=None, always_button=False):
     now = now or time.time()
     cloud = str(preference or '').startswith('cloud-')
+    dev1 = os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1'
     status = state.get('state', 'off')
     lines = []
     if status in ACTIVE and state.get('stop_requested'):
@@ -97,22 +127,29 @@ def render(state, preference, token, now=None):
             lines.append(f'Kostnad hittills ca {price * hours:.2f} USD ({price:.3f} USD/h, plus nedladdningen vid starten)')
         closes = float(state.get('last_activity') or state.get('ready_at') or now) + IDLE_SECONDS
         lines.append(f'Stängs automatiskt kl {_clock(closes)} om inget jobb körs innan dess (1 timme utan jobb)')
-        lines.append('Jobb du startar nu använder servern direkt, utan ny nedladdning.')
+        if not state.get('stop_requested') and (not dev1 or cloud or preference == 'auto'):
+            lines.append('Jobb du startar nu använder servern direkt, utan ny nedladdning.')
     elif status == 'starting':
         lines.append(f"Startar: {state.get('message') or 'hyr en server'}")
         lines.append('Modellerna laddas ner en gång (10–20 minuter). Du kan stoppa när som helst.')
+        if dev1 and preference == 'auto' and starting_gpu(state):
+            lines.append('Automatiska jobb väntar i kön tills moln-GPU:n är redo.')
     else:
         if state.get('message'):
             lines.append(str(state['message']))
         lines.append('Start hyr en molnserver och laddar ner modellerna en gång; den ligger kvar tills du trycker Stopp '
-                     'eller i 1 timme utan jobb.' if cloud else 'Välj Moln-GPU under Hårdvara för att kunna starta en molnsession.')
+                     'eller i 1 timme utan jobb.' if cloud or always_button else 'Välj Moln-GPU under Hårdvara för att kunna starta en molnsession.')
+        if always_button and not cloud and not dev1:
+            lines.append('Hårdvaran är inte satt till moln-GPU: Start sätter den till planens leverantör så att nya jobb körs på molnservern.')
+        if dev1:
+            lines.append('Automatiskt väntar när en molnsession startar, använder den när den är redo och växlar tillbaka till lokal GPU eller CPU vid stopp.')
     body = ''.join(f"<p class='muted' style='margin:4px 0'>{escape(line)}</p>" for line in lines)
     active = status in ACTIVE
     action, label = ('stop', 'Stoppa molnsession') if active else ('start', 'Starta molnsession')
     confirm = ('Stoppa molnsessionen och stäng servern?' if active
                else 'Hyr en molnserver nu? Den kostar per timme tills du trycker Stopp (eller 1 timme utan jobb).')
     button = ''
-    if active or cloud:
+    if active or cloud or always_button:
         button = (f"<form action='/cloud/session/{action}' method='post' onsubmit=\"return confirm('{escape(confirm, quote=True)}')\">"
                   f"<input type='hidden' name='token' value='{escape(token or '', quote=True)}'>"
                   f"<button type='submit' class='small-button{' danger' if active else ''}'>{escape(label)}</button></form>")

@@ -206,9 +206,11 @@ class WorkerReleaseTests(unittest.TestCase):
                 return b'{"whisper": "released", "qwen": "restarting"}'
         seen = []
         with patch.object(worker, 'TRANSLATE_URL', 'https://203.0.113.5:8443/tok/ollama/api/generate'), \
+                patch.object(worker, 'wait_for_cloud_qwen', return_value=True) as waited, \
                 patch.object(worker.urllib.request, 'urlopen', side_effect=lambda request, timeout: seen.append((request.full_url, request.get_method())) or Reply()):
             self.assertEqual(worker.release_cloud_gpu_memory(), {'whisper': 'released', 'qwen': 'restarting'})
         self.assertEqual(seen, [('https://203.0.113.5:8443/tok/release', 'POST')])
+        waited.assert_called_once_with('https://203.0.113.5:8443/tok')
 
     def test_a_server_that_cannot_release_never_fails_the_job(self):
         with patch.object(worker, 'TRANSLATE_URL', 'https://203.0.113.5:8443/tok/ollama/api/generate'), \

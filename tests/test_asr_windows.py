@@ -35,27 +35,27 @@ from asr_windows import (corroborate_rescue, correct_rescue_onset_drift,
 
 class AsrWindowTests(unittest.TestCase):
     def test_trim_duplicated_cue_boundary_removes_a_repeated_word_run(self):
-        # Real production cues from a rejected job: two adjacent Whisper
+        # Boundary example: two adjacent Whisper
         # window reads each caught the same seven words right at their
         # shared boundary, with zero gap between the cues.
         cues = [
             {'start': 250.76, 'end': 254.74,
-             'text': 'Dead, after staying like this for a long time, the only time he really left was to'},
+             'text': 'After a long time in the city, the only time he really left was to'},
             {'start': 254.74, 'end': 257.98,
-             'text': 'only time he really left was to go back to The Ones Who Live, which he spent'},
+             'text': 'only time he really left was to go back to the new town square, which he spent'},
         ]
         result = trim_duplicated_cue_boundary(cues)
         self.assertEqual(len(result), 2)
-        self.assertEqual(result[1]['text'], 'go back to The Ones Who Live, which he spent')
+        self.assertEqual(result[1]['text'], 'go back to the new town square, which he spent')
 
     def test_trim_duplicated_cue_boundary_drops_a_fully_duplicated_cue(self):
-        # Real production cues: the second cue is entirely a repeat of the
+        # Duplicate example: the second cue is entirely a repeat of the
         # first cue's own tail.
         cues = [
             {'start': 372.9, 'end': 375.37,
-             'text': "Going on right now about Rick's return to the Walking Dead"},
+             'text': "Going on right now about a trip to the coastal village"},
             {'start': 375.37, 'end': 376.39,
-             'text': "about Rick's return to the Walking Dead."},
+             'text': "about a trip to the coastal village."},
         ]
         result = trim_duplicated_cue_boundary(cues)
         self.assertEqual(len(result), 1)
@@ -1075,8 +1075,7 @@ class AsrWindowTests(unittest.TestCase):
         self.assertEqual(extend_rescue_prefix(base, rescue), base)
 
     def test_restores_precision_subject_confirmed_by_independent_pass(self):
-        # Real numbers from a production trace (Riley Mason Official Trailer,
-        # ~46.5s): the main pass dropped the subject "I"; the precision pass
+        # Regression case: the main pass dropped the subject "I"; the precision pass
         # heard the same sentence, with the same words after it, and high
         # confidence.
         base = [{'start': 46.99, 'end': 47.53, 'text': 'am Laurent.', 'confidence': .453}]
@@ -1134,8 +1133,7 @@ class AsrWindowTests(unittest.TestCase):
         self.assertEqual(result[0]['text'], 'paysans.')
 
     def test_v2_second_opinion_inserts_an_article_confirmed_by_v2(self):
-        # Real numbers from a production trace (Riley Mason Official
-        # Trailer): the main pass dropped "the"; the no-VAD rescue pass
+        # Regression case: the main pass dropped "the"; the no-VAD rescue pass
         # heard it, and an independent v2 reading confirms the same word
         # sequence around it before it is trusted.
         base = [{'start': 48.67, 'end': 50.85, 'text': "You're messenger to deliver Laurent.",
@@ -1160,8 +1158,7 @@ class AsrWindowTests(unittest.TestCase):
                 for text, start, end, probability in tokens]
 
     def test_rescue_resegmentation_merges_a_misplaced_word_boundary(self):
-        # Real numbers from a production trace (Harry Potter and the Deathly
-        # Hallows Part 2 trailer, ~95s): the main pass split one sentence at
+        # Regression case: the main pass split one sentence at
         # the wrong word, dropping its lead ("I never") and attaching its
         # last word ("you'll") to the next line instead. The no-VAD rescue
         # pass read the whole sentence correctly in one continuous reading.
@@ -1336,7 +1333,7 @@ class AsrWindowTests(unittest.TestCase):
         self.assertEqual(restore_precision_sentence_split(base, precision), base)
 
     def test_whispered_speech_is_recovered_in_a_long_silent_gap(self):
-        # Real numbers from a production trace (Harry Potter trailer): VAD
+        # Regression case: VAD
         # filtering skipped a whispered line entirely (no cue at all for
         # 0-27.6s). A no-VAD pass over the whole gap heard it clearly.
         base = [{'start': 34.12, 'end': 34.81, 'text': 'Join me.'}]
@@ -1403,8 +1400,7 @@ class AsrWindowTests(unittest.TestCase):
         self.assertEqual(plan_v2_word_check_windows(base, 120.0), [])
 
     def test_v2_substitution_swaps_the_one_mis_heard_word(self):
-        # Real numbers from a production trace (Riley Mason S.3, Italian
-        # trailer): large-v3's own reading was grammatically broken Italian
+        # Regression case: large-v3's own reading was grammatically broken Italian
         # ("sotto a sé"); an independent large-v2 reading of the same audio
         # heard "sotto assedio" ("under siege") with reasonable confidence,
         # and every other word in the sentence matches exactly.
@@ -1476,7 +1472,7 @@ class AsrWindowTests(unittest.TestCase):
         self.assertEqual(reconcile_v2_word_substitutions(base, v2_rows), base)
 
     def test_whispered_onset_snaps_to_a_low_threshold_vad_span(self):
-        # Real numbers from a production trace (Harry Potter trailer): the
+        # Regression case: the
         # no-VAD whispered-gap pass anchored "Harry, be safe, be strong."
         # at 5.96s, right where an unrelated title-card voice-over trails
         # off. A dedicated low-threshold VAD sweep (0.15, well below the

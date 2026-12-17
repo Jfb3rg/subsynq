@@ -116,6 +116,15 @@ class ExtraRoundTests(unittest.TestCase):
         self.assertEqual(saved['rows'][5]['sv'], NEW)
         self.assertIn('candidate_wording', [step['stage'] for step in saved['repair_steps']])
 
+    def test_the_rows_the_review_refused_are_handed_to_the_comparison_as_refused(self):
+        seen=[]
+        def spy(job,before,proposed,ids,**kw):
+            seen.append((set(ids),kw.get('refused')));return proposed
+        with patch.object(worker,'compare_repair_proposal',side_effect=spy):
+            error,saved,_=review(reply(NEW))
+        self.assertIsNone(error)
+        self.assertIn(({5},{5}),seen)
+
     def test_when_the_candidate_is_also_refused_the_file_is_still_refused(self):
         error, saved, _ = review(reply(OLD))
         self.assertIsNotNone(error)

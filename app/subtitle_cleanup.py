@@ -21,6 +21,7 @@ from urllib.parse import urlencode
 from i18n import STRINGS, t
 from subtitle_layout import needs_relayout, parse_srt, relayout_srt
 from library import SIDECAR_FLAGS, VIDEO_EXTENSIONS, _language_class
+from subtitle_paths import isolated, dev1_media_for_subtitle
 
 PAGE_SIZE = 200
 BATCH_ID = re.compile(r"\d{8}-\d{6}(?:-\d+)?")
@@ -123,6 +124,8 @@ def scan_srt(roots):
                 path = Path(directory, filename)
                 if path.is_symlink():
                     continue
+                if isolated() and dev1_media_for_subtitle(path) is None:
+                    continue
                 try:
                     info = path.stat()
                 except OSError:
@@ -131,7 +134,7 @@ def scan_srt(roots):
                     "path": str(path), "root": str(root), "rel": str(path.relative_to(root)),
                     "name": filename, "size": info.st_size, "mtime": info.st_mtime,
                     "kind": classify(filename), "lang": guess_language(filename),
-                    "orphan": not has_video_sibling(filename, files),
+                    "orphan": False if isolated() else not has_video_sibling(filename, files),
                     "problems": inspect_srt(path),
                     "rewrap": needs_rewrap(path) if is_subsynq_subtitle(filename) else False,
                     "dup_key": duplicate_key(filename, directory, files),
@@ -255,7 +258,11 @@ def mark_stale(items, jobs):
         if item["kind"] != "ai":
             continue
         stem = AI_NAME_SUFFIX.sub("", item["name"][:-len(".srt")])
-        job = by_stem.get(str(Path(item["path"]).parent / stem))
+        if isolated():
+            media = dev1_media_for_subtitle(item['path'])
+            job = jobs.get(str(media)) if media else None
+        else:
+            job = by_stem.get(str(Path(item["path"]).parent / stem))
         if (not job or job.get("status") != "completed"
                 or job.get("media_size_bytes") is None or job.get("media_mtime_ns") is None):
             continue
@@ -304,6 +311,8 @@ def checked_path(path, roots):
     candidate = Path(path)
     if candidate.suffix.lower() != ".srt" or candidate.is_symlink() or not candidate.is_file():
         raise ValueError("Inte en vanlig .srt-fil")
+    if isolated() and dev1_media_for_subtitle(candidate) is None:
+        raise ValueError('Dev.1 får endast hantera sina egna dev1-undertexter.')
     resolved = candidate.resolve()
     for root in roots:
         resolved_root = Path(root).resolve()
@@ -353,6 +362,8 @@ def written_by_subsynq(path):
     """SubSynq's ending AND the video it was written for right beside it: SubSynq writes <video name>.ai.sv.srt, so the name without the
     ending is the video's own name (Film.subgen.large-v3.ai.sv.srt has no video called Film.subgen.large-v3 beside it)."""
     path = Path(path)
+    if isolated():
+        return dev1_media_for_subtitle(path) is not None
     if not is_subsynq_subtitle(path.name):
         return False
     stem = _OWN_AI_NAME.sub("", path.name)
@@ -449,6 +460,8 @@ def restore_batch(batch_id, roots, trash_dir):
                 raise ValueError("Ogiltig sökväg i papperskorgen")
             if not any(original.resolve().is_relative_to(Path(root).resolve()) for root in roots):
                 raise ValueError("Ursprungsmappen ligger utanför mediamapparna")
+            if isolated() and dev1_media_for_subtitle(original) is None:
+                raise ValueError('Dev.1 får endast återställa sina egna dev1-undertexter.')
             if entry.get("rewrapped") and original.exists():
                 # The file there is the one rewrap_files wrote: put the original back only if nobody has changed it since.
                 if _sha(original.read_text(encoding="utf-8-sig")) != entry.get("written_sha"):

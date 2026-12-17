@@ -1,7 +1,6 @@
 """Rent a short-lived NVIDIA instance to run the same ASR HTTP service the
 local AMD card already exposes (ai/gpu_service.py), reusing worker.py's
-existing RemoteWhisperModel/GPU_ASR_URL contract unchanged. Only the small
-per-window audio clips ever cross the network -- never the source video.
+existing RemoteWhisperModel/GPU_ASR_URL contract unchanged. Audio transfers can include the entire selected track. The source video stays local.
 
 Real money: every function that creates or destroys a billable instance
 talks to Vast.ai's live API. Nothing here is called automatically; the
@@ -13,6 +12,8 @@ import base64
 import gzip
 import io
 import json
+import lzma
+import shlex
 import os
 import re
 import tarfile
@@ -129,7 +130,6 @@ track_whisperpy() {
   tstep 'pip: Whisper-miljö'
   python3 -m venv /root/whisper-venv
   pip_install /root/whisper-venv/bin/pip -c /root/constraints-worker.txt faster-whisper==1.2.1 av==18.1.0
-@VAD_INSTALL@
 }
 track_ollama() {
   tstep 'installerar Ollama'
@@ -160,6 +160,7 @@ track_whispermodels() {
 track_qwenmodels() {
   hf_get Qwen/Qwen3-ASR-1.7B
   hf_get Qwen/Qwen3-ForcedAligner-0.6B
+@SILERO_DOWNLOAD@
 }
 
 step 'pip: Hugging Face-klient'
@@ -331,6 +332,11 @@ CHAIN_DISK_GB = 80
 MAX_ONSTART_CHARS = 16000
 CPU_DISK_GB = CHAIN_DISK_GB
 CHAIN_DEVICES = ("cpu", "cuda")
+SILERO_URL = 'https://raw.githubusercontent.com/snakers4/silero-vad/v6.0/src/silero_vad/data/silero_vad.jit'
+SILERO_SHA256 = 'b178b4bc39467ecd5e9eb0bc6f2fcc291c1cc1cc55a68fea8c0c2c0d5fbbe66c'
+BUNDLE_UNPACK = '''import base64,io,tarfile
+tarfile.open(fileobj=io.BytesIO(base64.b85decode(open("b").read().strip()))).extractall(filter="data")
+'''
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}")
 _SAFE_MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,80}")
 
@@ -346,12 +352,68 @@ def compact_shell(text):
 # boot script stood 75 characters under MAX_ONSTART_CHARS after NB-Whisper joined the gateway's allowed models (0.8.318).
 
 
-def compact_python(source):
-    """Same program without comments and docstrings, to fit Vast.ai's boot-script limit.
+def _rename_local_variables(tree):
+    # Alpha-rename only unambiguous function locals. Parameter/global names,
+    # nested scopes and introspective functions retain their original API.
+    import copy
+    import string
+    class Rename(ast.NodeTransformer):
+        def __init__(self, names):self.names = names
+        def visit_Name(self, item):
+            item.id = self.names.get(item.id, item.id)
+            return item
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        body = ast.Module(body=node.body, type_ignores=[])
+        nodes = list(ast.walk(body))
+        if any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)) for n in nodes):
+            continue
+        if any(isinstance(n, ast.Name) and n.id in ('locals', 'globals', 'eval', 'exec', 'vars', 'dir') for n in nodes):
+            continue
+        reserved = {n.id for n in nodes if isinstance(n, ast.Name)} | {a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg)}
+        excluded = {a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg)}
+        excluded |= {name for n in nodes if isinstance(n, (ast.Global, ast.Nonlocal)) for name in n.names}
+        excluded |= {n.name for n in nodes if isinstance(n, ast.ExceptHandler) and n.name}
+        excluded |= {a.asname or a.name.split('.')[0] for n in nodes
+                     if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+        for comp in (n for n in nodes if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp))):
+            excluded |= {n.id for n in ast.walk(comp) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        assigned = sorted({n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}-excluded)
+        reserved |= excluded
+        available = iter(n for n in string.ascii_letters if n not in reserved)
+        mapping = {}
+        for name in sorted(assigned, key=lambda s: (-sum(isinstance(n, ast.Name) and n.id == s for n in nodes)*(len(s)-1), s)):
+            short = next(available, None)
+            if short is None:break
+            if len(name) > len(short):mapping[name] = short
+        shortened = Rename(mapping).visit(copy.deepcopy(body))
+        restored = Rename({v:k for k,v in mapping.items()}).visit(copy.deepcopy(shortened))
+        if ast.dump(restored) != ast.dump(body):
+            raise ValueError('Kompakteringen kunde inte verifieras.')
+        node.body = shortened.body
+    comp_types = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+    for comp in ast.walk(tree):
+        if not isinstance(comp, comp_types):continue
+        nested = [n for n in ast.walk(comp) if n is not comp]
+        if any(isinstance(n, (*comp_types, ast.Lambda, ast.NamedExpr)) for n in nested):continue
+        if any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+               and n.func.id in ('locals', 'globals', 'eval', 'exec', 'vars', 'dir') for n in nested):continue
+        bound = {n.id for g in comp.generators for n in ast.walk(g.target) if isinstance(n, ast.Name)}
+        if any(isinstance(n, ast.Name) and n.id in bound for g in comp.generators for n in ast.walk(g.iter)):continue
+        reserved = {n.id for n in ast.walk(comp) if isinstance(n, ast.Name)}
+        available = iter(n for n in string.ascii_letters if n not in reserved)
+        mapping = {}
+        for name in sorted(bound):
+            short = next(available, None)
+            if short and len(name)>1:mapping[name] = short
+        shortened = Rename(mapping).visit(copy.deepcopy(comp))
+        restored = Rename({v:k for k,v in mapping.items()}).visit(copy.deepcopy(shortened))
+        if ast.dump(restored) != ast.dump(comp):raise ValueError('Kompakteringen kunde inte verifieras.')
+        comp.__dict__.update(shortened.__dict__)
 
-    Only the copy sent to the rented server is compacted; the files in the repository are
-    untouched. ast.unparse keeps the behaviour (it is what the interpreter would run), but
-    line numbers in a server traceback no longer match the repository file."""
+
+def compact_python(source, *, rename_locals=False):
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -359,6 +421,8 @@ def compact_python(source):
             if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
                     and isinstance(body[0].value.value, str)):
                 node.body = body[1:] or [ast.Pass()]
+    if rename_locals:
+        _rename_local_variables(tree)
     text = ast.unparse(tree) + "\n"
     # One space per indentation level instead of four: the same program (checked below), about 290 fewer characters in the boot script.
     narrow = "\n".join(" " * ((len(line) - len(line.lstrip(" "))) // 4) + line.lstrip(" ") for line in text.split("\n"))
@@ -386,7 +450,7 @@ def require_prepared_image():
 def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_key,
                                gateway_source, qwen_source,
                                qwen_constraints, whisper_constraints, prepared=False,
-                               model_aliases=None, min_vram_gib=None, optional_models=()):
+                               model_aliases=None, min_vram_gib=None, optional_models=(), specialist_runtime=False):
     """Boot script for a rental running the whole AI chain on `device`
     ("cpu" or "cuda").
 
@@ -422,17 +486,28 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
             raise ValueError(f"Ogiltigt modellnamn för Ollama: {name!r}")
         if name not in models and name not in optional:
             optional.append(name)
+    runtime_sha = None
+    if specialist_runtime:
+        import cloud_runtime
+        runtime = cloud_runtime.package(qwen_source)
+        runtime_sha = runtime['sha256']
+        qwen_source = runtime['qwen_source']
+        marker = '\nif __name__ == "__main__":'
+        if gateway_source.count(marker) != 1:
+            raise ValueError('Molntjänstens verifierade startpunkt saknas.')
+        gateway_source = gateway_source.replace(marker, '\n'+runtime['gateway_hook']+
+                           '\ninstall_runtime_gateway(globals())\n'+marker, 1)
     gpu = device == "cuda"
     if gpu:
         # The shared pin file names the CPU-only torch wheel; the CUDA wheel is
         # the same release with a different local version.
         if "torch==2.9.1+cpu" not in qwen_constraints:
             raise ValueError("Qwen-beroendena saknar den förväntade torch-versionen.")
-        qwen_constraints = qwen_constraints.replace("torch==2.9.1+cpu", "torch==2.9.1")
+        qwen_constraints = qwen_constraints.replace("torch==2.9.1+cpu", "torch==2.9.1+cu128")
     pulls = "\n".join(f"ollama pull {name}" for name in models)
     files = {
-        "/root/cloud_cpu_service.py": compact_python(gateway_source),
-        "/root/qwen_asr_service.py": compact_python(qwen_source),
+        "/root/cloud_cpu_service.py": compact_python(gateway_source, rename_locals=True),
+        "/root/qwen_asr_service.py": compact_python(qwen_source, rename_locals=True),
         "/root/constraints-qwen.txt": compact_shell(qwen_constraints),
         # Compression runs only in the home worker, never on the rental.
         "/root/constraints-worker.txt": compact_shell('\n'.join(
@@ -444,10 +519,14 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
     # memory there; the one-process-per-request mode exists for the shared home server).
     qwen_env = ("SUBSYNQ_QWEN_DEVICE=cuda SUBSYNQ_QWEN_DTYPE=float16 SUBSYNQ_QWEN_SEQUENTIAL=0" if gpu
                 else "SUBSYNQ_QWEN_DEVICE=cpu SUBSYNQ_QWEN_DTYPE=float32 SUBSYNQ_QWEN_SEQUENTIAL=0")
+    if specialist_runtime:
+        qwen_env += " SUBSYNQ_QWEN_CHILD_TIMEOUT=420"
     gateway_env = (f"SUBSYNQ_CLOUD_TOKEN={token} SUBSYNQ_CLOUD_PORT={SERVICE_PORT} "
                    f"SUBSYNQ_CLOUD_DEVICE={device} "
                    "SUBSYNQ_CLOUD_TLS_CERT=/root/server.pem SUBSYNQ_CLOUD_TLS_KEY=/root/server.pem "
                    f"SUBSYNQ_CLOUD_OLLAMA_MODELS={','.join(models)}")
+    if runtime_sha:
+        gateway_env += f' SUBSYNQ_CLOUD_RUNTIME_SHA256={runtime_sha}'
     # The worker keeps asking for its usual model names; the rented server answers with the (larger) ones it pulled.
     aliases = []
     for local, remote in (model_aliases or {}).items():
@@ -469,15 +548,32 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
     #   models    Whisper v3/v2 and Qwen ASR/aligner from Hugging Face (so Qwen no longer
     #             downloads inside its first request)
     # Each track keeps its own /root/step.<track> and /root/failed.<track>; /health shows all.
-    vad_install = ("  /root/whisper-venv/bin/pip uninstall -y onnxruntime\n"
-                   "  pip_install /root/whisper-venv/bin/pip onnxruntime-gpu==1.30.0") if gpu else ""
-    bootstrap = BOOTSTRAP_TEMPLATE.replace("@VAD_INSTALL@", vad_install).replace("@TORCH_INDEX@", torch_index).replace(
+    silero_download = (f"  tstep 'hämtar Silero VAD v6'\n"
+                       f"  curl -fLsS --retry 3 --max-time 120 {SILERO_URL} -o /opt/silero-v6.jit\n"
+                       f"  echo '{SILERO_SHA256}  /opt/silero-v6.jit' | sha256sum -c -") if gpu else ""
+    bootstrap = BOOTSTRAP_TEMPLATE.replace("@SILERO_DOWNLOAD@", silero_download).replace("@TORCH_INDEX@", torch_index).replace(
         "@PULLS@", pulls).replace("@OPTIONAL_PULLS@", "".join(
             f"nohup ollama pull {name} > /root/pull-{number}.log 2>&1 &\n" for number, name in enumerate(optional))).replace(
         "@GATEWAY_ENV@", gateway_env).replace(
         "@QWEN_ENV@", qwen_env).replace("@PIP_INSTALL@", CHAIN_PIP_INSTALL_SCRIPT).replace(
             "@OLLAMA_INSTALL@", CHAIN_OLLAMA_INSTALL_SCRIPT).replace("@PARALLEL@", str(llm_parallel()))
+    if specialist_runtime:
+        if not gpu or prepared:
+            raise ValueError('Specialistruntime kräver en vanlig CUDA-molnprofil.')
+        bootstrap = bootstrap.replace('python3-pip python3-venv pciutils', 'python3-pip python3-venv pciutils ffmpeg')
+        bootstrap = bootstrap.replace('qwen-asr==0.0.6\n}',
+            "qwen-asr==0.0.6\n"
+            "  tstep 'pip: Parakeet'\n"
+            "  pip_install /root/qwen-venv/bin/pip --no-deps torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cu128\n"
+            "  pip_install /root/qwen-venv/bin/pip 'nemo_toolkit[asr]==2.7.0' peft==0.17.1 funasr==1.4.27\n"
+            "  tstep 'pip: MRX CUDA'\n"
+            "  pip_install /root/qwen-venv/bin/pip onnxruntime-gpu==1.26.0\n}")
     bootstrap = compact_shell(bootstrap)
+    if gpu:
+        # Apply to every Qwen/specialist install, including dependencies added after Qwen.
+        bootstrap = bootstrap.replace('track_qwenpy() {\n',
+            "track_qwenpy() {\n  export PIP_CONSTRAINT=/root/cuda\n"
+            "  printf 'torch==2.9.1+cu128\\ntorchaudio==2.9.1+cu128\\n' > $PIP_CONSTRAINT\n")
     if prepared:
         bootstrap = (
             "set -e -o pipefail\n"
@@ -500,34 +596,35 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
             "nohup python -u /root/cloud_cpu_service.py > /root/gateway.log 2>&1 &\n"
         )
     files["/root/bootstrap.sh"] = bootstrap
-    # Vast.ai rejects a boot script over 16 384 characters, so the files (and
-    # the bootstrap script itself) are sent as one gzip'd tar, base64-encoded,
-    # and unpacked on the server.
-    archive = io.BytesIO()
-    with tarfile.open(fileobj=archive, mode="w:gz", compresslevel=9) as bundle:
-        # Related code first and high-entropy certificate data last compress better.
-        order = ('cloud_cpu_service.py', 'qwen_asr_service.py', 'bootstrap.sh',
-                 'constraints-qwen.txt', 'constraints-worker.txt', 'server.pem')
-        for name in order:
-            path, source = '/root/' + name, files['/root/' + name]
-            data = source.encode("utf-8")
-            info = tarfile.TarInfo(name=path.rsplit("/", 1)[1])
-            info.size, info.mode, info.mtime = len(data), 0o600, 0
-            bundle.addfile(info, io.BytesIO(data))
-    compressed = archive.getvalue()
-    # Keep the same gzip/tar format and complete sources within Vast's fixed limit.
-    # Zopfli is only a compressor; the rental still needs ordinary tar/gzip.
-    if len(compressed) > 10500:
-        import zopfli.gzip
-        compressed = zopfli.gzip.compress(gzip.decompress(compressed), numiterations=30)
-    encoded = base64.b64encode(compressed).decode("ascii") + "\n"
-    parts = ["mkdir -p /root\numask 077\n",
-             f"base64 -d > /root/bundle.tgz <<'SUBSYNQ_BUNDLE_EOF'\n{encoded}SUBSYNQ_BUNDLE_EOF\n",
-             "tar -xzf /root/bundle.tgz -C /root && rm -f /root/bundle.tgz\n"]
-    parts.append("nohup bash /root/bootstrap.sh > /root/bootstrap.log 2>&1 &\ndisown\n"
-                 # Mirror the progress into the container log too (best effort), so the
-                 # provider's log view shows it even if the gateway never comes up.
-                 "nohup tail -n +1 -F /root/bootstrap.log > /proc/1/fd/1 2>/dev/null &\ndisown\n")
+    # Ship the complete tar in XZ format; Python is already required by the chain.
+    # Initial extraction runs in the background so provider readiness is never blocked.
+    # File ordering affects compression only. Retain both the original order
+    # and a small-files-first order; every member's bytes/mode stay identical.
+    candidates = []
+    for entries in (list(files.items()), sorted(files.items(), key=lambda item:len(item[1].encode('utf-8')))):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as bundle:
+            for path, source in entries:
+                data = source.encode("utf-8")
+                info = tarfile.TarInfo(name=path.rsplit('/', 1)[1])
+                info.size, info.mode, info.mtime = len(data), 0o600, 0
+                bundle.addfile(info, io.BytesIO(data))
+        raw = archive.getvalue()
+        candidates.extend((lzma.compress(raw, preset=9 | lzma.PRESET_EXTREME),
+                           lzma.compress(raw, filters=[{'id': lzma.FILTER_LZMA2, 'preset': 9 | lzma.PRESET_EXTREME,
+                                                        'lc': 3, 'lp': 0, 'pb': 0}]),
+                           lzma.compress(raw, filters=[{'id': lzma.FILTER_LZMA2, 'preset': 9 | lzma.PRESET_EXTREME,
+                                                        'lc': 2, 'lp': 0, 'pb': 0}])))
+    packed = min(candidates, key=len)
+    encoded = base64.b85encode(packed).decode('ascii') + '\n'
+    launch = ("set -e\n"
+              "command -v python3 >/dev/null || { apt-get update;apt-get install -y --no-install-recommends python3; }\n"
+              "python3 - <<'X'\n" + BUNDLE_UNPACK + "X\n"
+              "rm -f b\nexec bash bootstrap.sh\n")
+    parts = ["cd /root || exit\numask 077\n",
+             f"cat >b <<'SUBSYNQ_BUNDLE_EOF'\n{encoded}SUBSYNQ_BUNDLE_EOF\n",
+             f"nohup bash -c {shlex.quote(launch)} >bootstrap.log 2>&1 &\ndisown\n",
+             "nohup tail -n +1 -F /root/bootstrap.log > /proc/1/fd/1 2>/dev/null &\ndisown\n"]
     script = "".join(parts)
     if len(script) > MAX_ONSTART_CHARS:
         raise ValueError(f"Startskriptet är {len(script)} tecken, över gränsen {MAX_ONSTART_CHARS}.")

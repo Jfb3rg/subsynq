@@ -80,25 +80,37 @@ whisper_lock = threading.Lock()
 vad_lock = threading.Lock()
 
 
+class TorchVad:
+    def __call__(self, audio):
+        import numpy as np
+        connection = http.client.HTTPConnection('127.0.0.1', QWEN_PORT, timeout=900)
+        try:
+            connection.request('POST', '/vad', body=audio.astype('<f4').tobytes())
+            response = connection.getresponse()
+            data = json.loads(response.read())
+            if response.status != 200 or data.get('device') != 'cuda':
+                raise RuntimeError(data.get('error') or 'Silero VAD kräver CUDA.')
+            scores = np.asarray(data.get('scores'), dtype=np.float32)
+            if scores.shape != (len(audio) // 512,) or not np.isfinite(scores).all():
+                raise RuntimeError('Ogiltigt VAD-resultat.')
+            return scores
+        finally:
+            connection.close()
+
+
 def configure_vad():
-    """Use the bundled Silero weights on the selected device, with no CPU fallback on CUDA."""
     import numpy as np
     import faster_whisper.vad as vad
-    if DEVICE == "cuda":
-        import onnxruntime as ort
-        options = ort.SessionOptions()
-        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-        session = ort.InferenceSession(
-            os.path.join(vad.get_assets_path(), "silero_vad_v6.onnx"),
-            sess_options=options, providers=["CUDAExecutionProvider"])
-        session.disable_fallback()
-        if session.get_providers()[0] != "CUDAExecutionProvider":
-            raise RuntimeError("Silero VAD kräver CUDA; CPU-reserv är inte tillåten.")
-        model = vad.SileroVADModel.__new__(vad.SileroVADModel)
-        model.session = session
-        vad.get_vad_model = lambda: model
-    # Exercise the actual backend before the server can report ready.
-    vad.get_speech_timestamps(np.zeros(1024, dtype=np.float32))
+    if DEVICE == 'cuda':
+        vad.get_vad_model = TorchVad
+    for attempt in range(90):
+        try:
+            vad.get_speech_timestamps(np.zeros(1024, dtype=np.float32))
+            return
+        except ConnectionRefusedError:
+            if attempt == 89:
+                raise
+            time.sleep(1)
 
 
 
@@ -272,12 +284,23 @@ def activate_whisper(name):
     if whisper_loaded == name and whisper is not None:
         return whisper
     from faster_whisper import WhisperModel
-    whisper = None
-    whisper_loaded = None
-    gc.collect()
+    clear_whisper()
     whisper = WhisperModel(name, **whisper_arguments())
     whisper_loaded = name
     return whisper
+
+
+def clear_whisper():
+    global whisper, whisper_loaded
+    had = whisper is not None
+    if had:
+        try:
+            whisper.model.unload_model()
+        except Exception:
+            pass
+    whisper = whisper_loaded = None
+    gc.collect()
+    return had
 
 
 def release_gpu_memory():
@@ -285,16 +308,8 @@ def release_gpu_memory():
     7 GiB (3.4 + 3.6) through the whole translation, so gemma3:27b got 16.7 GiB, ran partly on the CPU and generated 4 tokens/s instead of
     33. Both models load again on the next request. Returns {"whisper": was it loaded, "qwen": is it restarting (None: it
     did not answer)}."""
-    global whisper, whisper_loaded
     with whisper_lock:
-        had = whisper is not None
-        if had:
-            try:
-                whisper.model.unload_model()
-            except Exception:                         # the object is dropped either way
-                pass
-        whisper = whisper_loaded = None
-        gc.collect()
+        had = clear_whisper()
     answer = local_json(QWEN_PORT, "/unload?hard=1", 20, "POST")
     return {"whisper": had, "qwen": answer.get("restarting") if isinstance(answer, dict) else None}
 
@@ -302,6 +317,11 @@ def release_gpu_memory():
 def load_whisper():
     try:
         configure_vad()
+    except Exception as error:
+        whisper_state.update(status="error", error=f"Silero VAD: {str(error)[:280]}")
+        print(f"Silero VAD kunde inte starta: {error!r}", flush=True)
+        return
+    try:
         with whisper_lock:
             activate_whisper(WHISPER_NAME)
         whisper_state.update(status="ready", error=None)
@@ -561,7 +581,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:
             self.respond(500, {"status": "error", "error": str(error)[:500]})
             return
-        self.respond(200, {"status": "ok", "language": info.language,
+        self.respond(200, {"status": "ok", "device": DEVICE, "language": info.language,
                            "language_probability": getattr(info, "language_probability", None), "segments": rows})
 
     def log_message(self, _format, *_args):

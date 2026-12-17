@@ -1,0 +1,343 @@
+{
+  "whisper-french": {
+    "revision": "90a7cd1fea9cd69f80f5a0fc49738418dba96083",
+    "local_path": "/models/hf-files/bofenghuang--whisper-large-v3-french/ctranslate2",
+    "files": {
+      "config.json": {
+        "bytes": 2394,
+        "sha256": "a9306624f5ec14270a014b647e5c316b6e03a662c369758d1b90697a7b0655b9"
+      },
+      "model.bin": {
+        "bytes": 3087284237,
+        "sha256": "6a7b5e9edd46fa88c6bc87d4c4228a1446402fb97902e9b23cd2a5650a3457ab"
+      },
+      "preprocessor_config.json": {
+        "bytes": 340,
+        "sha256": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"
+      },
+      "tokenizer.json": {
+        "bytes": 2481353,
+        "sha256": "2643978e28839bf07b107b647217dfd7568344cb87eab65e1fd3685c511f2571"
+      },
+      "vocabulary.json": {
+        "bytes": 1068114,
+        "sha256": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"
+      }
+    }
+  },
+  "whisper-german": {
+    "revision": "361f11341446497fa2acf351bf63780060922a16",
+    "local_path": "/models/hf-files/primeline--whisper-large-v3-german/ctranslate2",
+    "files": {
+      "config.json": {
+        "bytes": 2394,
+        "sha256": "a9306624f5ec14270a014b647e5c316b6e03a662c369758d1b90697a7b0655b9"
+      },
+      "model.bin": {
+        "bytes": 3087284237,
+        "sha256": "318956c264e6a3553d7151fa35ba32a62da959978f6c0f30793a26bb19ec68c1"
+      },
+      "preprocessor_config.json": {
+        "bytes": 340,
+        "sha256": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"
+      },
+      "tokenizer.json": {
+        "bytes": 2480617,
+        "sha256": "6d8cbd7cd0d8d5815e478dac67b85a26bbe77c1f5e0c6d76d1ce2abc0e5f21ca"
+      },
+      "vocabulary.json": {
+        "bytes": 1068114,
+        "sha256": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"
+      }
+    }
+  },
+  "whisper-spanish": {
+    "revision": "e26ad7fbe88fd92db14f093394d2c51815123a87",
+    "local_path": "/models/hf-files/HiTZ--whisper-large-v3-es/ctranslate2",
+    "files": {
+      "config.json": {
+        "bytes": 2394,
+        "sha256": "a9306624f5ec14270a014b647e5c316b6e03a662c369758d1b90697a7b0655b9"
+      },
+      "model.bin": {
+        "bytes": 3087284237,
+        "sha256": "f13cd2b6674c784cccfa64180e72901d9b4fe97acbd8076c7387245b40d88b2f"
+      },
+      "preprocessor_config.json": {
+        "bytes": 340,
+        "sha256": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"
+      },
+      "tokenizer.json": {
+        "bytes": 2481353,
+        "sha256": "e678dc0ea9e747fbc0b5d7be4addba9032657f8f5b1e7f400817e95f0bad7acd"
+      },
+      "vocabulary.json": {
+        "bytes": 1068114,
+        "sha256": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"
+      }
+    }
+  },
+  "kotoba-japanese": {
+    "revision": "f44edd35eaeb2274e85ac7b31fb2c6f59ff1c4bc",
+    "local_path": "/models/hf-files/kotoba-tech--kotoba-whisper-v2.0-faster",
+    "files": {
+      "config.json": {
+        "bytes": 2394,
+        "sha256": "a9306624f5ec14270a014b647e5c316b6e03a662c369758d1b90697a7b0655b9"
+      },
+      "model.bin": {
+        "bytes": 1512927867,
+        "sha256": "60d2bc2e33de9d43f2745be09caefe1161acab670f6796d4a750d8d848382b36"
+      },
+      "preprocessor_config.json": {
+        "bytes": 340,
+        "sha256": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"
+      },
+      "tokenizer.json": {
+        "bytes": 2481381,
+        "sha256": "f70c9740a90657b489cf05b0fa0605c1d497db542f11a70a8cc80a025c94c7d8"
+      },
+      "vocabulary.json": {
+        "bytes": 1068114,
+        "sha256": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"
+      }
+    }
+  },
+  "whisper-danish": {
+    "revision": "4ddeb1a4fb829260da60088303832e0b947f3114",
+    "local_path": "/models/hf-files/pluttodk--roest-v3-whisper-1.5b-ct2",
+    "files": {
+      "config.json": {
+        "bytes": 1536,
+        "sha256": "806f7e8837f03fca9aedfefc226a2bf5a3eff974402962776a5b1ef574aa8afc"
+      },
+      "model.bin": {
+        "bytes": 3087284237,
+        "sha256": "26d9a765dea171cdf766da9dfe082a50a1e6c42c4caa1624a10f42de3f26c4b7"
+      },
+      "preprocessor_config.json": {
+        "bytes": 357,
+        "sha256": "654cf18d3e163b948ceaf9766da56ce0b52de265d58673cf61c9376f126bd499"
+      },
+      "vocabulary.json": {
+        "bytes": 1068114,
+        "sha256": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"
+      },
+      "tokenizer.json": {
+        "bytes": 3930645,
+        "sha256": "5c1bf30c9e716e1477bedef846b01be0013daecb89e9e3ef7ab89b23c178df1b"
+      }
+    }
+  },
+  "whisper-russian": {
+    "revision": "88374b1e039837e5255d314694b9b890207f8171",
+    "local_path": "/models/hf-files/Ash8181--whisper-large-v3-russian-ct2",
+    "files": {
+      "config.json": {
+        "bytes": 2394,
+        "sha256": "a9306624f5ec14270a014b647e5c316b6e03a662c369758d1b90697a7b0655b9"
+      },
+      "model.bin": {
+        "bytes": 3087284237,
+        "sha256": "a5fdf412e0f8f36fa26afbc077c1c78c4d36e45e595d62a8bf5fae07a4e231ef"
+      },
+      "preprocessor_config.json": {
+        "bytes": 340,
+        "sha256": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"
+      },
+      "vocabulary.json": {
+        "bytes": 1068114,
+        "sha256": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"
+      },
+      "tokenizer.json": {
+        "bytes": 2480617,
+        "sha256": "6d8cbd7cd0d8d5815e478dac67b85a26bbe77c1f5e0c6d76d1ce2abc0e5f21ca"
+      }
+    }
+  },
+  "ctc-tamil-aligner": {
+    "local_path": "/models/hf-files/Harveenchadha--vakyansh-wav2vec2-tamil-tam-250",
+    "files": {
+      "README.md": {
+        "bytes": 4366,
+        "sha256": "4be5c6f3b1d9670deb20f95b02652a7258d632ee19d107a1858440f865be6919"
+      },
+      "config.json": {
+        "bytes": 1658,
+        "sha256": "295f0829fcd487b11e6441f61f3eb4650ce464675fe7e2ea4edf47635c6043c0"
+      },
+      "preprocessor_config.json": {
+        "bytes": 213,
+        "sha256": "4a93853b74278b7c769d07f5a861e5d12ceb5db2bced5620d335f87238cb9e86"
+      },
+      "tokenizer_config.json": {
+        "bytes": 181,
+        "sha256": "981c86ec4dedea9836497381a1e58b2f8cfc2f49ab6a741eaeec23bba4629930"
+      },
+      "special_tokens_map.json": {
+        "bytes": 85,
+        "sha256": "bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675"
+      },
+      "vocab.json": {
+        "bytes": 576,
+        "sha256": "2fbeb261aacb85ddba3729e6dc3523882a7323fcc40b8d52f9509348952f78a5"
+      },
+      "pytorch_model.bin": {
+        "bytes": 377731607,
+        "sha256": "00adef7dc21c04f9014807f73c21c5fa12f9284aed6a5494a72bfc42ff3e55e7"
+      }
+    }
+  },
+  "ctc-spanish-mx": {
+    "local_path": "/models/hf-files/carlosdanielhernandezmena--wav2vec2-large-xlsr-53-spanish-ep5-944h",
+    "files": {
+      "README.md": {
+        "bytes": 8403,
+        "sha256": "48a154c2e515f28aa04d835e3c03098e9c54ef3d5b8251d28e311bcf9c3f9416"
+      },
+      "config.json": {
+        "bytes": 2310,
+        "sha256": "88f7a4397be377e241d1fc7bfd9802036f6e9692814c1c96ca9ff83cd59bb0ea"
+      },
+      "preprocessor_config.json": {
+        "bytes": 215,
+        "sha256": "8cdfd65ff4115423185a1512bdae100e2e0cd744f5b322417429944aaafd0827"
+      },
+      "tokenizer_config.json": {
+        "bytes": 217,
+        "sha256": "b762fa92bb180e32e1563fcc19e7482cb3a9918d974e74a791866aa490ffd6a0"
+      },
+      "special_tokens_map.json": {
+        "bytes": 85,
+        "sha256": "50eb73d51191696209d30d42d6ede50e57e7a542ca1db12df714b2c0aa3da8e2"
+      },
+      "vocab.json": {
+        "bytes": 329,
+        "sha256": "a2874acbde6b3c794fa3e0c2f36ee22e309061cf9c41afebe6ab28af12799d56"
+      },
+      "model.safetensors": {
+        "bytes": 1261955032,
+        "sha256": "eeb3e86ecd64f9c18f79d35d4d379f34d6e791e6d994efe11fac1eb44f9a9333"
+      }
+    }
+  },
+  "whisper-hindi": {
+    "revision": "f98540cee2b8cba5b3f7d1b123608dda0a5f5a95",
+    "local_path": "/models/hf-files/vasista22--whisper-hindi-large-v2/ctranslate2",
+    "files": {
+      "added_tokens.json": {
+        "bytes": 2108,
+        "sha256": "5687ef031827f4c9fa3e7cbdd7fd915de0d6c7c6416463a28c63cbe1cf99a07a"
+      },
+      "config.json": {
+        "bytes": 11291,
+        "sha256": "cdf10b12e605059bb2e2f70f1ada20bc033c8e13a1984fc9994e17f14ff1e6a3"
+      },
+      "merges.txt": {
+        "bytes": 493864,
+        "sha256": "78f27f801feb4283ae969d4cadacb28fc051b655647402b1a252c7079ea11c46"
+      },
+      "model.bin": {
+        "bytes": 3086913037,
+        "sha256": "0369d733513e533f7031f6531b4f42941eff4bd02678a94fffda6dc06abc5c8f"
+      },
+      "normalizer.json": {
+        "bytes": 52666,
+        "sha256": "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd"
+      },
+      "preprocessor_config.json": {
+        "bytes": 184990,
+        "sha256": "9b5cd03a36fbb8a627c64d98a5b5b126ead95a77720723944487311f0110b666"
+      },
+      "special_tokens_map.json": {
+        "bytes": 2177,
+        "sha256": "2d14ef177b189680b286b816f6c5c55b56dcb6a5571c0d058350012bab9144f1"
+      },
+      "tokenizer.json": {
+        "bytes": 3653235,
+        "sha256": "ff789e15fa4d77dc0664d18f28c4f7a1d65a56a7d31142ad48230279385c0112"
+      },
+      "tokenizer_config.json": {
+        "bytes": 20525,
+        "sha256": "b9e3f179dd00ee6ecf4637474fad1a9467b09feebe24d96c7473fddea2f65df3"
+      },
+      "vocab.json": {
+        "bytes": 835528,
+        "sha256": "6788c80b082e9b0d1393147d3a3e62ba19285ac0c82ace8e5ef00f37ead58971"
+      },
+      "vocabulary.json": {
+        "bytes": 1068103,
+        "sha256": "3f5e68832e43da76309a6999c4335648cd67bb8781b158867f422a674b7cbd78"
+      }
+    }
+  },
+  "sensevoice-chinese": {
+    "local_path": "/models/hf-files/FunAudioLLM--SenseVoiceSmall",
+    "files": {
+      "README.md": {
+        "bytes": 11952,
+        "sha256": "6add90487ea3d685b6604ad0932b565fc5cf7e9daaf8aebc674de49da4560958"
+      },
+      "model.pt": {
+        "bytes": 936291369,
+        "sha256": "833ca2dcfdf8ec91bd4f31cfac36d6124e0c459074d5e909aec9cabe6204a3ea"
+      },
+      "am.mvn": {
+        "bytes": 11203,
+        "sha256": "29b3c740a2c0cfc6b308126d31d7f265fa2be74f3bb095cd2f143ea970896ae5"
+      },
+      "config.yaml": {
+        "bytes": 1855,
+        "sha256": "f71e239ba36705564b5bf2d2ffd07eece07b8e3f2bbf6d2c99d8df856339ac19"
+      },
+      "configuration.json": {
+        "bytes": 396,
+        "sha256": "02810a7f8e9e8aee10370a265f7e799728ce25b4c00cdbf4602b303ee395a38e"
+      },
+      "chn_jpn_yue_eng_ko_spectok.bpe.model": {
+        "bytes": 377341,
+        "sha256": "aa87f86064c3730d799ddf7af3c04659151102cba548bce325cf06ba4da4e6a8"
+      },
+      "requirements.txt": {
+        "bytes": 96,
+        "sha256": "1965bedc0dd2a101bceab6568362cc08e343d02723dde44e8d66e22eeb46dc00"
+      }
+    }
+  },
+  "whisper-italian": {
+    "revision": "047b96e72fe643592c715cf95bfaa88fa06b8703",
+    "local_path": "/models/hf-files/fuzziness--whisper-large-v3-it-cv16-ct2",
+    "files": {
+      "config.json": {
+        "bytes": 2394,
+        "sha256": "a9306624f5ec14270a014b647e5c316b6e03a662c369758d1b90697a7b0655b9"
+      },
+      "model.bin": {
+        "bytes": 3087284237,
+        "sha256": "f051c7424d27d29701dfdcb10c2b997114df131e4b18e6f47c06a74cb7c33dcc"
+      },
+      "preprocessor_config.json": {
+        "bytes": 340,
+        "sha256": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"
+      },
+      "tokenizer.json": {
+        "bytes": 2481353,
+        "sha256": "b9487420ebcabc90d432c1b02f69271986b7bd509224ec05ae403e22aff27461"
+      },
+      "vocabulary.json": {
+        "bytes": 1068114,
+        "sha256": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"
+      }
+    }
+  },
+  "mrx-dialogue-check": {
+    "revision": "dedc823a0bea2ed085d19e8b7f32589d35169ee8",
+    "local_path": "/models/hf-files/audiojs--mrx",
+    "files": {
+      "mrx.int8.onnx": {
+        "bytes": 31287081,
+        "sha256": "d876c92d224f5d8cd2207d528b23369da895a6de71fb24132416fcb16f9f8424"
+      }
+    }
+  }
+}

@@ -3,6 +3,7 @@ import os
 import re
 import time
 from pathlib import Path
+from subtitle_paths import refresh_output_status
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".webm"}
 EPISODE_CODE = re.compile(r"S(?P<season>\d{1,2})E(?P<episode>\d{1,3})", re.IGNORECASE)
@@ -156,7 +157,7 @@ def scan_library(roots, probe=None, kind_overrides=None, progress=None, previous
                 for path in old.get("files", []):
                     item = dict(previous_items[path])
                     item["kind"] = overrides.get(path, _default_kind(root))
-                    items.append(item)
+                    items.append(refresh_output_status(item))
                     counts["reused"] += 1
                     found += 1
                 if progress and old.get("files"):
@@ -186,7 +187,7 @@ def scan_library(roots, probe=None, kind_overrides=None, progress=None, previous
                     probe_result = probe(media) if probe else {"status": "pending"}
                     counts["probed"] += 1 if probe else 0
                 has_preferred, has_legacy = preferred_subtitle.name in names, legacy_subtitle.name in names
-                items.append({
+                items.append(refresh_output_status({
                     "path": str(media), "name": media.name,
                     "size_bytes": info.st_size, "mtime_ns": info.st_mtime_ns,
                     "ai_sv_exists": has_preferred or has_legacy,
@@ -199,7 +200,7 @@ def scan_library(roots, probe=None, kind_overrides=None, progress=None, previous
                     "embedded_sv_exists": has_embedded_swedish_subtitle(probe_result),
                     "sidecar_langs": sidecar_languages(media, files),
                     **identity,
-                })
+                }))
                 videos.append(str(media))
                 found += 1
                 if progress:

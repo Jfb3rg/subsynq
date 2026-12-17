@@ -99,6 +99,12 @@ def allowed_preferences(hardware, cloud_providers=()):
             *(f"cloud-cpu-{provider}" for provider in cloud_providers if provider in CLOUD_CPU_PROVIDERS)}
 
 
+def hardware_signature(hardware):
+    return hardware["recommended"] + ';' + ';'.join(sorted(
+        item["id"] for item in hardware["available"] if item["available"]
+    ))
+
+
 def render_hardware(hardware, preference, token, saved=False, return_to="/", lang="sv",
                      cloud_providers=(), cloud_profile=None):
     devices = {item["id"]: item for item in hardware["available"]}
@@ -124,11 +130,14 @@ def render_hardware(hardware, preference, token, saved=False, return_to="/", lan
                    else active_cloud_label if active_cloud_label
                    else t("no_ai_processing_active", lang))
     cloud_label = cloud_device_label(preference)
-    target = devices[hardware["recommended"]] if preference == "auto" else devices.get(preference)
-    preference_text = (t("automatic_arrow", lang).format(name=target["name"]) if preference == "auto" and target
+    auto_device = (t("automatic_cloud_starting", lang) if hardware.get("auto_cloud_starting")
+                   else cloud_device_label(hardware.get("auto_cloud_device")) or devices[hardware["recommended"]]["name"])
+    target = devices.get(preference)
+    preference_text = (t("automatic_arrow", lang).format(name=auto_device) if preference == "auto"
                        else cloud_label if cloud_label
                        else target["name"] if target else t("automatic", lang))
-    options = [("auto", t("automatic_recommends", lang).format(name=devices[hardware["recommended"]]["name"]))]
+    auto_label = "automatic_target" if "selection_signature" in hardware else "automatic_recommends"
+    options = [("auto", t(auto_label, lang).format(name=auto_device))]
     options.extend((item["id"], f'{item["name"]} · {item["backend"]}' +
                     f' · {t("verified_suffix", lang) if item["verified"] else t("not_verified_suffix", lang)}')
                    for item in hardware["available"] if item["available"])
@@ -165,9 +174,7 @@ def render_hardware(hardware, preference, token, saved=False, return_to="/", lan
     }
     state_label = state_labels.get(hardware["worker_status"], hardware["worker_status"].replace("_", " "))
     saved_notice = f'<p class="success" role="status">{escape(t("hardware_saved", lang))}</p>' if saved else ''
-    signature = hardware["recommended"] + ';' + ';'.join(sorted(
-        item["id"] for item in hardware["available"] if item["available"]
-    ))
+    signature = hardware.get("selection_signature") or hardware_signature(hardware)
     return (
         f'<section class="hardware" data-hardware-signature="{escape(signature, quote=True)}">'
         f'<div class="section-heading"><div><h2>{escape(t("ai_hardware_heading", lang))}</h2>'

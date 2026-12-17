@@ -296,6 +296,17 @@ class VerifiedRuleOverReviewTests(unittest.TestCase):
 
 
 class RepairNeverIntroducesVerifiedDefectsTests(unittest.TestCase):
+    def test_swedish_passive_is_corrected_before_accepting_a_review_edit(self):
+        row = {'id': 19, 'source': 'Du ringer meg hvis du blir voldtatt.',
+               'sv': 'Du ringer mig om du blir våtgetta.'}
+        proposal = [{**row, 'sv': 'Du ringer mig om du blir våldtas.'}]
+        flag = {'id': 19, 'category': 'meaning', 'target_quote': 'våtgetta', 'reason': 'Fel ord.'}
+        events = []
+        with patch.object(worker, 'repair_flagged_translation_split', return_value=proposal):
+            result = worker.repair_flagged_translation({'id': 1}, [row], [flag], record=events.append)
+        self.assertEqual(result, [{**row, 'sv': 'Du ringer mig om du blir våldtagen.'}])
+        self.assertEqual(events[-1]['stage'], 'swedish_passive')
+
     def test_a_repair_that_writes_doda_for_dying_is_reverted(self):
         row = {'id': 11, 'start': 44.8, 'end': 46.7, 'source': '死ぬためだけに作られた兵器です', 'sv': 'Det är ett vapen som är skapat enbart för att dö.'}
         flag = {'id': 11, 'category': 'meaning', 'target_quote': 'för att dö', 'reason': 'Ska vara att döda.'}

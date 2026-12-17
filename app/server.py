@@ -18,23 +18,30 @@ from urllib.parse import urlencode, urlsplit, parse_qs, quote
 from library import SEASON_FOLDER, VIDEO_EXTENSIONS, episode_identity, has_embedded_swedish_subtitle, scan_library, subtitle_coverage
 from probe import probe_media
 from presentation import LANGUAGES as TRACK_LANGUAGES, format_file_size, render_tracks
-from hardware import allowed_preferences, load_hardware, render_hardware
+from hardware import allowed_preferences, hardware_signature, load_hardware, render_hardware
 import cloud_session
+import job_execution
+import job_history
 import opensubtitles
 from cloud_cost import load_profile, parse_profile, render_cloud_cost, render_cloud_market
 from cloud_market import (PROVIDERS, catalog, load_keys, save_key, remove_key, normalize_gpu_query,
                           normalize_vram_bands)
-from jobs import (ACTIVE, delete_subtitle_now, enqueue_delete, enqueue_job, enqueue_restart, initialize_jobs,
+from jobs import (ACTIVE, CANCELLABLE, CANCELLABLE_WAITING, delete_subtitle_now,
+                  enqueue_delete, enqueue_job, enqueue_restart, initialize_jobs,
                   latest_events, latest_jobs, recent_events, request_cancel)
 from i18n import LANGUAGES, t
 import model_manager
 import doubtful_report
+import acoustic_report
+import acoustic_view
+import job_performance
 import models_card
 import scan_state
 import auth
 import subtitle_cleanup
+from subtitle_paths import subtitle_candidates, isolated as isolated_outputs
 
-VERSION = "0.8.401"
+VERSION = "0.8.545"
 CLEANUP_ROOTS = (Path("/movies"), Path("/tv"), Path("/extra"))
 # Vast.ai and Runpod.io can both rent a server running the whole AI chain
 # (ai/worker.py rent_cloud_chain() via cloud_gpu.py's provider facade). A saved
@@ -77,7 +84,31 @@ THEMES = {
     "synth": {"label": "Synthwave", "desc": "Levande solnedgångsgradient med neonglow och scanlines", "swatch": ("#180a12", "#2a1024", "#ff9e44"),
               "immersive": True, "grad": "linear-gradient(135deg,#ffe066,#ff9e44,#d6249f)"},
     "terminal": {"label": "Terminal", "desc": "Fosforgrön retro-CRT", "swatch": ("#060a06", "#0d150d", "#33ff66")},
+    "neon": {"label": "Neon Tokyo", "desc": "Levande gradient med neonglow och scanlines", "swatch": ("#07030f", "#140a26", "#ff2e9a"),
+             "immersive": True, "grad": "linear-gradient(135deg,#00b4d8,#7a5cff,#ff2e9a)"},
+    "aurora": {"label": "Aurora", "desc": "Levande norrskensgradient med glow och scanlines", "swatch": ("#03120f", "#0a2420", "#35f0b8"),
+               "immersive": True, "grad": "linear-gradient(135deg,#00e5a0,#18a8f0,#8f6bff)"},
+    "lava": {"label": "Lava", "desc": "Levande eldgradient med glow och scanlines", "swatch": ("#150404", "#2a0b08", "#ff6a2b"),
+             "immersive": True, "grad": "linear-gradient(135deg,#e6005c,#f0501a,#f2a900)"},
+    "glaciar": {"label": "Glaciär", "desc": "Levande isgradient med glow och scanlines", "swatch": ("#040f1a", "#0a2236", "#7bdcff"),
+                "immersive": True, "grad": "linear-gradient(135deg,#6fd6ff,#5b9bff,#a98bff)"},
+    "arkad": {"label": "Arkad", "desc": "Levande spelhallsgradient med neonglow och scanlines", "swatch": ("#0a0720", "#181040", "#ffe600"),
+              "immersive": True, "grad": "linear-gradient(135deg,#8a3dff,#ff3df0,#00b8ff)"},
+    "matrix": {"label": "Matrix", "desc": "Levande grön kodgradient med glow och scanlines", "swatch": ("#010a03", "#06180b", "#00ff6a"),
+               "immersive": True, "grad": "linear-gradient(135deg,#00ff6a,#00b84a)"},
+    "nordic": {"label": "Nordic", "desc": "Ljus, sval blågrå yta", "swatch": ("#eef2f6", "#ffffff", "#2f629c")},
+    "papper": {"label": "Papper", "desc": "Ljus, varm papperston", "swatch": ("#f5efe4", "#fffdf8", "#9a4a26")},
+    "hav": {"label": "Hav", "desc": "Mörk djuphavsturkos", "swatch": ("#07161a", "#0d2328", "#3ed1c4")},
+    "grafit": {"label": "Grafit", "desc": "Neutral mörk grafit med orange accent", "swatch": ("#121212", "#1b1b1d", "#ff8a3d")},
+    "biograf": {"label": "Biograf", "desc": "Vinrött och guld", "swatch": ("#14080b", "#200d12", "#e2b24a")},
+    "amber": {"label": "Amber", "desc": "Enfärgad bärnstensterminal", "swatch": ("#0a0700", "#140e00", "#ffb000")},
+    "kontrastm": {"label": "Hög kontrast, mörk", "desc": "Svart yta, vit text, tydliga kanter", "swatch": ("#000000", "#0a0a0a", "#5cc8ff")},
+    "kontrastl": {"label": "Hög kontrast, ljus", "desc": "Vit yta, svart text, tydliga kanter", "swatch": ("#ffffff", "#ffffff", "#0030c8")},
+    "farg": {"label": "Färgblindsäker", "desc": "Blått och orange i stället för grönt och rött", "swatch": ("#0e1116", "#151a21", "#56b4e9")},
 }
+LAYOUTS = ("modernt", "oldschool")
+DEFAULT_LAYOUT = "modernt"
+LEGACY_LAYOUTS = {"ny": "modernt", "nuvarande": "oldschool"}
 ACCENTS = {
     "": {"label": "Temats egen", "hex": None},
     "bla": {"label": "Blå", "hex": "#7aa7ff"},
@@ -394,7 +425,7 @@ def queue_webhook_media(media, ignore_existing, item=None):
     human-readable reason when nothing was queued, or None on success -- the
     caller always answers the webhook with 200 either way, since 'skipped
     because it already has a subtitle' is not a webhook delivery failure."""
-    preferred, legacy = media.with_suffix(".ai.sv.srt"), media.with_suffix(".sv.ai.srt")
+    preferred, legacy = subtitle_candidates(media)
     if preferred.is_file() or legacy.is_file():
         return "En AI-undertext finns redan för filen."
     if not ignore_existing and has_embedded_swedish_subtitle(item.get("probe") if item else probe_media(media)):
@@ -439,6 +470,21 @@ def auto_scan_loop():
             auto_start_missing_jobs(result["items"], metadata.get("ignore_existing_subtitle") == "1")
 
 
+def dev_asr_display(job, lang):
+    if not job or job.get('status') != 'transcribing' or os.environ.get('SUBSYNQ_EXPERIMENT') != 'dev1':
+        return job
+    message, model = job.get('message'), job.get('model') or ''
+    sv = lang == 'sv'
+    if message == 'Whisper large-v3 läser hela det valda ljudspåret' and model.startswith('Whisper large-v3 (hela ljudspåret)'):
+        return {**job, 'message': 'Förbereder ljudspåret och kontrollerar sparade kartor' if sv else 'Preparing audio and checking saved maps',
+                'model': 'Whisper large-v3 → Silero VAD'}
+    if message == 'Silero kartlägger möjliga talpauser efter Whispers språkkarta':
+        return {**job, 'model': 'Silero VAD'}
+    if message in ('Whisper läser hela ljudspåret', 'Whisper large-v3 läser hela det valda ljudspåret') and model.startswith('Whisper large-v3 · sammanhängande helfil'):
+        return {**job, 'message': ('Whisper v3 läser hela ljudspåret' if sv else 'Whisper v3 is reading the full audio track')}
+    return job
+
+
 def render_media_row(item, nested=False, token="", job=None, ignore_existing=False, lang="sv", show="all"):
     missing = needs_swedish_subtitle(item, ignore_existing)
     from_opensubtitles = bool(item.get("opensub_sv_exists")) and not item.get("ai_sv_exists") and not item.get("embedded_sv_exists")
@@ -467,6 +513,7 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
         skip_note = t("skip_note_forced" if ignore_existing else "skip_note_default", lang)
         job_html = (f"<small class='job-message'>{escape(t('embedded_subtitle_note', lang))}"
                     f"{f' · {escape(formats)}' if formats else ''}. {escape(skip_note)}</small>")
+    job = dev_asr_display(job, lang)
     if job and job.get("status") in ("queued", "transcribing", "translating", "verifying", "writing", "cancel_requested",
                                      "delete_queued", "deleting", "restart_queued", "restarting"):
         labels = {"queued": t("queue_queued", lang), "transcribing": t("queue_transcribing", lang),
@@ -479,7 +526,7 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
         status_class = "working"
         status = f"{labels[job['status']]} · {job.get('progress', 0)} %"
         job_html = f"<small class='job-message'>{escape(job.get('message') or '')}</small>"
-        if job['status'] in ('queued', 'transcribing', 'translating', 'verifying', 'writing') and token:
+        if job['status'] in CANCELLABLE and token:
             job_html += (
                 "<form action='/jobs/cancel' method='post' class='cancel-job-form preserve-seasons' "
                 f"onsubmit=\"return confirm('{escape(t('confirm_cancel_job', lang), quote=True)}')\">"
@@ -649,8 +696,8 @@ EXTRAS_FOLDER = re.compile(r"(specials?|extras?|featurettes?|bonus|behind the sc
 
 
 def series_identity(item):
-    """(series, category) from the folder layout, so /tv/Animation/Gummi Bears/Season 1/x.mkv is the series
-    "Gummi Bears" in the category "Animation" (a scan saved earlier named the series after the category folder).
+    """(series, category) from the folder layout, so /tv/Animation/Sample Series B/Season 1/x.mkv is the series
+    "Sample Series B" in the category "Animation" (a scan saved earlier named the series after the category folder).
     The folder above the LAST season folder is the series (an episode may sit in a folder of its own inside the season).
     Without a season folder the scan's choice stands, unless it named the category folder."""
     parts = Path(str(item.get("path") or "")).parts
@@ -964,7 +1011,7 @@ def render_stat_cards(counts, active_jobs, lang="sv"):
 
 def pipeline_steps(lang="sv"):
     return (
-        ("transcribing", t("pipeline_transcribing", lang), t("pipeline_transcribing_desc", lang)),
+        ("transcribing", t("pipeline_transcribing", lang), ("Whisper v3 → Silero VAD → språkspecialister" if lang == "sv" else "Whisper v3 → Silero VAD → language specialists") if os.environ.get("SUBSYNQ_EXPERIMENT") == "dev1" else t("pipeline_transcribing_desc", lang)),
         ("translating", t("pipeline_translating", lang), t("pipeline_translating_desc", lang)),
         ("verifying", t("pipeline_verifying", lang), t("pipeline_verifying_desc", lang)),
         ("writing", t("pipeline_writing", lang), t("pipeline_writing_desc", lang)),
@@ -1009,19 +1056,19 @@ def render_overview_job_card(jobs, library_by_path, lang="sv"):
             f"<div class='card'><h2>{escape(t('ongoing_job_heading', lang))}</h2>"
             f"<p class='muted'>{escape(t('no_active_jobs_worker_waiting', lang))}</p></div>"
         )
+    active = dev_asr_display(active, lang)
     name = library_by_path.get(active["media_path"], {}).get("name", active.get("media_name", ""))
     status_label = queue_status_label(active["status"], lang)
     progress = int(active.get("progress") or 0)
+    activity = active.get('_performance_live')
+    progress_line = escape(activity) if activity else f'{progress} %'
     steps_html = render_pipeline_steps(active["status"], lang, active.get("model"))
-    steps_block = (
-        f"<div style='display:flex;flex-direction:column;gap:10px;margin-top:14px;'>{steps_html}</div>"
-        if steps_html else ""
-    )
+    steps_block = f"<div class='pipeline'>{steps_html}</div>" if steps_html else ""
     return (
         f"<div class='card'><h2>{escape(t('ongoing_job_heading', lang))}</h2>"
         f"<p class='muted'>{escape(name)} · {escape(status_label)}</p>"
         f"<div class='progress-track'><div class='progress-fill' style='width:{progress}%;'></div></div>"
-        f"<p class='muted' style='margin:6px 0 0;font-size:12px;'>{progress} % · {escape(active.get('message') or '')}</p>"
+        f"<p class='muted' style='margin:6px 0 0;font-size:12px;'>{progress_line} · {escape(active.get('message') or '')}</p>"
         f"{steps_block}"
         "</div>"
     )
@@ -1071,7 +1118,74 @@ def retry_failed_job(database, media_path, job_id, *, replace_existing=False):
     return enqueue_job(database, item['path'], item['name'], job.get('audio_track'))
 
 
+def render_message_badges(message, status):
+    if status not in ("completed", "failed", "quality_failed", "cancelled"):
+        return ""
+    parts = [part.strip() for part in str(message or "").split(" · ") if part.strip()]
+    if len(parts) < 2:
+        return ""
+    pills = []
+    for part in parts:
+        lowered = part.lower()
+        kind = "wn" if ("kan vara fel" in lowered or "may be wrong" in lowered) else ("dg" if ("misslyck" in lowered or "failed" in lowered) else "neutral")
+        shown = part if len(part) <= 90 else part[:87] + "…"
+        pills.append(f"<span class='pill {kind}' title='{escape(part, quote=True)}'>{escape(shown)}</span>")
+    return f"<div class='msg-badges'>{''.join(pills)}</div>"
+
+
+def current_layout():
+    try:
+        with sqlite3.connect(DATABASE) as db:
+            row = db.execute("SELECT value FROM metadata WHERE key='layout'").fetchone()
+    except sqlite3.Error:
+        row = None
+    value = LEGACY_LAYOUTS.get(row[0], row[0]) if row else DEFAULT_LAYOUT
+    return value if value in LAYOUTS else DEFAULT_LAYOUT
+
+
+def render_status_strip(jobs, hardware, lang="sv"):
+    try:
+        with sqlite3.connect(DATABASE) as db:
+            row = db.execute("SELECT value FROM metadata WHERE key='hardware_preference'").fetchone()
+        preference = row[0] if row else "auto"
+    except sqlite3.Error:
+        preference = "auto"
+    chips = []
+    session = cloud_session.load(DATABASE)
+    auto_cloud = (os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1' and preference == 'auto'
+                  and (cloud_session.starting_gpu(session) or cloud_session.active_gpu(session)))
+    if str(preference).startswith("cloud") or auto_cloud:
+        chips.append(f"<span class='status-chip ac'><i></i>{escape(t('chip_mode_cloud', lang))}</span>")
+        state = session.get("state", "off")
+        key = {"ready": "chip_server_ready", "starting": "chip_server_starting", "failed": "chip_server_failed"}.get(state, "chip_server_off")
+        colour = {"ready": "ok", "starting": "wn", "failed": "dg"}.get(state, "")
+        chips.append(f"<a class='status-chip {colour}' href='/settings/cloud'><i></i>{escape(t(key, lang))}</a>")
+    elif preference == "cpu":
+        chips.append(f"<span class='status-chip ok'><i></i>{escape(t('chip_mode_cpu', lang))}</span>")
+    else:
+        devices = {item["id"]: item for item in hardware.get("available", [])}
+        active = devices.get(hardware.get("active")) or devices.get("cpu")
+        chips.append(f"<span class='status-chip ok'><i></i>{escape(t('chip_mode_device', lang).format(device=(active or {}).get('name', 'CPU')))}</span>")
+    count = active_job_count(jobs)
+    chips.append(f"<a class='status-chip{' ac' if count else ''}' href='/queue'><i></i>"
+                 f"{escape(t('chip_queue', lang).format(count=count) if count else t('chip_queue_empty', lang))}</a>")
+    return f"<div class='status-strip' role='status'>{''.join(chips)}</div>"
+
+
+def job_number_html(job_id, lang="sv"):
+    try:
+        number = str(int(job_id))
+    except (TypeError, ValueError):
+        number = str(job_id or '').strip()
+        if not number:
+            return ''
+    if number == '0':
+        return ''
+    return f"<span class='job-no' title='{escape(t('queue_job_number', lang).format(number=number), quote=True)}'>#{escape(number)}</span> "
+
+
 def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv"):
+    job = dev_asr_display(job, lang)
     icons = {"movie": "🎬", "episode": "📺", "media": "🎞️"}
     kind = library_by_path.get(job.get("media_path"), {}).get("kind", "media")
     icon = icons.get(kind, "🎞️")
@@ -1079,7 +1193,9 @@ def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv")
     label = queue_status_label(status, lang)
     pill_class = {"quality_failed": "dg", "failed": "dg", "cancelled": "neutral",
                   "completed": "ok", "deleted": "neutral"}.get(status, "neutral")
-    message = escape(job.get("message") or "")
+    detail_message = doubtful_report.job_message(CONFIG, job)
+    message = escape(detail_message)
+    badges_html = render_message_badges(detail_message, status)
     details = " · ".join(value for value in (job.get("hardware"), job.get("model")) if value)
     progress_html = ""
     cancel_html = ""
@@ -1114,11 +1230,12 @@ def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv")
         progress = int(job.get("progress") or 0)
         progress_html = (f"<div class='progress-track' style='margin-top:6px;'>"
                          f"<div class='progress-fill' style='width:{progress}%;'></div></div>")
+        if job.get('_performance_live'):
+            progress_html += f"<p class='muted'>{escape(job['_performance_live'])}</p>"
         steps_html = render_pipeline_steps(status, lang, job.get("model"))
         if steps_html:
-            progress_html += (f"<div style='display:flex;flex-direction:column;gap:8px;margin-top:10px;'>"
-                              f"{steps_html}</div>")
-        if status in ("queued", "transcribing", "translating", "verifying", "writing") and token:
+            progress_html += f"<div class='pipeline tight'>{steps_html}</div>"
+        if status in CANCELLABLE and token:
             cancel_html = (
                 "<form action='/jobs/cancel' method='post' "
                 f"onsubmit=\"return confirm('{escape(t('confirm_cancel_job', lang), quote=True)}')\">"
@@ -1131,11 +1248,16 @@ def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv")
     return (
         "<div class='queue-row' style='align-items:flex-start;flex-wrap:wrap;'>"
         f"<div class='kind-icon'>{icon}</div>"
-        f"<div class='title'>{escape(job.get('media_name') or job.get('media_path') or '')}"
-        f"<br><small class='muted'>{message}</small>{progress_html}"
+        f"<div class='title'>{job_number_html(job.get('id'), lang)}{escape(job.get('media_name') or job.get('media_path') or '')}"
+        f"<span class='job-msg-wrap{' has-badges' if badges_html else ''}'><br><small class='muted job-msg'>{message}</small>{badges_html}</span>{progress_html}"
         + (f"<br><small class='muted'>{escape(details)}</small>" if details else "")
-        + (f"<br><small>{doubtful_report.report_link(job['id'], lang)}</small>"
+        + ("<br><small>" + doubtful_report.report_link(
+            job['id'], lang, job_report=os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1') + "</small>"
            if status == 'completed' and doubtful_report.has_report(CONFIG, job.get('id') or 0) else "")
+        + (f"<br><small><a href='/dev/acoustic?job={job['id']}'>{escape(t('acoustic_link', lang))}</a></small>"
+           if acoustic_report.available(CONFIG, job) else "")
+        + (f"<br><small><a href='/dev/performance?job={int(job['id'])}'>{escape(t('perf_link', lang))}</a></small>"
+           if job_performance.available(CONFIG, job) else "")
         + "</div>"
         f"<span class='pill {pill_class}'>{escape(label)}</span>{cancel_html}{retry_html}{delete_html}</div>"
     )
@@ -1144,7 +1266,7 @@ def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv")
 PROCESSING_STATUSES = ("transcribing", "translating", "verifying", "writing", "cancel_requested", "restarting", "deleting")
 # Waiting work of every kind: a re-run of a file that has an AI subtitle ("Kör om") waits as restart_queued and a removal as delete_queued.
 # The menu counts them (jobs.ACTIVE) and so must the queue card (the user 2026-10-25: "3 i kö" in the menu, "Kö · 0" on the page).
-WAITING_STATUSES = ("queued", "restart_queued", "delete_queued")
+WAITING_STATUSES = CANCELLABLE_WAITING
 
 
 def paginate(items, page, per_page=7):
@@ -1168,15 +1290,31 @@ def render_pagination(param, page, total_pages, base='/queue', lang="sv"):
     return f"<div class='pagination'>{prev_html}<span class='muted'>{page_of}</span>{next_html}</div>"
 
 
-def render_queue_content(library_items, jobs, token, queue_page=1, history_page=1, lang="sv"):
+def render_history_controls(visible_count, hidden_count, token, lang):
+    def form(path, label, title=''):
+        return (f"<form action='{path}' method='post' style='display:inline'>"
+                f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
+                f"<button type='submit' class='small-button' title='{escape(title, quote=True)}'>{escape(label)}</button></form>")
+    parts = []
+    if visible_count and token:
+        parts.append(form('/jobs/history/clear', t('history_clear', lang), t('history_clear_hint', lang)))
+    if hidden_count and token:
+        parts.append(f"<span class='muted'>{escape(t('history_hidden_note', lang).format(n=hidden_count))}</span> "
+                     + form('/jobs/history/show', t('history_show', lang)))
+    return f"<p class='history-controls' style='display:flex;gap:10px;align-items:center;flex-wrap:wrap'>{' '.join(parts)}</p>" if parts else ''
+
+
+def render_queue_content(library_items, jobs, token, queue_page=1, history_page=1, lang="sv", hidden_ids=frozenset()):
     library_by_path = {item["path"]: item for item in library_items}
     all_jobs = list(jobs.values())
     processing = sorted((job for job in all_jobs if job.get("status") in PROCESSING_STATUSES),
                         key=lambda job: job.get("updated_at") or "", reverse=True)
     queued = sorted((job for job in all_jobs if job.get("status") in WAITING_STATUSES),
                     key=lambda job: job.get("updated_at") or "")
-    finished = sorted((job for job in all_jobs if job.get("status") not in ACTIVE),
-                      key=lambda job: job.get("updated_at") or "", reverse=True)
+    finished_all = sorted((job for job in all_jobs if job.get("status") not in ACTIVE),
+                          key=lambda job: job.get("updated_at") or "", reverse=True)
+    finished = [job for job in finished_all if job.get("id") not in hidden_ids]
+    hidden_count = len(finished_all) - len(finished)
 
     processing_body = "".join(render_queue_job_row(job, library_by_path, token, cancellable=True, lang=lang)
                               for job in processing) or f"<p class='muted'>{escape(t('no_active_jobs', lang))}</p>"
@@ -1187,29 +1325,30 @@ def render_queue_content(library_items, jobs, token, queue_page=1, history_page=
 
     finished_items, history_page, history_pages = paginate(finished, history_page)
     finished_body = "".join(render_queue_job_row(job, library_by_path, token, cancellable=False, lang=lang)
-                            for job in finished_items) or f"<p class='muted'>{escape(t('no_history_yet', lang))}</p>"
+                            for job in finished_items) or f"<p class='muted'>{escape(t('history_cleared_empty' if hidden_count else 'no_history_yet', lang))}</p>"
 
     return (
         f"<div data-jobs-signature='{jobs_signature(jobs)}'>"
         f"<div class='card'><h2>{escape(t('active_jobs_heading', lang))} · {len(processing)}</h2>{processing_body}</div>"
         f"<div class='card'><h2>{escape(t('queue_heading', lang))} · {len(queued)}</h2>{queued_body}"
         f"{render_pagination('queue_page', queued_page, queued_pages, lang=lang)}</div>"
-        f"<div class='card'><h2>{escape(t('recent_events_heading', lang))}</h2>{finished_body}"
+        f"<div class='card'><h2>{escape(t('recent_events_heading', lang))}</h2>{render_history_controls(len(finished), hidden_count, token, lang)}{finished_body}"
         f"{render_pagination('page', history_page, history_pages, lang=lang)}</div></div>"
     )
 
 
 def render_overview_content(library_items, jobs, hardware, preference, token, lang="sv",
-                             cloud_providers=(), cloud_profile=None):
+                             cloud_providers=(), cloud_profile=None, after_hardware=""):
     counts = library_counts(library_items)
     queued = active_job_count(jobs)
     library_by_path = {item["path"]: item for item in library_items}
     return (
-        render_stat_cards(counts, queued, lang)
+        render_hardware(hardware, preference, token, return_to="/", lang=lang,
+                        cloud_providers=cloud_providers, cloud_profile=cloud_profile)
+        + after_hardware
+        + render_stat_cards(counts, queued, lang)
         + render_subtitle_coverage(library_subtitle_breakdown(library_items), lang)
         + render_overview_job_card(jobs, library_by_path, lang)
-        + render_hardware(hardware, preference, token, return_to="/", lang=lang,
-                          cloud_providers=cloud_providers, cloud_profile=cloud_profile)
     )
 
 
@@ -1240,13 +1379,14 @@ def render_settings_content(theme, accent, hardware, preference, token, saved,
                             ignore_existing_subtitle=False, automation_saved=False,
                             auto_scan_enabled=False, auto_start_jobs=False,
                             include_english_subtitle=False, lang="sv",
-                            language_saved=False, cloud_providers=()):
+                            language_saved=False, cloud_providers=(), confirm_actions=True):
     automation_notice = ("<p class='success' role='status'>✓ Automatiseringen är sparad.</p>"
                          if automation_saved else "")
     ignore_checked = " checked" if ignore_existing_subtitle else ""
     scan_checked = " checked" if auto_scan_enabled else ""
     start_checked = " checked" if auto_start_jobs else ""
     english_checked = " checked" if include_english_subtitle else ""
+    confirm_checked = " checked" if confirm_actions else ""
     return (
         render_language_content(lang, token, saved=language_saved)
         + render_hardware(hardware, preference, token, saved=saved, return_to="/settings", lang=lang,
@@ -1285,6 +1425,11 @@ def render_settings_content(theme, accent, hardware, preference, token, saved,
         "Engelska är ett tillägg ovanpå en redan godkänd svensk undertext — om den engelska "
         "kvalitetskontrollen underkänner texten sparas ingen engelsk fil, men den svenska påverkas "
         "inte.</p>"
+        "<label class='checkbox-row'>"
+        f"<input type='checkbox' name='confirm_actions' value='1'{confirm_checked} "
+        "onchange='this.closest(\"form\").requestSubmit()'>"
+        "<span>Be mig bekräfta (OK-ruta) innan jag startar moln-GPU, tar bort en undertext eller liknande</span></label>"
+        "<p class='muted'>Av: åtgärderna utförs direkt, utan OK-ruta. Gäller alla sådana bekräftelser i SubSynq.</p>"
         "</form></div>"
         + "<div class='card'><h2>Installation</h2>"
         f"<p class='muted'>Installation: <code>{escape(instance_id)}</code><br>"
@@ -1430,12 +1575,29 @@ def render_theme_content(theme, accent, token, saved):
             f"{escape(info['label'])}</label>"
         )
     saved_notice = "<p class='success' role='status'>✓ Utseendet är sparat.</p>" if saved else ""
+    layout = current_layout()
+    layout_cards = "".join(
+        f"<label class='theme-card{' selected' if key == layout else ''}'>"
+        f"<div class='name'>{escape(t(label_key, 'sv'))}</div><div class='desc'>{escape(t(desc_key, 'sv'))}</div>"
+        "<input type='radio' name='layout' value='" + escape(key, quote=True) + "'"
+        + (" checked" if key == layout else "") + " style='display:none;' "
+        "onchange='this.closest(\"form\").requestSubmit()'></label>"
+        for key, label_key, desc_key in (("modernt", "layout_new", "layout_new_desc"), ("oldschool", "layout_old", "layout_old_desc")))
+    layout_form = (
+        f"<h2 style='margin-top:18px;'>{escape(t('layout_heading', 'sv'))}</h2>"
+        f"<p class='muted'>{escape(t('layout_intro', 'sv'))}</p>"
+        "<form action='/settings' method='post'>"
+        f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
+        f"<input type='hidden' name='theme' value='{escape(theme, quote=True)}'>"
+        f"<input type='hidden' name='accent' value='{escape(accent, quote=True)}'>"
+        f"<div class='theme-grid'>{layout_cards}</div></form>")
     return (
-        "<div class='card'><h2>Tema</h2><p class='muted'>Layouten ändras aldrig — bara färgerna.</p>"
+        "<div class='card'><h2>Tema</h2><p class='muted'>Välj färgtema. Hur sidorna ser ut (modernt eller old school) väljer du längre ned.</p>"
         f"{saved_notice}"
         "<form action='/settings' method='post'>"
         f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
         f"<input type='hidden' name='accent' value='{escape(accent, quote=True)}'>"
+        f"<input type='hidden' name='layout' value='{escape(layout, quote=True)}'>"
         f"<div class='theme-grid'>{''.join(flat_cards)}</div>"
         f"{immersive_section}"
         "</form>"
@@ -1443,8 +1605,10 @@ def render_theme_content(theme, accent, token, saved):
         "<form action='/settings' method='post'>"
         f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
         f"<input type='hidden' name='theme' value='{escape(theme, quote=True)}'>"
+        f"<input type='hidden' name='layout' value='{escape(layout, quote=True)}'>"
         f"<div class='accent-row'>{''.join(accent_chips)}</div>"
         "</form>"
+        f"{layout_form}"
         "<div class='settings-preview'>"
         "<span class='pill ok'>Klar</span><span class='pill wn'>Granska</span><span class='pill neutral'>Väntar</span>"
         "<div class='progress-track' style='flex:1;min-width:120px;'><div class='progress-fill' style='width:64%;'></div></div>"
@@ -1503,8 +1667,20 @@ def ui_language_setting():
     return row[0] if row and row[0] in LANGUAGES else "sv"
 
 
+def confirm_actions_enabled():
+    try:
+        with sqlite3.connect(f"{DATABASE.as_uri()}?mode=ro", uri=True, timeout=5) as db:
+            row = db.execute("SELECT value FROM metadata WHERE key='confirm_actions'").fetchone()
+    except sqlite3.Error:
+        return True
+    return not row or row[0] != "0"
+
+
 def render_page(page_title, active_nav, content, theme, accent, jobs, hardware, token, lang="sv"):
     body = PAGE.replace("{{theme}}", escape(theme, quote=True))
+    body = body.replace("{{confirm}}", "1" if confirm_actions_enabled() else "0")
+    body = body.replace("{{layout}}", escape(current_layout(), quote=True))
+    body = body.replace("{{status_strip}}", render_status_strip(jobs, hardware, lang))
     body = body.replace("{{accent_css}}", accent_css_block(accent))
     body = body.replace("{{version}}", VERSION)
     body = body.replace("{{page_title}}", escape(page_title))
@@ -1517,10 +1693,12 @@ def render_page(page_title, active_nav, content, theme, accent, jobs, hardware, 
     return body.replace("{{content}}", banners + content)
 
 
-def status():
-    with sqlite3.connect(f"{DATABASE.as_uri()}?mode=rw", uri=True, timeout=2) as db:
+def status(*, read_only=False):
+    mode = "ro" if read_only else "rw"
+    with sqlite3.connect(f"{DATABASE.as_uri()}?mode={mode}", uri=True, timeout=2) as db:
         # A real write verifies that /config is still usable, without changing metadata.
-        db.execute("UPDATE metadata SET value=value WHERE key='instance_id'")
+        if not read_only:
+            db.execute("UPDATE metadata SET value=value WHERE key='instance_id'")
         metadata = dict(db.execute("SELECT key, value FROM metadata"))
     if not metadata.get("instance_id"):
         raise RuntimeError("Missing application identity")
@@ -1528,6 +1706,14 @@ def status():
     preference = metadata.get("hardware_preference", "auto")
     if preference not in allowed_preferences(hardware, enabled_cloud_providers()):
         preference = "auto"
+    if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1':
+        session = cloud_session.load(DATABASE)
+        hardware["auto_cloud_device"] = cloud_session.active_gpu(session)
+        hardware["auto_cloud_starting"] = cloud_session.starting_gpu(session)
+        hardware["selection_signature"] = ';'.join((
+            hardware_signature(hardware), preference, session['state'],
+            hardware["auto_cloud_device"] or '', str(bool(session.get('stop_requested'))),
+        ))
     theme = metadata.get("theme", "mork")
     if theme not in THEMES:
         theme = "mork"
@@ -1538,6 +1724,7 @@ def status():
     auto_scan_enabled = metadata.get("auto_scan_enabled", "0") == "1"
     auto_start_jobs = metadata.get("auto_start_jobs", "0") == "1"
     include_english_subtitle = metadata.get("include_english_subtitle", "0") == "1"
+    confirm_actions = metadata.get("confirm_actions", "1") != "0"
     ui_language = metadata.get("ui_language", "sv")
     if ui_language not in LANGUAGES:
         ui_language = "sv"
@@ -1552,6 +1739,7 @@ def status():
         "auto_scan_enabled": auto_scan_enabled,
         "auto_start_jobs": auto_start_jobs,
         "include_english_subtitle": include_english_subtitle,
+        "confirm_actions": confirm_actions,
         "ui_language": ui_language,
         "theme": theme,
         "accent": accent,
@@ -1619,9 +1807,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/scan", '/hardware', '/settings', '/settings/automation',
                              '/settings/media', '/settings/webhook-token', '/settings/language',
                              '/cloud-cost', '/cloud-key', '/cloud-key/remove', '/cloud-refresh',
-                             '/cloud-offer', '/jobs/start', '/jobs/retry', '/jobs/delete', '/jobs/restart', '/jobs/cancel',
+                             '/cloud-offer', '/jobs/start', '/jobs/retry', '/jobs/delete', '/jobs/restart', '/jobs/cancel', '/jobs/execution',
                              '/cleanup/trash', '/cleanup/restore', '/cleanup/empty', '/cleanup/retention', '/cleanup/rewrap',
-                             '/jobs/bulk', '/models/remove', '/models/update', '/models/pack', '/login', '/settings/security',
+                             '/jobs/bulk', '/jobs/history/clear', '/jobs/history/show', '/models/remove', '/models/update', '/models/pack', '/models/pause', '/login', '/settings/security',
                              '/api/client-timing', '/cloud/session/start', '/cloud/session/stop',
                              '/settings/opensubtitles', '/jobs/opensubtitles'):
             self.respond(404, "text/plain", "Sidan saknas")
@@ -1706,6 +1894,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if self.path == '/jobs/execution':
+            if os.environ.get('SUBSYNQ_EXPERIMENT') != 'dev1':
+                self.respond(404, 'text/plain', 'Sidan saknas')
+                return
+            try:
+                job_execution.save(DATABASE, form.get('execution_mode', [''])[0])
+            except (ValueError, sqlite3.Error) as error:
+                self.respond(400, 'text/plain', str(error))
+                return
+            destination = form.get('return', ['/'])[0]
+            if (destination.split('?', 1)[0] not in ('/', '/library', '/queue', '/settings')
+                    or destination.startswith('//') or '\r' in destination or '\n' in destination):
+                destination = '/'
+            self.send_response(303)
+            self.send_header('Location', destination)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if self.path == '/hardware':
             hardware = load_hardware(CONFIG)
             preference = form.get('preference', [''])[0]
@@ -1717,8 +1923,11 @@ class Handler(BaseHTTPRequestHandler):
                 return_to = '/'
             try:
                 with sqlite3.connect(DATABASE) as db:
-                    db.execute("INSERT OR REPLACE INTO metadata VALUES ('hardware_preference', ?)", (preference,))
-            except sqlite3.Error:
+                    if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1':
+                        job_execution.save_preference(db, preference)
+                    else:
+                        db.execute("INSERT OR REPLACE INTO metadata VALUES ('hardware_preference', ?)", (preference,))
+            except (sqlite3.Error, ValueError):
                 self.respond(503, 'text/plain', 'Valet kunde inte sparas.')
                 return
             self.send_response(303)
@@ -1747,13 +1956,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/settings':
             theme = form.get('theme', ['mork'])[0]
             accent = form.get('accent', [''])[0]
-            if theme not in THEMES or accent not in ACCENTS:
+            layout = LEGACY_LAYOUTS.get(form.get('layout', [''])[0], form.get('layout', [''])[0])
+            if theme not in THEMES or accent not in ACCENTS or (layout and layout not in LAYOUTS):
                 self.respond(400, 'text/plain', 'Ogiltigt utseendeval.')
                 return
             try:
                 with sqlite3.connect(DATABASE) as db:
-                    db.executemany("INSERT OR REPLACE INTO metadata VALUES (?, ?)",
-                                    [('theme', theme), ('accent', accent)])
+                    saved_rows = [('theme', theme), ('accent', accent)] + ([('layout', layout)] if layout else [])
+                    db.executemany("INSERT OR REPLACE INTO metadata VALUES (?, ?)", saved_rows)
             except sqlite3.Error:
                 self.respond(503, 'text/plain', 'Valet kunde inte sparas.')
                 return
@@ -1770,6 +1980,7 @@ class Handler(BaseHTTPRequestHandler):
             auto_scan = '1' if form.get('auto_scan_enabled', [''])[0] == '1' else '0'
             auto_start = '1' if form.get('auto_start_jobs', [''])[0] == '1' else '0'
             include_english = '1' if form.get('include_english_subtitle', [''])[0] == '1' else '0'
+            confirm_actions = '1' if form.get('confirm_actions', [''])[0] == '1' else '0'
             try:
                 with sqlite3.connect(DATABASE) as db:
                     db.executemany("INSERT OR REPLACE INTO metadata VALUES (?, ?)", [
@@ -1777,6 +1988,7 @@ class Handler(BaseHTTPRequestHandler):
                         ('auto_scan_enabled', auto_scan),
                         ('auto_start_jobs', auto_start),
                         ('include_english_subtitle', include_english),
+                        ('confirm_actions', confirm_actions),
                     ])
             except sqlite3.Error:
                 self.respond(503, 'text/plain', 'Valet kunde inte sparas.')
@@ -1835,6 +2047,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if self.path == '/models/pause':
+            if os.environ.get('SUBSYNQ_EXPERIMENT') != 'dev1':
+                self.respond(404, 'text/plain', 'Sidan saknas')
+                return
+            try:
+                from model_pause import set_paused
+                value = form.get('paused', [''])[0]
+                if value not in ('0','1'):
+                    raise ValueError('Ogiltigt pausval.')
+                set_paused(CONFIG, form.get('id', [''])[0], value == '1')
+            except ValueError as error:
+                self.respond(400, 'text/plain', str(error))
+                return
+            except OSError:
+                self.respond(503, 'text/plain', 'Pausvalet kunde inte sparas.')
+                return
+            self.send_response(303)
+            self.send_header('Location', '/settings/models')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if self.path == '/models/update':
             # Only a request: the worker checks for newer versions and, for the models you ticked,
             # downloads the new version and removes the old one once no subtitle job is running.
@@ -1858,17 +2091,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == '/models/pack':
             # Switch an optional language pack on or off; the worker's model manager downloads a pack that was switched on.
+            # A whole language (`language`, the Models page: Spanish switches both its models) or one model (`id`).
             pack_id = form.get('id', [''])[0]
-            known = {spec.id for spec in model_manager.load_catalogue(model_manager.catalogue_paths(str(CONFIG))).specs if spec.optional}
-            if pack_id not in known:
+            language = form.get('language', [''])[0]
+            specs = model_manager.load_catalogue(model_manager.catalogue_paths(str(CONFIG))).specs
+            known = {spec.id for spec in specs if spec.optional}
+            switch_on = form.get('enabled', [''])[0] == '1'
+            try:
+                if language:
+                    model_manager.set_language(CONFIG, language, switch_on, specs)
+                elif pack_id in known:
+                    model_manager.set_pack(CONFIG, pack_id, switch_on)
+                else:
+                    raise ValueError(pack_id)
+            except ValueError:
                 self.respond(400, 'text/plain', 'Okänt språkpaket.')
                 return
-            try:
-                model_manager.set_pack(CONFIG, pack_id, form.get('enabled', [''])[0] == '1')
             except OSError as error:
                 self.respond(503, 'text/plain', f'Valet kunde inte sparas: {error}')
                 return
-            logging.info('Språkpaket %s: %s', pack_id, 'på' if form.get('enabled', [''])[0] == '1' else 'av')
+            logging.info('Språkpaket %s: %s', language or pack_id, 'på' if switch_on else 'av')
             self.send_response(303)
             self.send_header('Location', '/settings/models?requested=pack')
             self.send_header('Content-Length', '0')
@@ -1967,7 +2209,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ('/cloud/session/start', '/cloud/session/stop'):
             # A cloud session (app/cloud_session.py): the page only asks; the worker rents, keeps and destroys the server.
             try:
-                cloud_session.request(DATABASE, self.path.rsplit('/', 1)[1])
+                cloud_session.request(DATABASE, self.path.rsplit('/', 1)[1],
+                                      reset_cloud_default=os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1')
             except (ValueError, sqlite3.Error) as error:
                 self.respond(400, 'text/plain', str(error))
                 return
@@ -2144,6 +2387,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(303)
             self.send_header('Location', '/queue?job=deleted' if form.get('return_kind', [''])[0] == 'queue'
                              else library_return_path(item['kind'], 'deleted', library_show(form.get('return_show', [''])[0])))
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if self.path in ('/jobs/history/clear', '/jobs/history/show'):
+            try:
+                if self.path.endswith('clear'):
+                    job_history.hide(DATABASE, [job['id'] for job in latest_jobs(DATABASE).values() if job.get('status') not in ACTIVE])
+                else:
+                    job_history.show_all(DATABASE)
+            except (sqlite3.Error, ValueError):
+                self.respond(503, 'text/plain', 'Listan kunde inte ändras.')
+                return
+            self.send_response(303)
+            self.send_header('Location', '/queue')
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
@@ -2451,6 +2708,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.redirect('/login?next=' + quote(path + ('?' + query_string if query_string else ''), safe=''))
             return
+        if path == '/dev/acoustic' and not acoustic_report.enabled():
+            self.respond(404, "text/plain", "Not found")
+            return
+        if path == '/dev/performance' and not job_performance.enabled():
+            self.respond(404, "text/plain", "Not found")
+            return
         if path == '/api/scan-status':
             self.respond(200, 'application/json', json.dumps(SCAN_STATUS.snapshot()))
             return
@@ -2480,7 +2743,10 @@ class Handler(BaseHTTPRequestHandler):
                             if candidate.get('path') == media_path and candidate.get(exists_key))
                 subtitle = Path(item[path_key]).resolve()
                 allowed = tuple(Path(root).resolve() for root in ('/tv', '/movies', '/extra'))
-                if not any(subtitle.is_relative_to(root) for root in allowed):
+                if isolated_outputs():
+                    if subtitle not in {p.resolve() for p in subtitle_candidates(media_path, lang)}:
+                        raise ValueError()
+                elif not any(subtitle.is_relative_to(root) for root in allowed):
                     raise ValueError()
                 content = subtitle.read_text(encoding='utf-8-sig')
             except (StopIteration, KeyError, OSError, ValueError):
@@ -2526,12 +2792,12 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, 'text/html', body)
             return
         if path not in ("/", "/library", "/settings", "/settings/theme", "/settings/media", "/settings/cloud", "/settings/security",
-                        "/settings/log", "/settings/models", "/queue", "/cleanup", "/report", "/health", "/api/status", "/api/library",
+                        "/settings/log", "/settings/models", "/queue", "/cleanup", "/report", "/dev/acoustic", "/dev/performance", "/health", "/api/status", "/api/library",
                         "/api/jobs", "/api/log"):
             self.respond(404, "application/json", json.dumps({"error": "Not found"}))
             return
         try:
-            data = status()
+            data = status(read_only=True) if path in ("/dev/acoustic", "/dev/performance") else status()
             with sqlite3.connect(DATABASE) as db:
                 saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
             library = json.loads(saved[0]) if saved else {"scanned_at": None, "items": []}
@@ -2546,7 +2812,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, 'application/json', json.dumps({'events': latest_events(DATABASE)}))
             return
         if path in ("/", "/library", "/settings", "/settings/theme", "/settings/media", "/settings/security",
-                    "/settings/cloud", "/settings/log", "/settings/models", "/queue", "/cleanup", "/report"):
+                    "/settings/cloud", "/settings/log", "/settings/models", "/queue", "/cleanup", "/report", "/dev/acoustic",
+                    "/dev/performance"):
             query = parse_qs(urlsplit(self.path).query)
             jobs = latest_jobs(DATABASE)
             display_hardware = dict(data["hardware"])
@@ -2568,8 +2835,10 @@ class Handler(BaseHTTPRequestHandler):
                 content = render_overview_content(library["items"], jobs, display_hardware,
                                                    data["hardware_preference"], SCAN_TOKEN,
                                                    data["ui_language"], cloud_providers,
-                                                   data["cloud_cost_profile"])
-                content = cloud_session.render(cloud_session.load(DATABASE), data["hardware_preference"], SCAN_TOKEN) + content
+                                                   data["cloud_cost_profile"],
+                                                   after_hardware=cloud_session.render(
+                                                       cloud_session.load(DATABASE), data["hardware_preference"], SCAN_TOKEN,
+                                                       always_button=bool(cloud_providers) and isolated_outputs()))
                 page_title, active_nav = t("page_title_overview", data["ui_language"]), "overview"
             elif path == "/settings":
                 content = render_settings_content(data["theme"], data["accent"], display_hardware,
@@ -2585,7 +2854,7 @@ class Handler(BaseHTTPRequestHandler):
                                                    data["include_english_subtitle"],
                                                    data["ui_language"],
                                                    query.get("saved", [""])[0] == "language",
-                                                   cloud_providers)
+                                                   cloud_providers, data["confirm_actions"])
                 content += opensubtitles.render_card(opensubtitles.load_settings(CONFIG), SCAN_TOKEN,
                                                      opensubtitles_notice() if query.get("saved", [""])[0] == "opensubtitles" else '')
                 page_title, active_nav = t("page_title_settings_general", data["ui_language"]), "settings:general"
@@ -2632,7 +2901,7 @@ class Handler(BaseHTTPRequestHandler):
                 notices = {'key': 'API-nyckeln sparades lokalt.', 'removed': 'API-nyckeln togs bort.',
                            'refreshed': 'Listan har uppdaterats.', 'offer': 'Aktuellt pris och serverns land kopierades till din kostnadsplan.'}
                 # The session card here too (the user, 2026-10-28): start and stop the rented server where it is chosen.
-                content = (cloud_session.render(cloud_session.load(DATABASE), data["hardware_preference"], SCAN_TOKEN)
+                content = (cloud_session.render(cloud_session.load(DATABASE), data["hardware_preference"], SCAN_TOKEN, always_button=True)
                            + render_cloud_market(provider, provider in load_keys(CONFIG),
                                                  catalog(CONFIG, provider, gpu_query=gpu_query,
                                                          vram_bands=vram_bands), SCAN_TOKEN,
@@ -2646,10 +2915,15 @@ class Handler(BaseHTTPRequestHandler):
                         return max(1, int(query.get(name, ["1"])[0]))
                     except ValueError:
                         return 1
+                if job_performance.enabled():
+                    jobs = {k: dict(j, _performance_live=job_performance.live(
+                        CONFIG, j, data['instance_id'], data['ui_language'])) for k, j in jobs.items()}
                 content = render_queue_content(library["items"], jobs, SCAN_TOKEN,
                                                 parse_page("queue_page"), parse_page("page"),
-                                                data["ui_language"])
-                content = cloud_session.render(cloud_session.load(DATABASE), data["hardware_preference"], SCAN_TOKEN) + content
+                                                data["ui_language"], job_history.hidden_ids(DATABASE))
+                content = cloud_session.render(
+                    cloud_session.load(DATABASE), data["hardware_preference"], SCAN_TOKEN,
+                    always_button=bool(cloud_providers) and isolated_outputs()) + content
                 if query.get("saved", [""])[0] == "opensubtitles" and opensubtitles_notice():
                     content = (f"<div class='card'><h2>OpenSubtitles</h2><p role='status'>{escape(opensubtitles_notice())}</p></div>"
                                + content)
@@ -2698,6 +2972,30 @@ class Handler(BaseHTTPRequestHandler):
                     subtitle_cleanup.list_trash(CONFIG / "trash"), SCAN_TOKEN, notice, cleanup_page,
                     retention_days=retention_days, lang=ui_lang, scanning=subtitle_cleanup.scan_running())
                 page_title, active_nav = t("page_title_cleanup", data["ui_language"]), "cleanup"
+            elif path == "/dev/acoustic":
+                job = acoustic_report.selected(query_string, jobs, job_history.hidden_ids(DATABASE))
+                if job is None:
+                    self.respond(404, "text/plain", "Not found")
+                    return
+                lang = data["ui_language"]
+                try:
+                    snapshot = acoustic_report.load(CONFIG, job, data["instance_id"])
+                    content = acoustic_view.render(snapshot, lang)
+                except (OSError, ValueError, TypeError, KeyError, OverflowError, RuntimeError):
+                    content = acoustic_view.unavailable(lang)
+                page_title, active_nav = t("acoustic_link", lang), "queue"
+            elif path == "/dev/performance":
+                job = job_performance.selected(query_string, jobs, job_history.hidden_ids(DATABASE))
+                if job is None:
+                    self.respond(404, "text/plain", "Not found")
+                    return
+                lang = data["ui_language"]
+                try:
+                    measured = job_performance.load(CONFIG, job, data["instance_id"])
+                    content = job_performance.render(measured, job, lang)
+                except (OSError, ValueError, TypeError, KeyError, OverflowError, RuntimeError, RecursionError):
+                    content = job_performance.unavailable(lang)
+                page_title, active_nav = t("perf_link", lang), "queue"
             elif path == "/report":
                 try:
                     report_job = int(query.get("job", ["0"])[0])

@@ -1,0 +1,1917 @@
+[
+  {
+    "region": {
+      "start": 100.0,
+      "end": 110.396,
+      "language": "fr",
+      "reader": {
+        "id": "whisper-french"
+      }
+    },
+    "reading": {
+      "text": "bleu vert. rouge jaune gris bleu. vert rouge jaune gris bleu.",
+      "items": [
+        {
+          "start": 2.42,
+          "end": 2.94,
+          "text": "bleu"
+        },
+        {
+          "start": 2.94,
+          "end": 3.1,
+          "text": "vert."
+        },
+        {
+          "start": 8.07,
+          "end": 8.35,
+          "text": "rouge"
+        },
+        {
+          "start": 8.35,
+          "end": 8.49,
+          "text": "jaune"
+        },
+        {
+          "start": 8.53,
+          "end": 8.89,
+          "text": "gris"
+        },
+        {
+          "start": 8.89,
+          "end": 8.99,
+          "text": "bleu."
+        },
+        {
+          "start": 8.99,
+          "end": 9.03,
+          "text": "vert"
+        },
+        {
+          "start": 9.03,
+          "end": 9.03,
+          "text": "rouge"
+        },
+        {
+          "start": 9.03,
+          "end": 9.09,
+          "text": "jaune"
+        },
+        {
+          "start": 9.09,
+          "end": 9.23,
+          "text": "gris"
+        },
+        {
+          "start": 9.23,
+          "end": 9.61,
+          "text": "bleu."
+        }
+      ]
+    },
+    "raw_alignment": {
+      "items": [
+        {
+          "text": "bleu",
+          "start": 2.42,
+          "end": 2.94
+        },
+        {
+          "text": "vert",
+          "start": 2.94,
+          "end": 3.1
+        },
+        {
+          "text": "rouge",
+          "start": 8.07,
+          "end": 8.35
+        },
+        {
+          "text": "jaune",
+          "start": 8.35,
+          "end": 8.49
+        },
+        {
+          "text": "gris",
+          "start": 8.53,
+          "end": 8.89
+        },
+        {
+          "text": "bleu",
+          "start": 8.89,
+          "end": 8.99
+        },
+        {
+          "text": "vert",
+          "start": 8.99,
+          "end": 9.03
+        },
+        {
+          "text": "rouge",
+          "start": 9.03,
+          "end": 9.03
+        },
+        {
+          "text": "jaune",
+          "start": 9.03,
+          "end": 9.09
+        },
+        {
+          "text": "gris",
+          "start": 9.09,
+          "end": 9.23
+        },
+        {
+          "text": "bleu",
+          "start": 9.23,
+          "end": 9.61
+        }
+      ]
+    }
+  },
+  {
+    "region": {
+      "start": 100.0,
+      "end": 118.56,
+      "language": "fr",
+      "reader": {
+        "id": "whisper-french"
+      }
+    },
+    "reading": {
+      "text": "bleu vert rouge jaune gris. bleu vert rouge jaune gris bleu vert. rouge jaune gris. bleu. vert rouge jaune. gris. bleu vert rouge. jaune. gris bleu.",
+      "items": [
+        {
+          "start": 0.85,
+          "end": 0.85,
+          "text": "bleu"
+        },
+        {
+          "start": 0.85,
+          "end": 0.85,
+          "text": "vert"
+        },
+        {
+          "start": 0.85,
+          "end": 1.05,
+          "text": "rouge"
+        },
+        {
+          "start": 1.09,
+          "end": 1.29,
+          "text": "jaune"
+        },
+        {
+          "start": 1.29,
+          "end": 1.55,
+          "text": "gris."
+        },
+        {
+          "start": 1.55,
+          "end": 2.25,
+          "text": "bleu"
+        },
+        {
+          "start": 2.25,
+          "end": 2.31,
+          "text": "vert"
+        },
+        {
+          "start": 2.31,
+          "end": 2.45,
+          "text": "rouge"
+        },
+        {
+          "start": 2.49,
+          "end": 2.61,
+          "text": "jaune"
+        },
+        {
+          "start": 2.73,
+          "end": 2.85,
+          "text": "gris"
+        },
+        {
+          "start": 2.85,
+          "end": 3.07,
+          "text": "bleu"
+        },
+        {
+          "start": 3.07,
+          "end": 3.45,
+          "text": "vert."
+        },
+        {
+          "start": 3.45,
+          "end": 4.65,
+          "text": "rouge"
+        },
+        {
+          "start": 4.65,
+          "end": 4.99,
+          "text": "jaune"
+        },
+        {
+          "start": 4.99,
+          "end": 5.37,
+          "text": "gris."
+        },
+        {
+          "start": 5.37,
+          "end": 7.55,
+          "text": "bleu."
+        },
+        {
+          "start": 9.21,
+          "end": 10.61,
+          "text": "vert"
+        },
+        {
+          "start": 10.61,
+          "end": 10.73,
+          "text": "rouge"
+        },
+        {
+          "start": 10.73,
+          "end": 11.13,
+          "text": "jaune."
+        },
+        {
+          "start": 13.08,
+          "end": 14.36,
+          "text": "gris."
+        },
+        {
+          "start": 14.36,
+          "end": 14.92,
+          "text": "bleu"
+        },
+        {
+          "start": 14.92,
+          "end": 15.26,
+          "text": "vert"
+        },
+        {
+          "start": 15.26,
+          "end": 15.66,
+          "text": "rouge."
+        },
+        {
+          "start": 15.66,
+          "end": 16.84,
+          "text": "jaune."
+        },
+        {
+          "start": 16.84,
+          "end": 17.3,
+          "text": "gris"
+        },
+        {
+          "start": 17.3,
+          "end": 17.7,
+          "text": "bleu."
+        }
+      ]
+    },
+    "raw_alignment": {
+      "items": [
+        {
+          "text": "bleu",
+          "start": 0.85,
+          "end": 0.85
+        },
+        {
+          "text": "vert",
+          "start": 0.85,
+          "end": 0.85
+        },
+        {
+          "text": "rouge",
+          "start": 0.85,
+          "end": 1.05
+        },
+        {
+          "text": "jaune",
+          "start": 1.09,
+          "end": 1.29
+        },
+        {
+          "text": "gris",
+          "start": 1.29,
+          "end": 1.55
+        },
+        {
+          "text": "bleu",
+          "start": 1.55,
+          "end": 2.25
+        },
+        {
+          "text": "vert",
+          "start": 2.25,
+          "end": 2.31
+        },
+        {
+          "text": "rouge",
+          "start": 2.31,
+          "end": 2.45
+        },
+        {
+          "text": "jaune",
+          "start": 2.49,
+          "end": 2.61
+        },
+        {
+          "text": "gris",
+          "start": 2.73,
+          "end": 2.85
+        },
+        {
+          "text": "bleu",
+          "start": 2.85,
+          "end": 3.07
+        },
+        {
+          "text": "vert",
+          "start": 3.07,
+          "end": 3.45
+        },
+        {
+          "text": "rouge",
+          "start": 3.45,
+          "end": 4.65
+        },
+        {
+          "text": "jaune",
+          "start": 4.65,
+          "end": 4.99
+        },
+        {
+          "text": "gris",
+          "start": 4.99,
+          "end": 5.37
+        },
+        {
+          "text": "bleu",
+          "start": 5.37,
+          "end": 7.55
+        },
+        {
+          "text": "vert",
+          "start": 9.21,
+          "end": 10.61
+        },
+        {
+          "text": "rouge",
+          "start": 10.61,
+          "end": 10.73
+        },
+        {
+          "text": "jaune",
+          "start": 10.73,
+          "end": 11.13
+        },
+        {
+          "text": "gris",
+          "start": 13.08,
+          "end": 14.36
+        },
+        {
+          "text": "bleu",
+          "start": 14.36,
+          "end": 14.92
+        },
+        {
+          "text": "vert",
+          "start": 14.92,
+          "end": 15.26
+        },
+        {
+          "text": "rouge",
+          "start": 15.26,
+          "end": 15.66
+        },
+        {
+          "text": "jaune",
+          "start": 15.66,
+          "end": 16.84
+        },
+        {
+          "text": "gris",
+          "start": 16.84,
+          "end": 17.3
+        },
+        {
+          "text": "bleu",
+          "start": 17.3,
+          "end": 17.7
+        }
+      ]
+    }
+  },
+  {
+    "region": {
+      "start": 100.0,
+      "end": 113.592,
+      "language": "fr",
+      "reader": {
+        "id": "whisper-french"
+      }
+    },
+    "reading": {
+      "text": "bleu vert rouge jaune gris bleu vert rouge jaune gris bleu vert rouge jaune gris bleu vert rouge jaune.",
+      "items": [
+        {
+          "start": 2.06,
+          "end": 2.46,
+          "text": "bleu"
+        },
+        {
+          "start": 2.46,
+          "end": 2.52,
+          "text": "vert"
+        },
+        {
+          "start": 2.52,
+          "end": 2.52,
+          "text": "rouge"
+        },
+        {
+          "start": 2.52,
+          "end": 2.58,
+          "text": "jaune"
+        },
+        {
+          "start": 2.58,
+          "end": 2.74,
+          "text": "gris"
+        },
+        {
+          "start": 2.74,
+          "end": 2.84,
+          "text": "bleu"
+        },
+        {
+          "start": 2.84,
+          "end": 3.2,
+          "text": "vert"
+        },
+        {
+          "start": 3.2,
+          "end": 3.34,
+          "text": "rouge"
+        },
+        {
+          "start": 3.34,
+          "end": 3.78,
+          "text": "jaune"
+        },
+        {
+          "start": 3.78,
+          "end": 4.1,
+          "text": "gris"
+        },
+        {
+          "start": 6.98,
+          "end": 7.02,
+          "text": "bleu"
+        },
+        {
+          "start": 7.02,
+          "end": 7.14,
+          "text": "vert"
+        },
+        {
+          "start": 7.14,
+          "end": 7.38,
+          "text": "rouge"
+        },
+        {
+          "start": 7.54,
+          "end": 8.24,
+          "text": "jaune"
+        },
+        {
+          "start": 10.52,
+          "end": 10.68,
+          "text": "gris"
+        },
+        {
+          "start": 10.68,
+          "end": 10.78,
+          "text": "bleu"
+        },
+        {
+          "start": 10.78,
+          "end": 10.9,
+          "text": "vert"
+        },
+        {
+          "start": 10.9,
+          "end": 11.08,
+          "text": "rouge"
+        },
+        {
+          "start": 11.08,
+          "end": 11.28,
+          "text": "jaune."
+        }
+      ]
+    },
+    "raw_alignment": {
+      "items": [
+        {
+          "text": "bleu",
+          "start": 2.06,
+          "end": 2.46
+        },
+        {
+          "text": "vert",
+          "start": 2.46,
+          "end": 2.52
+        },
+        {
+          "text": "rouge",
+          "start": 2.52,
+          "end": 2.52
+        },
+        {
+          "text": "jaune",
+          "start": 2.52,
+          "end": 2.58
+        },
+        {
+          "text": "gris",
+          "start": 2.58,
+          "end": 2.74
+        },
+        {
+          "text": "bleu",
+          "start": 2.74,
+          "end": 2.84
+        },
+        {
+          "text": "vert",
+          "start": 2.84,
+          "end": 3.2
+        },
+        {
+          "text": "rouge",
+          "start": 3.2,
+          "end": 3.34
+        },
+        {
+          "text": "jaune",
+          "start": 3.34,
+          "end": 3.78
+        },
+        {
+          "text": "gris",
+          "start": 3.78,
+          "end": 4.1
+        },
+        {
+          "text": "bleu",
+          "start": 6.98,
+          "end": 7.02
+        },
+        {
+          "text": "vert",
+          "start": 7.02,
+          "end": 7.14
+        },
+        {
+          "text": "rouge",
+          "start": 7.14,
+          "end": 7.38
+        },
+        {
+          "text": "jaune",
+          "start": 7.54,
+          "end": 8.24
+        },
+        {
+          "text": "gris",
+          "start": 10.52,
+          "end": 10.68
+        },
+        {
+          "text": "bleu",
+          "start": 10.68,
+          "end": 10.78
+        },
+        {
+          "text": "vert",
+          "start": 10.78,
+          "end": 10.9
+        },
+        {
+          "text": "rouge",
+          "start": 10.9,
+          "end": 11.08
+        },
+        {
+          "text": "jaune",
+          "start": 11.08,
+          "end": 11.28
+        }
+      ]
+    }
+  },
+  {
+    "region": {
+      "start": 100.0,
+      "end": 160.336,
+      "language": "fr",
+      "reader": {
+        "id": "whisper-french"
+      }
+    },
+    "reading": {
+      "text": "bleu vert rouge. jaune gris bleu vert rouge jaune gris bleu. vert rouge jaune gris. bleu vert rouge jaune gris bleu vert rouge jaune gris bleu vert rouge jaune gris bleu. vert rouge jaune gris bleu. vert rouge jaune gris. bleu vert rouge jaune gris. bleu vert rouge jaune gris bleu vert rouge jaune gris bleu vert. rouge jaune gris. bleu vert rouge jaune gris. bleu vert rouge jaune gris bleu vert rouge jaune. gris bleu. vert rouge jaune gris bleu. vert rouge jaune gris bleu. vert rouge jaune gris bleu vert. rouge jaune gris bleu.",
+      "items": [
+        {
+          "start": 1.71,
+          "end": 2.07,
+          "text": "bleu"
+        },
+        {
+          "start": 2.07,
+          "end": 2.17,
+          "text": "vert"
+        },
+        {
+          "start": 2.17,
+          "end": 2.25,
+          "text": "rouge."
+        },
+        {
+          "start": 2.81,
+          "end": 3.17,
+          "text": "jaune"
+        },
+        {
+          "start": 18.88,
+          "end": 19.04,
+          "text": "gris"
+        },
+        {
+          "start": 19.04,
+          "end": 19.14,
+          "text": "bleu"
+        },
+        {
+          "start": 19.14,
+          "end": 19.36,
+          "text": "vert"
+        },
+        {
+          "start": 19.36,
+          "end": 19.52,
+          "text": "rouge"
+        },
+        {
+          "start": 19.6,
+          "end": 19.76,
+          "text": "jaune"
+        },
+        {
+          "start": 19.76,
+          "end": 19.9,
+          "text": "gris"
+        },
+        {
+          "start": 19.9,
+          "end": 20.22,
+          "text": "bleu."
+        },
+        {
+          "start": 20.22,
+          "end": 21.8,
+          "text": "vert"
+        },
+        {
+          "start": 21.8,
+          "end": 22.02,
+          "text": "rouge"
+        },
+        {
+          "start": 22.02,
+          "end": 22.14,
+          "text": "jaune"
+        },
+        {
+          "start": 22.14,
+          "end": 22.88,
+          "text": "gris."
+        },
+        {
+          "start": 23.48,
+          "end": 23.84,
+          "text": "bleu"
+        },
+        {
+          "start": 23.84,
+          "end": 24.02,
+          "text": "vert"
+        },
+        {
+          "start": 24.02,
+          "end": 24.36,
+          "text": "rouge"
+        },
+        {
+          "start": 24.36,
+          "end": 24.9,
+          "text": "jaune"
+        },
+        {
+          "start": 24.92,
+          "end": 25.26,
+          "text": "gris"
+        },
+        {
+          "start": 25.26,
+          "end": 25.66,
+          "text": "bleu"
+        },
+        {
+          "start": 25.66,
+          "end": 25.86,
+          "text": "vert"
+        },
+        {
+          "start": 25.86,
+          "end": 26.22,
+          "text": "rouge"
+        },
+        {
+          "start": 26.26,
+          "end": 27.22,
+          "text": "jaune"
+        },
+        {
+          "start": 27.22,
+          "end": 27.44,
+          "text": "gris"
+        },
+        {
+          "start": 27.44,
+          "end": 27.58,
+          "text": "bleu"
+        },
+        {
+          "start": 27.58,
+          "end": 28.12,
+          "text": "vert"
+        },
+        {
+          "start": 28.18,
+          "end": 29.28,
+          "text": "rouge"
+        },
+        {
+          "start": 29.28,
+          "end": 29.5,
+          "text": "jaune"
+        },
+        {
+          "start": 29.5,
+          "end": 29.64,
+          "text": "gris"
+        },
+        {
+          "start": 29.64,
+          "end": 30.1,
+          "text": "bleu."
+        },
+        {
+          "start": 31.18,
+          "end": 31.54,
+          "text": "vert"
+        },
+        {
+          "start": 31.54,
+          "end": 32.1,
+          "text": "rouge"
+        },
+        {
+          "start": 32.16,
+          "end": 33.1,
+          "text": "jaune"
+        },
+        {
+          "start": 33.1,
+          "end": 33.22,
+          "text": "gris"
+        },
+        {
+          "start": 33.22,
+          "end": 33.42,
+          "text": "bleu."
+        },
+        {
+          "start": 34.06,
+          "end": 34.12,
+          "text": "vert"
+        },
+        {
+          "start": 34.12,
+          "end": 34.56,
+          "text": "rouge"
+        },
+        {
+          "start": 34.56,
+          "end": 34.82,
+          "text": "jaune"
+        },
+        {
+          "start": 35.02,
+          "end": 35.22,
+          "text": "gris."
+        },
+        {
+          "start": 35.62,
+          "end": 35.9,
+          "text": "bleu"
+        },
+        {
+          "start": 35.9,
+          "end": 36.0,
+          "text": "vert"
+        },
+        {
+          "start": 36.0,
+          "end": 36.08,
+          "text": "rouge"
+        },
+        {
+          "start": 36.08,
+          "end": 36.22,
+          "text": "jaune"
+        },
+        {
+          "start": 36.3,
+          "end": 36.44,
+          "text": "gris."
+        },
+        {
+          "start": 37.92,
+          "end": 38.28,
+          "text": "bleu"
+        },
+        {
+          "start": 38.28,
+          "end": 38.42,
+          "text": "vert"
+        },
+        {
+          "start": 38.42,
+          "end": 38.5,
+          "text": "rouge"
+        },
+        {
+          "start": 38.5,
+          "end": 38.64,
+          "text": "jaune"
+        },
+        {
+          "start": 38.64,
+          "end": 38.72,
+          "text": "gris"
+        },
+        {
+          "start": 38.72,
+          "end": 38.88,
+          "text": "bleu"
+        },
+        {
+          "start": 38.88,
+          "end": 39.08,
+          "text": "vert"
+        },
+        {
+          "start": 39.08,
+          "end": 39.16,
+          "text": "rouge"
+        },
+        {
+          "start": 39.16,
+          "end": 39.2,
+          "text": "jaune"
+        },
+        {
+          "start": 39.2,
+          "end": 39.32,
+          "text": "gris"
+        },
+        {
+          "start": 39.32,
+          "end": 39.52,
+          "text": "bleu"
+        },
+        {
+          "start": 39.52,
+          "end": 39.64,
+          "text": "vert."
+        },
+        {
+          "start": 39.92,
+          "end": 40.28,
+          "text": "rouge"
+        },
+        {
+          "start": 40.28,
+          "end": 40.38,
+          "text": "jaune"
+        },
+        {
+          "start": 40.38,
+          "end": 40.94,
+          "text": "gris."
+        },
+        {
+          "start": 40.94,
+          "end": 41.88,
+          "text": "bleu"
+        },
+        {
+          "start": 41.88,
+          "end": 42.06,
+          "text": "vert"
+        },
+        {
+          "start": 42.1,
+          "end": 42.2,
+          "text": "rouge"
+        },
+        {
+          "start": 42.2,
+          "end": 42.28,
+          "text": "jaune"
+        },
+        {
+          "start": 42.28,
+          "end": 42.56,
+          "text": "gris."
+        },
+        {
+          "start": 43.5,
+          "end": 43.86,
+          "text": "bleu"
+        },
+        {
+          "start": 43.86,
+          "end": 43.96,
+          "text": "vert"
+        },
+        {
+          "start": 43.96,
+          "end": 44.08,
+          "text": "rouge"
+        },
+        {
+          "start": 44.08,
+          "end": 44.24,
+          "text": "jaune"
+        },
+        {
+          "start": 44.24,
+          "end": 44.36,
+          "text": "gris"
+        },
+        {
+          "start": 44.36,
+          "end": 44.42,
+          "text": "bleu"
+        },
+        {
+          "start": 44.42,
+          "end": 44.44,
+          "text": "vert"
+        },
+        {
+          "start": 44.44,
+          "end": 44.54,
+          "text": "rouge"
+        },
+        {
+          "start": 44.54,
+          "end": 44.74,
+          "text": "jaune."
+        },
+        {
+          "start": 48.14,
+          "end": 48.5,
+          "text": "gris"
+        },
+        {
+          "start": 48.5,
+          "end": 48.62,
+          "text": "bleu."
+        },
+        {
+          "start": 52.86,
+          "end": 52.94,
+          "text": "vert"
+        },
+        {
+          "start": 52.94,
+          "end": 53.06,
+          "text": "rouge"
+        },
+        {
+          "start": 53.06,
+          "end": 53.28,
+          "text": "jaune"
+        },
+        {
+          "start": 53.28,
+          "end": 53.68,
+          "text": "gris"
+        },
+        {
+          "start": 53.68,
+          "end": 54.02,
+          "text": "bleu."
+        },
+        {
+          "start": 54.02,
+          "end": 54.1,
+          "text": "vert"
+        },
+        {
+          "start": 54.1,
+          "end": 54.22,
+          "text": "rouge"
+        },
+        {
+          "start": 54.28,
+          "end": 54.36,
+          "text": "jaune"
+        },
+        {
+          "start": 54.36,
+          "end": 54.38,
+          "text": "gris"
+        },
+        {
+          "start": 54.38,
+          "end": 54.78,
+          "text": "bleu."
+        },
+        {
+          "start": 54.78,
+          "end": 55.02,
+          "text": "vert"
+        },
+        {
+          "start": 55.02,
+          "end": 55.14,
+          "text": "rouge"
+        },
+        {
+          "start": 55.14,
+          "end": 55.28,
+          "text": "jaune"
+        },
+        {
+          "start": 55.28,
+          "end": 55.62,
+          "text": "gris"
+        },
+        {
+          "start": 55.62,
+          "end": 55.62,
+          "text": "bleu"
+        },
+        {
+          "start": 55.62,
+          "end": 56.44,
+          "text": "vert."
+        },
+        {
+          "start": 56.44,
+          "end": 57.02,
+          "text": "rouge"
+        },
+        {
+          "start": 57.02,
+          "end": 57.22,
+          "text": "jaune"
+        },
+        {
+          "start": 57.22,
+          "end": 57.34,
+          "text": "gris"
+        },
+        {
+          "start": 57.34,
+          "end": 57.98,
+          "text": "bleu."
+        }
+      ]
+    },
+    "raw_alignment": {
+      "items": [
+        {
+          "text": "bleu",
+          "start": 1.71,
+          "end": 2.07
+        },
+        {
+          "text": "vert",
+          "start": 2.07,
+          "end": 2.17
+        },
+        {
+          "text": "rouge",
+          "start": 2.17,
+          "end": 2.25
+        },
+        {
+          "text": "jaune",
+          "start": 2.81,
+          "end": 3.17
+        },
+        {
+          "text": "gris",
+          "start": 18.88,
+          "end": 19.04
+        },
+        {
+          "text": "bleu",
+          "start": 19.04,
+          "end": 19.14
+        },
+        {
+          "text": "vert",
+          "start": 19.14,
+          "end": 19.36
+        },
+        {
+          "text": "rouge",
+          "start": 19.36,
+          "end": 19.52
+        },
+        {
+          "text": "jaune",
+          "start": 19.6,
+          "end": 19.76
+        },
+        {
+          "text": "gris",
+          "start": 19.76,
+          "end": 19.9
+        },
+        {
+          "text": "bleu",
+          "start": 19.9,
+          "end": 20.22
+        },
+        {
+          "text": "vert",
+          "start": 20.22,
+          "end": 21.8
+        },
+        {
+          "text": "rouge",
+          "start": 21.8,
+          "end": 22.02
+        },
+        {
+          "text": "jaune",
+          "start": 22.02,
+          "end": 22.14
+        },
+        {
+          "text": "gris",
+          "start": 22.14,
+          "end": 22.88
+        },
+        {
+          "text": "bleu",
+          "start": 23.48,
+          "end": 23.84
+        },
+        {
+          "text": "vert",
+          "start": 23.84,
+          "end": 24.02
+        },
+        {
+          "text": "rouge",
+          "start": 24.02,
+          "end": 24.36
+        },
+        {
+          "text": "jaune",
+          "start": 24.36,
+          "end": 24.9
+        },
+        {
+          "text": "gris",
+          "start": 24.92,
+          "end": 25.26
+        },
+        {
+          "text": "bleu",
+          "start": 25.26,
+          "end": 25.66
+        },
+        {
+          "text": "vert",
+          "start": 25.66,
+          "end": 25.86
+        },
+        {
+          "text": "rouge",
+          "start": 25.86,
+          "end": 26.22
+        },
+        {
+          "text": "jaune",
+          "start": 26.26,
+          "end": 27.22
+        },
+        {
+          "text": "gris",
+          "start": 27.22,
+          "end": 27.44
+        },
+        {
+          "text": "bleu",
+          "start": 27.44,
+          "end": 27.58
+        },
+        {
+          "text": "vert",
+          "start": 27.58,
+          "end": 28.12
+        },
+        {
+          "text": "rouge",
+          "start": 28.18,
+          "end": 29.28
+        },
+        {
+          "text": "jaune",
+          "start": 29.28,
+          "end": 29.5
+        },
+        {
+          "text": "gris",
+          "start": 29.5,
+          "end": 29.64
+        },
+        {
+          "text": "bleu",
+          "start": 29.64,
+          "end": 30.1
+        },
+        {
+          "text": "vert",
+          "start": 31.18,
+          "end": 31.54
+        },
+        {
+          "text": "rouge",
+          "start": 31.54,
+          "end": 32.1
+        },
+        {
+          "text": "jaune",
+          "start": 32.16,
+          "end": 33.1
+        },
+        {
+          "text": "gris",
+          "start": 33.1,
+          "end": 33.22
+        },
+        {
+          "text": "bleu",
+          "start": 33.22,
+          "end": 33.42
+        },
+        {
+          "text": "vert",
+          "start": 34.06,
+          "end": 34.12
+        },
+        {
+          "text": "rouge",
+          "start": 34.12,
+          "end": 34.56
+        },
+        {
+          "text": "jaune",
+          "start": 34.56,
+          "end": 34.82
+        },
+        {
+          "text": "gris",
+          "start": 35.02,
+          "end": 35.22
+        },
+        {
+          "text": "bleu",
+          "start": 35.62,
+          "end": 35.9
+        },
+        {
+          "text": "vert",
+          "start": 35.9,
+          "end": 36.0
+        },
+        {
+          "text": "rouge",
+          "start": 36.0,
+          "end": 36.08
+        },
+        {
+          "text": "jaune",
+          "start": 36.08,
+          "end": 36.22
+        },
+        {
+          "text": "gris",
+          "start": 36.3,
+          "end": 36.44
+        },
+        {
+          "text": "bleu",
+          "start": 37.92,
+          "end": 38.28
+        },
+        {
+          "text": "vert",
+          "start": 38.28,
+          "end": 38.42
+        },
+        {
+          "text": "rouge",
+          "start": 38.42,
+          "end": 38.5
+        },
+        {
+          "text": "jaune",
+          "start": 38.5,
+          "end": 38.64
+        },
+        {
+          "text": "gris",
+          "start": 38.64,
+          "end": 38.72
+        },
+        {
+          "text": "bleu",
+          "start": 38.72,
+          "end": 38.88
+        },
+        {
+          "text": "vert",
+          "start": 38.88,
+          "end": 39.08
+        },
+        {
+          "text": "rouge",
+          "start": 39.08,
+          "end": 39.16
+        },
+        {
+          "text": "jaune",
+          "start": 39.16,
+          "end": 39.2
+        },
+        {
+          "text": "gris",
+          "start": 39.2,
+          "end": 39.32
+        },
+        {
+          "text": "bleu",
+          "start": 39.32,
+          "end": 39.52
+        },
+        {
+          "text": "vert",
+          "start": 39.52,
+          "end": 39.64
+        },
+        {
+          "text": "rouge",
+          "start": 39.92,
+          "end": 40.28
+        },
+        {
+          "text": "jaune",
+          "start": 40.28,
+          "end": 40.38
+        },
+        {
+          "text": "gris",
+          "start": 40.38,
+          "end": 40.94
+        },
+        {
+          "text": "bleu",
+          "start": 40.94,
+          "end": 41.88
+        },
+        {
+          "text": "vert",
+          "start": 41.88,
+          "end": 42.06
+        },
+        {
+          "text": "rouge",
+          "start": 42.1,
+          "end": 42.2
+        },
+        {
+          "text": "jaune",
+          "start": 42.2,
+          "end": 42.28
+        },
+        {
+          "text": "gris",
+          "start": 42.28,
+          "end": 42.56
+        },
+        {
+          "text": "bleu",
+          "start": 43.5,
+          "end": 43.86
+        },
+        {
+          "text": "vert",
+          "start": 43.86,
+          "end": 43.96
+        },
+        {
+          "text": "rouge",
+          "start": 43.96,
+          "end": 44.08
+        },
+        {
+          "text": "jaune",
+          "start": 44.08,
+          "end": 44.24
+        },
+        {
+          "text": "gris",
+          "start": 44.24,
+          "end": 44.36
+        },
+        {
+          "text": "bleu",
+          "start": 44.36,
+          "end": 44.42
+        },
+        {
+          "text": "vert",
+          "start": 44.42,
+          "end": 44.44
+        },
+        {
+          "text": "rouge",
+          "start": 44.44,
+          "end": 44.54
+        },
+        {
+          "text": "jaune",
+          "start": 44.54,
+          "end": 44.74
+        },
+        {
+          "text": "gris",
+          "start": 48.14,
+          "end": 48.5
+        },
+        {
+          "text": "bleu",
+          "start": 48.5,
+          "end": 48.62
+        },
+        {
+          "text": "vert",
+          "start": 52.86,
+          "end": 52.94
+        },
+        {
+          "text": "rouge",
+          "start": 52.94,
+          "end": 53.06
+        },
+        {
+          "text": "jaune",
+          "start": 53.06,
+          "end": 53.28
+        },
+        {
+          "text": "gris",
+          "start": 53.28,
+          "end": 53.68
+        },
+        {
+          "text": "bleu",
+          "start": 53.68,
+          "end": 54.02
+        },
+        {
+          "text": "vert",
+          "start": 54.02,
+          "end": 54.1
+        },
+        {
+          "text": "rouge",
+          "start": 54.1,
+          "end": 54.22
+        },
+        {
+          "text": "jaune",
+          "start": 54.28,
+          "end": 54.36
+        },
+        {
+          "text": "gris",
+          "start": 54.36,
+          "end": 54.38
+        },
+        {
+          "text": "bleu",
+          "start": 54.38,
+          "end": 54.78
+        },
+        {
+          "text": "vert",
+          "start": 54.78,
+          "end": 55.02
+        },
+        {
+          "text": "rouge",
+          "start": 55.02,
+          "end": 55.14
+        },
+        {
+          "text": "jaune",
+          "start": 55.14,
+          "end": 55.28
+        },
+        {
+          "text": "gris",
+          "start": 55.28,
+          "end": 55.62
+        },
+        {
+          "text": "bleu",
+          "start": 55.62,
+          "end": 55.62
+        },
+        {
+          "text": "vert",
+          "start": 55.62,
+          "end": 56.44
+        },
+        {
+          "text": "rouge",
+          "start": 56.44,
+          "end": 57.02
+        },
+        {
+          "text": "jaune",
+          "start": 57.02,
+          "end": 57.22
+        },
+        {
+          "text": "gris",
+          "start": 57.22,
+          "end": 57.34
+        },
+        {
+          "text": "bleu",
+          "start": 57.34,
+          "end": 57.98
+        }
+      ]
+    }
+  },
+  {
+    "region": {
+      "start": 100.0,
+      "end": 114.208,
+      "language": "fr",
+      "reader": {
+        "id": "whisper-french"
+      }
+    },
+    "reading": {
+      "text": "bleu vert rouge jaune gris bleu vert rouge. jaune gris bleu vert rouge jaune. gris bleu vert rouge jaune gris bleu. vert rouge jaune gris. bleu vert rouge jaune gris.",
+      "items": [
+        {
+          "start": 2.12,
+          "end": 2.44,
+          "text": "bleu"
+        },
+        {
+          "start": 2.44,
+          "end": 2.58,
+          "text": "vert"
+        },
+        {
+          "start": 2.58,
+          "end": 2.66,
+          "text": "rouge"
+        },
+        {
+          "start": 2.72,
+          "end": 2.76,
+          "text": "jaune"
+        },
+        {
+          "start": 2.76,
+          "end": 2.96,
+          "text": "gris"
+        },
+        {
+          "start": 3.04,
+          "end": 3.12,
+          "text": "bleu"
+        },
+        {
+          "start": 3.18,
+          "end": 3.26,
+          "text": "vert"
+        },
+        {
+          "start": 3.26,
+          "end": 3.42,
+          "text": "rouge."
+        },
+        {
+          "start": 3.42,
+          "end": 4.14,
+          "text": "jaune"
+        },
+        {
+          "start": 4.14,
+          "end": 4.24,
+          "text": "gris"
+        },
+        {
+          "start": 4.24,
+          "end": 4.34,
+          "text": "bleu"
+        },
+        {
+          "start": 4.4,
+          "end": 4.46,
+          "text": "vert"
+        },
+        {
+          "start": 4.46,
+          "end": 4.6,
+          "text": "rouge"
+        },
+        {
+          "start": 4.6,
+          "end": 4.82,
+          "text": "jaune."
+        },
+        {
+          "start": 5.28,
+          "end": 5.6,
+          "text": "gris"
+        },
+        {
+          "start": 5.6,
+          "end": 5.86,
+          "text": "bleu"
+        },
+        {
+          "start": 5.86,
+          "end": 6.08,
+          "text": "vert"
+        },
+        {
+          "start": 6.12,
+          "end": 6.64,
+          "text": "rouge"
+        },
+        {
+          "start": 6.64,
+          "end": 6.74,
+          "text": "jaune"
+        },
+        {
+          "start": 6.74,
+          "end": 6.92,
+          "text": "gris"
+        },
+        {
+          "start": 6.92,
+          "end": 7.16,
+          "text": "bleu."
+        },
+        {
+          "start": 8.0,
+          "end": 8.32,
+          "text": "vert"
+        },
+        {
+          "start": 8.32,
+          "end": 8.46,
+          "text": "rouge"
+        },
+        {
+          "start": 8.46,
+          "end": 8.62,
+          "text": "jaune"
+        },
+        {
+          "start": 8.62,
+          "end": 8.86,
+          "text": "gris."
+        },
+        {
+          "start": 9.78,
+          "end": 10.1,
+          "text": "bleu"
+        },
+        {
+          "start": 10.1,
+          "end": 10.1,
+          "text": "vert"
+        },
+        {
+          "start": 10.1,
+          "end": 10.4,
+          "text": "rouge"
+        },
+        {
+          "start": 10.4,
+          "end": 10.5,
+          "text": "jaune"
+        },
+        {
+          "start": 10.5,
+          "end": 10.78,
+          "text": "gris."
+        }
+      ]
+    },
+    "raw_alignment": {
+      "items": [
+        {
+          "text": "bleu",
+          "start": 2.12,
+          "end": 2.44
+        },
+        {
+          "text": "vert",
+          "start": 2.44,
+          "end": 2.58
+        },
+        {
+          "text": "rouge",
+          "start": 2.58,
+          "end": 2.66
+        },
+        {
+          "text": "jaune",
+          "start": 2.72,
+          "end": 2.76
+        },
+        {
+          "text": "gris",
+          "start": 2.76,
+          "end": 2.96
+        },
+        {
+          "text": "bleu",
+          "start": 3.04,
+          "end": 3.12
+        },
+        {
+          "text": "vert",
+          "start": 3.18,
+          "end": 3.26
+        },
+        {
+          "text": "rouge",
+          "start": 3.26,
+          "end": 3.42
+        },
+        {
+          "text": "jaune",
+          "start": 3.42,
+          "end": 4.14
+        },
+        {
+          "text": "gris",
+          "start": 4.14,
+          "end": 4.24
+        },
+        {
+          "text": "bleu",
+          "start": 4.24,
+          "end": 4.34
+        },
+        {
+          "text": "vert",
+          "start": 4.4,
+          "end": 4.46
+        },
+        {
+          "text": "rouge",
+          "start": 4.46,
+          "end": 4.6
+        },
+        {
+          "text": "jaune",
+          "start": 4.6,
+          "end": 4.82
+        },
+        {
+          "text": "gris",
+          "start": 5.28,
+          "end": 5.6
+        },
+        {
+          "text": "bleu",
+          "start": 5.6,
+          "end": 5.86
+        },
+        {
+          "text": "vert",
+          "start": 5.86,
+          "end": 6.08
+        },
+        {
+          "text": "rouge",
+          "start": 6.12,
+          "end": 6.64
+        },
+        {
+          "text": "jaune",
+          "start": 6.64,
+          "end": 6.74
+        },
+        {
+          "text": "gris",
+          "start": 6.74,
+          "end": 6.92
+        },
+        {
+          "text": "bleu",
+          "start": 6.92,
+          "end": 7.16
+        },
+        {
+          "text": "vert",
+          "start": 8.0,
+          "end": 8.32
+        },
+        {
+          "text": "rouge",
+          "start": 8.32,
+          "end": 8.46
+        },
+        {
+          "text": "jaune",
+          "start": 8.46,
+          "end": 8.62
+        },
+        {
+          "text": "gris",
+          "start": 8.62,
+          "end": 8.86
+        },
+        {
+          "text": "bleu",
+          "start": 9.78,
+          "end": 10.1
+        },
+        {
+          "text": "vert",
+          "start": 10.1,
+          "end": 10.1
+        },
+        {
+          "text": "rouge",
+          "start": 10.1,
+          "end": 10.4
+        },
+        {
+          "text": "jaune",
+          "start": 10.4,
+          "end": 10.5
+        },
+        {
+          "text": "gris",
+          "start": 10.5,
+          "end": 10.78
+        }
+      ]
+    }
+  }
+]

@@ -41,11 +41,17 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual([s.name for s in specs],
                          ["large-v3", "large-v2", "KBLab/kb-whisper-large", "NbAiLab/nb-whisper-large", "Qwen/Qwen3-ASR-1.7B",
                           "Qwen/Qwen3-ForcedAligner-0.6B", "lemuralabs/tamil-asr-qwen3", "silero_vad_v6.onnx",
-                          "gemma3:12b", "gemma4:12b", "translategemma:12b"])
+                          "gemma3:12b", "gemma4:12b", "translategemma:12b",
+                          "nvidia/parakeet-tdt-0.6b-v2", "bofenghuang/whisper-large-v3-french", "fuzziness/whisper-large-v3-it-cv16-ct2",
+                          "primeline/whisper-large-v3-german",
+                          "HiTZ/whisper-large-v3-es", "kotoba-tech/kotoba-whisper-v2.0-faster", "pluttodk/roest-v3-whisper-1.5b-ct2",
+                          "Ash8181/whisper-large-v3-russian-ct2", "Harveenchadha/vakyansh-wav2vec2-tamil-tam-250",
+                          "carlosdanielhernandezmena/wav2vec2-large-xlsr-53-spanish-ep5-944h", "vasista22/whisper-hindi-large-v2",
+                          "FunAudioLLM/SenseVoiceSmall", "speechbrain/lang-id-voxlingua107-ecapa"])
         self.assertEqual({s.role: s.name for s in specs if s.role},
                          {"translation": "gemma3:12b", "review": "gemma4:12b", "candidate": "translategemma:12b"})
-        self.assertEqual({s.kind for s in specs}, {"faster-whisper", "hf", "ollama", "bundled"})
-        self.assertEqual(len({s.id for s in specs}), 11)
+        self.assertEqual({s.kind for s in specs}, {"faster-whisper", "hf", "hf-files", "ollama", "bundled"})
+        self.assertEqual(len({s.id for s in specs}), 24)
 
     def test_a_files_model_needs_a_list_of_files(self):
         for data in ({"models": [entry(kind="hf-files")]}, {"models": [entry(kind="hf-files", files="a.onnx")]},
@@ -72,7 +78,7 @@ class CatalogueTests(unittest.TestCase):
             own.write_text("{trasig", encoding="utf-8")
             result = load_catalogue([own, SHIPPED], environ={})
             self.assertEqual(result.source, SHIPPED)
-            self.assertEqual(len(result.specs), 11)
+            self.assertEqual(len(result.specs), 24)
             self.assertIn("models.json", result.errors[0])
             self.assertEqual(load_catalogue([Path(folder) / "saknas.json"], environ={}).specs, [])
 

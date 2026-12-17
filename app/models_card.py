@@ -4,6 +4,7 @@ The worker (model_manager.py) writes /config/models-status.json; this module onl
 reads it and draws it. Nothing is shown once every model is in place.
 """
 import json
+import os
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
@@ -18,7 +19,14 @@ def load_status(config):
         data = json.loads((Path(config) / "models-status.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) and isinstance(data.get("models"), list) else None
+    if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+        return None
+    from language_packs import with_switches
+    data = with_switches(data, config)
+    if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1':
+        from model_pause import overlay
+        return overlay(data,config)
+    return data
 
 
 def needs_banner(status):
@@ -36,6 +44,8 @@ def _age_seconds(status, now=None):
 
 
 def _state_text(model, lang):
+    if model.get("paused"):
+        return t("models_state_paused", lang)
     state = model.get("state")
     if state == "present":
         return t("models_state_present", lang)
@@ -100,6 +110,172 @@ def _version_text(model, lang):
     return f"<span class='muted'>{escape(t('models_version_unknown', lang))}</span>"
 
 
+_DEV1_FUNCTIONS = {
+    'whisper-large-v3': (0, 0, 'models_function_map'),
+    'silero-vad': (0, 1, 'models_function_specialist_vad'),
+    'parakeet-english-v2': (1, 0, 'models_function_english'),
+    'whisper-kb-swedish': (1, 1, 'models_function_swedish'),
+    'whisper-nb-norwegian': (1, 2, 'models_function_norwegian'),
+    'whisper-french': (1, 3, 'models_function_french'),
+    'whisper-german': (1, 4, 'models_function_german'),
+    'whisper-spanish': (1, 5, 'models_function_spanish'),
+    'kotoba-japanese': (1, 6, 'models_function_japanese'),
+    'whisper-danish': (1, 7, 'models_function_danish'),
+    'whisper-russian': (1, 8, 'models_function_russian'),
+    'qwen3-tamil': (1, 9, 'models_function_tamil'),
+    'whisper-hindi': (1, 10, 'models_function_hindi'),
+    'sensevoice-chinese': (1, 11, 'models_function_chinese'),
+    'whisper-italian': (1, 12, 'models_function_italian'),
+    'ctc-spanish-mx': (1, 5.5, 'models_function_spanish_mx'),
+    'ctc-tamil-aligner': (2, 1, 'models_function_tamil_aligner'),
+    'qwen3-aligner': (2, 0, 'models_function_aligner'),
+    'whisper-large-v2': (4, 0, 'models_function_second_reader'),
+    'qwen3-asr': (0, 2, 'models_function_language_check'),
+    'voxlingua107-lid': (0, 3, 'models_function_third_language_check'),
+    'mrx-dialogue-check': (0, 4, 'models_function_music_check'),
+    'translategemma-translation': (6, 1, 'models_function_inactive'),
+    'gemma-review': (3, 0, 'models_function_judge'),
+}
+_DEV1_GROUPS = ('audio', 'asr', 'timing', 'translation', 'review', 'other', 'inactive')
+_DEV1_GROUP_HEADINGS = {'translation': 'models_group_translation_review'}
+
+
+def _dev1_group_heading(name):
+    return _DEV1_GROUP_HEADINGS.get(name, 'models_group_' + name)
+
+
+def _dev1_function(model):
+    if model.get('id') in _DEV1_FUNCTIONS:
+        return _DEV1_FUNCTIONS[model['id']]
+    return {'translation': (3, 0, 'models_function_translate'),
+            'review': (4, 0, 'models_function_judge'),
+            'candidate': (4, 3, 'models_function_candidate'),
+            'alternative': (3, 1, 'models_function_alternative')}.get(
+                model.get('role'), (5, 0, 'models_function_unknown'))
+
+
+def _pause_button(model, token, lang):
+    value = "0" if model.get("paused") else "1"
+    label = t("models_resume" if model.get("paused") else "models_pause", lang)
+    return ("<form action='/models/pause' method='post' style='display:inline'>"
+            f"<input type='hidden' name='token' value='{escape(token,quote=True)}'>"
+            f"<input type='hidden' name='id' value='{escape(str(model['id']),quote=True)}'>"
+            f"<input type='hidden' name='paused' value='{value}'>"
+            f"<button class='small-button' type='submit'>{escape(label)}</button></form>")
+
+
+def _language_switch(model, token, lang):
+    if not model.get("optional") or not model.get("language"):
+        return ""
+    token_field = f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
+    enabled = bool(model.get("enabled"))
+    if enabled:
+        button = f"<button type='submit' class='small-button'>{escape(t('models_pack_disable', lang))}</button>"
+    else:
+        confirm = escape(t("models_pack_enable_confirm", lang).format(gb=model.get("size_gb", "")), quote=True)
+        button = (f"<button type='submit' class='small-button' onclick=\"return confirm('{confirm}')\">"
+                  f"{escape(t('models_pack_enable', lang))}</button>")
+    switch = ("<form action='/models/pack' method='post' style='display:inline'>" + token_field
+              + f"<input type='hidden' name='language' value='{escape(str(model['language']), quote=True)}'>"
+              f"<input type='hidden' name='enabled' value='{'0' if enabled else '1'}'>{button}</form>")
+    if enabled or model.get("state") != "present":
+        return switch
+    confirm = escape(t("models_remove_confirm", lang), quote=True)
+    return (switch + "<form action='/models/remove' method='post' style='display:inline'>" + token_field
+            + f"<input type='hidden' name='key' value='{escape(str(model.get('kind', '')) + '|' + str(model.get('name', '')), quote=True)}'>"
+            f"<button type='submit' class='danger small-button' onclick=\"return confirm('{confirm}')\">"
+            f"{escape(t('models_pack_remove', lang))}</button></form>")
+
+
+def _actions(model, token, lang):
+    return f"<div class='mactions'>{_pause_button(model, token, lang)}{_language_switch(model, token, lang)}</div>"
+
+
+def _row_state(model, lang):
+    if model.get("optional") and not model.get("enabled"):
+        return t("models_pack_off_disk", lang) if model.get("state") == "present" else t("models_pack_off", lang)
+    return _state_text(model, lang)
+
+
+def _model_table_body(models, lang, dev1, token=""):
+    ordered = sorted(models, key=lambda model: _dev1_function(model)[:2]) if dev1 else models
+    rows, previous_group = [], None
+    for model in ordered:
+        if dev1:
+            group, _, function = _dev1_function(model)
+            if group != previous_group:
+                if previous_group is not None:
+                    rows.append('</tbody>')
+                rows.append("<tbody><tr><th scope='rowgroup' colspan='5'>" +
+                            escape(t(_dev1_group_heading(_DEV1_GROUPS[group]), lang)) + '</th></tr>')
+                previous_group = group
+            purpose = t(function, lang)
+        else:
+            purpose = str(model.get('used_by', ''))
+        rows.append(
+            f"<tr><td>{escape(str(model.get('label', '')))}<br><small class='muted'>{escape(str(model.get('name', '')))}</small></td>"
+            f"<td class='muted'>{escape(purpose)}</td>"
+            f"<td>{escape(str(model.get('size_gb', '')))} GB</td><td>{escape(_row_state(model, lang))}</td>"
+            f"<td>{_version_text(model, lang)}{_actions(model, token, lang) if dev1 else ''}</td></tr>")
+    body = ''.join(rows)
+    return body + '</tbody>' if dev1 and models else '<tbody>' + body + '</tbody>'
+
+
+def model_group(model):
+    name = str(model.get("name", "")).lower()
+    role = str(model.get("role", ""))
+    if role == "review" or name.startswith("gemma4"):
+        return "review"
+    if role in ("translation", "candidate") or name.startswith(("gemma", "translategemma")):
+        return "translation"
+    if model.get("kind") in ("faster-whisper", "hf", "hf-files") or "whisper" in name or "qwen" in name:
+        return "audio"
+    return "other"
+
+
+def render_model_groups(models, lang="sv", dev1=None, token=""):
+    if dev1 is None:
+        dev1 = os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1'
+    if dev1:
+        order = tuple((_dev1_group_heading(name), name) for name in _DEV1_GROUPS)
+        key_of = lambda model: _DEV1_GROUPS[_dev1_function(model)[0]]
+        members = sorted(models, key=lambda model: _dev1_function(model)[:2])
+    else:
+        order = tuple(('models_group_' + name, name) for name in ("audio", "translation", "review", "other"))
+        key_of = model_group
+        members = list(models)
+    groups = {name: [] for _label, name in order}
+    for m in members:
+        groups[key_of(m)].append(m)
+    blocks = []
+    for label_key, name in order:
+        if not groups[name]:
+            continue
+        cards = "".join(
+            "<div class='mcard'>"
+            f"<div class='mname'>{escape(str(m.get('label', '')))}<br><small class='muted'>{escape(str(m.get('name', '')))}</small></div>"
+            f"<div class='mmeta'><span>{escape(str(m.get('size_gb', '')))} GB</span><span>{escape(_row_state(m, lang))}</span><span>{_version_text(m, lang)}</span></div>"
+            + (_actions(m, token, lang) if dev1 else "") + "</div>"
+            for m in groups[name])
+        blocks.append(f"<div class='mgroup'><h3>{escape(t(label_key, lang))}</h3><div class='mgrid'>{cards}</div></div>")
+    return f"<div class='model-groups'>{''.join(blocks)}</div>" if blocks else ""
+
+
+def render_storage_summary(lang="sv"):
+    from model_storage import used_bytes
+    size=used_bytes()
+    if size is None:
+        value=escape(t('models_storage_unavailable',lang))
+    else:
+        number=f"{size/1_000_000_000:,.1f}".replace(',', ' ')
+        if lang=='sv':number=number.replace('.',',')
+        value=number+" <span>GB</span>"
+    return ("<aside class='model-storage' aria-label='"+escape(t('models_storage_heading',lang),quote=True)+"'>"
+            "<span class='model-storage-label'>"+escape(t('models_storage_heading',lang))+"</span>"
+            "<strong class='model-storage-value'>"+value+"</strong>"
+            "<span class='model-storage-note'>"+escape(t('models_storage_note',lang))+"</span></aside>")
+
+
 def render_models_page(status, token, lang="sv", requested=""):
     """Settings > Models: what SubSynq uses, newer versions, and old models that can be removed.
 
@@ -107,16 +283,14 @@ def render_models_page(status, token, lang="sv", requested=""):
     """
     if requested is True:
         requested = "1"
-    heading = f"<h2>{escape(t('models_page_heading', lang))}</h2>"
+    heading = ("<div class='models-heading'>"
+               f"<h2>{escape(t('models_page_heading', lang))}</h2>"+render_storage_summary(lang)+"</div>")
     if not status:
         return (f"<div class='card'>{heading}<p class='muted'>{escape(t('models_page_no_status', lang))}</p></div>")
-    models = [m for m in status.get("models", []) if not m.get("optional")]
-    rows = "".join(
-        f"<tr><td>{escape(str(m.get('label', '')))}<br><small class='muted'>{escape(str(m.get('name', '')))}</small></td>"
-        f"<td class='muted'>{escape(str(m.get('used_by', '')))}</td>"
-        f"<td>{escape(str(m.get('size_gb', '')))} GB</td><td>{escape(_state_text(m, lang))}</td>"
-        f"<td>{_version_text(m, lang)}</td></tr>"
-        for m in models)
+    dev1 = os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1'
+    models = list(status.get("models", [])) if dev1 else [m for m in status.get("models", []) if not m.get("optional")]
+    rows = _model_table_body(models, lang, dev1, token)
+    groups_html = render_model_groups(models, lang, dev1, token)
     errors = "".join(f"<p class='error'>{escape(t('models_catalogue_error', lang).format(error=e))}</p>"
                      for e in status.get("catalogue_errors", []))
     notices = ""
@@ -126,13 +300,14 @@ def render_models_page(status, token, lang="sv", requested=""):
         notices += f"<p class='success' role='status'>{escape(str(status['notice']))}</p>"
     listed = (
         f"<div class='card'>{heading}"
-        f"<p class='muted'>{escape(t('models_page_intro', lang))}</p>"
+        f"<p class='muted'>{escape(t('models_dev1_intro' if dev1 else 'models_page_intro', lang))}</p>"
         f"<p class='muted'>{escape(t('models_page_source', lang).format(path=status.get('source') or '–'))}</p>"
         f"{errors}{notices}"
-        f"<table><thead><tr><th>{escape(t('models_col_model', lang))}</th><th>{escape(t('models_col_used_by', lang))}"
+        f"{groups_html}"
+        f"<table class='models-table'><thead><tr><th>{escape(t('models_col_model', lang))}</th><th>{escape(t('models_col_function' if dev1 else 'models_col_used_by', lang))}"
         f"</th><th>{escape(t('models_col_size', lang))}</th><th>{escape(t('models_col_state', lang))}</th>"
         f"<th>{escape(t('models_col_version', lang))}</th></tr></thead>"
-        f"<tbody>{rows}</tbody></table></div>")
+        f"{rows}</table></div>")
 
     # --- newer versions
     available = [m for m in models if m.get("update") == "available"]
@@ -181,47 +356,61 @@ def render_models_page(status, token, lang="sv", requested=""):
                + f"<table><tbody>{boxes}</tbody></table>"
                f"<p><button type='submit' class='danger small-button' onclick=\"return confirm('{confirm}')\">"
                f"{escape(t('models_remove_button', lang))}</button></p></form></div>")
-    return listed + render_language_packs(status, token, lang) + update + old
+    return listed + ('' if dev1 else render_language_packs(status, token, lang)) + update + old
 
 
-_LANGUAGE_NAMES = {"sv": {"sv": "svenska", "en": "Swedish"}, "no": {"sv": "norska", "en": "Norwegian"}}
+_LANGUAGE_NAMES = {
+    "sv": {"sv": "Svenska", "en": "Swedish"}, "no": {"sv": "Norska", "en": "Norwegian"}, "en": {"sv": "Engelska", "en": "English"},
+    "fr": {"sv": "Franska", "en": "French"}, "de": {"sv": "Tyska", "en": "German"}, "es": {"sv": "Spanska", "en": "Spanish"},
+    "ja": {"sv": "Japanska", "en": "Japanese"}, "da": {"sv": "Danska", "en": "Danish"}, "ru": {"sv": "Ryska", "en": "Russian"},
+    "ta": {"sv": "Tamil", "en": "Tamil"}, "hi": {"sv": "Hindi", "en": "Hindi"}, "zh/yue": {"sv": "Kinesiska (mandarin och kantonesiska)", "en": "Chinese (Mandarin and Cantonese)"},
+}
+
+
+def language_groups(status):
+    groups = {}
+    for model in (status or {}).get("models", []) or []:
+        if isinstance(model, dict) and model.get("optional"):
+            groups.setdefault(str(model.get("language", "")), []).append(model)
+    return list(groups.items())
 
 
 def render_language_packs(status, token, lang="sv"):
-    """The optional language packs: off until switched on, downloaded only then, removable from the disk once off."""
-    packs = [m for m in (status or {}).get("models", []) if m.get("optional")]
-    if not packs:
+    groups = language_groups(status)
+    if not groups:
         return ""
     token_field = f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
-    rows = []
-    for pack in packs:
-        enabled = bool(pack.get("enabled"))
+    blocks = []
+    for language, models in groups:
+        size = round(sum(float(m.get("size_gb") or 0) for m in models), 1)
+        enabled = all(m.get("enabled") for m in models)
+        on_disk = [m for m in models if m.get("state") == "present"]
         if enabled:
-            state = _state_text(pack, lang)
-            toggle = "0"
-            button = (f"<button type='submit' class='small-button'>{escape(t('models_pack_disable', lang))}</button>")
+            state = (_state_text(models[0], lang) if len(models) == 1 else
+                     _state_text(next((m for m in models if m.get("state") != "present"), models[0]), lang))
+            toggle, button = "0", f"<button type='submit' class='small-button'>{escape(t('models_pack_disable', lang))}</button>"
         else:
-            state = t("models_pack_off_disk", lang) if pack.get("state") == "present" else t("models_pack_off", lang)
-            toggle = "1"
-            confirm = escape(t("models_pack_enable_confirm", lang).format(gb=pack.get("size_gb", "")), quote=True)
-            button = (f"<button type='submit' class='small-button' onclick=\"return confirm('{confirm}')\">"
-                      f"{escape(t('models_pack_enable', lang))}</button>")
+            state = t("models_pack_off_disk", lang) if on_disk else t("models_pack_off", lang)
+            confirm = escape(t("models_pack_enable_confirm", lang).format(gb=size), quote=True)
+            toggle, button = "1", (f"<button type='submit' class='small-button' onclick=\"return confirm('{confirm}')\">"
+                                   f"{escape(t('models_pack_enable', lang))}</button>")
         switch = ("<form action='/models/pack' method='post' style='display:inline'>" + token_field
-                  + f"<input type='hidden' name='id' value='{escape(str(pack.get('id', '')), quote=True)}'>"
+                  + f"<input type='hidden' name='language' value='{escape(language, quote=True)}'>"
                   f"<input type='hidden' name='enabled' value='{toggle}'>{button}</form>")
         remove = ""
-        if not enabled and pack.get("state") == "present":
+        if not enabled and on_disk:
             confirm = escape(t("models_remove_confirm", lang), quote=True)
-            remove = ("<form action='/models/remove' method='post' style='display:inline'>" + token_field
-                      + f"<input type='hidden' name='key' value='{escape(str(pack.get('kind', '')) + '|' + str(pack.get('name', '')), quote=True)}'>"
-                      f"<button type='submit' class='danger small-button' onclick=\"return confirm('{confirm}')\">"
+            keys = "".join(f"<input type='hidden' name='key' value='{escape(str(m.get('kind', '')) + '|' + str(m.get('name', '')), quote=True)}'>" for m in on_disk)
+            remove = ("<form action='/models/remove' method='post' style='display:inline'>" + token_field + keys
+                      + f"<button type='submit' class='danger small-button' onclick=\"return confirm('{confirm}')\">"
                       f"{escape(t('models_pack_remove', lang))}</button></form>")
-        language = _LANGUAGE_NAMES.get(str(pack.get("language", "")), {}).get(lang) or str(pack.get("language", ""))
+        name = _LANGUAGE_NAMES.get(language, {}).get(lang) or language
+        listing = "".join(f"<li>{escape(str(m.get('label', '')))} <small class='muted'>{escape(str(m.get('name', '')))} · "
+                          f"{escape(str(m.get('size_gb', '')))} GB</small></li>" for m in models)
         # Stacked blocks, not a table: a row of buttons beside four columns is cut off on a phone (390/360 px).
-        rows.append(f"<div class='language-pack' style='padding:12px 0;border-top:1px solid var(--bd)'>"
-                    f"<strong>{escape(str(pack.get('label', '')))}</strong> <small class='muted'>{escape(str(pack.get('name', '')))}</small>"
-                    f"<p class='muted' style='margin:4px 0 10px'>{escape(t('models_col_language', lang))}: {escape(language)} · "
-                    f"{escape(str(pack.get('size_gb', '')))} GB · <span data-pack-state>{escape(state)}</span></p>"
-                    f"<div style='display:flex;flex-wrap:wrap;gap:8px'>{switch}{remove}</div></div>")
+        blocks.append(f"<div class='language-pack' style='padding:12px 0;border-top:1px solid var(--bd)'>"
+                      f"<strong>{escape(name)}</strong> <small class='muted'>{escape(str(size))} GB · <span data-pack-state>{escape(state)}</span></small>"
+                      f"<ul class='muted' style='margin:4px 0 10px;padding-left:18px'>{listing}</ul>"
+                      f"<div style='display:flex;flex-wrap:wrap;gap:8px'>{switch}{remove}</div></div>")
     return (f"<div class='card'><h2>{escape(t('models_packs_heading', lang))}</h2>"
-            f"<p class='muted'>{escape(t('models_packs_intro', lang))}</p>{''.join(rows)}</div>")
+            f"<p class='muted'>{escape(t('models_packs_intro', lang))}</p>{''.join(blocks)}</div>")

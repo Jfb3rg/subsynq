@@ -416,6 +416,33 @@ class SlowHostTests(KeepServerBase):
             self.assertFalse(worker.cloud_host_fault({'status': 'error', 'error': text}), text)
         self.assertFalse(worker.cloud_host_fault({'status': 'ready'}))
 
+    def test_silero_cuda_initialization_failure_uses_existing_three_host_limit(self):
+        payload = {'status': 'error', 'error': 'Silero VAD: NVIDIA driver too old'}
+        result, error = self.run_rent(self.offers('m1', 'm2'), slow=(), faulty={'501': payload})
+        self.assertIsNone(error)
+        self.assertEqual(result[1], 502)
+        self.assertEqual(self.destroyed, [501])
+        result, error = self.run_rent(self.offers('m1', 'm2', 'm3', 'm4'), slow=(),
+                                     faulty={str(i): payload for i in (501, 502, 503)})
+        self.assertIsNone(result)
+        self.assertIn('driver too old', str(error))
+        self.assertEqual(self.destroyed, [501, 502, 503])
+
+    def test_start_failure_logs_are_saved_before_reset_and_destruction(self):
+        events = []
+        destroy = worker.destroy_cloud_gpu
+        def cleanup(provider, instance):
+            events.append('destroy')
+            return destroy(provider, instance)
+        with patch.object(worker, 'record_cloud_logs', side_effect=lambda *a, **k: events.append('logs')) as logs, \
+                patch.object(worker, 'reset_opener', side_effect=lambda: events.append('reset')), \
+                patch.object(worker, 'destroy_cloud_gpu', side_effect=cleanup):
+            result, error = self.run_rent(self.offers('m1'), slow=(), faulty={'501': self.CUDA_FAULT})
+        self.assertIsNone(result)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(events[:3], ['logs', 'reset', 'destroy'])
+        self.assertTrue(logs.call_args.kwargs['startup'])
+
     def test_a_single_slow_host_with_no_alternative_waits_until_the_normal_limit(self):
         result, error = self.run_rent(self.offers('m1'))
         self.assertIsInstance(error, RuntimeError)

@@ -57,6 +57,23 @@ class QwenConnectionTests(unittest.TestCase):
                 error, self.response()]), patch.object(worker.time, 'sleep'):
             self.assertEqual(worker.qwen_request_json('http://qwen')['status'], 'ok')
 
+    def test_stopped_child_retries_exactly_once_with_original_audio(self):
+        request = worker.urllib.request.Request('http://qwen/specialist/parakeet-en-v2', data=b'original audio')
+
+        def stopped_child():
+            payload = json.dumps({'error': 'Qwen-processen tog för lång tid och avbröts.'}).encode()
+            return urllib.error.HTTPError(request.full_url, 500, 'timed out', {}, io.BytesIO(payload))
+
+        with patch.object(worker.urllib.request, 'urlopen', side_effect=[stopped_child(), self.response()]) as opening, \
+                patch.object(worker.time, 'sleep'):
+            self.assertEqual(worker.qwen_request_json(request)['status'], 'ok')
+        self.assertEqual([call.args[0] for call in opening.call_args_list], [request, request])
+
+        with patch.object(worker.urllib.request, 'urlopen', side_effect=[stopped_child(), stopped_child()]) as opening, \
+                patch.object(worker.time, 'sleep'), self.assertRaisesRegex(RuntimeError, 'för lång tid'):
+            worker.qwen_request_json(request)
+        self.assertEqual(opening.call_count, 2)
+
     def test_server_model_failure_and_bad_request_are_not_retried(self):
         for code in (400, 500):
             with self.subTest(code=code):

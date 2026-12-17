@@ -376,6 +376,9 @@ def fetch(config, media_path, user_agent, *, opener=None, speech=None):
 
     `speech(media) -> (speech intervals, windows)` is the worker's speech detector; without it a file that needs the timing check
     raises NeedsTimingCheck, so the web server can hand it to the worker."""
+    from subtitle_paths import isolated
+    if isolated():
+        raise OpenSubtitlesError('Dev.1 hanterar bara dev1-undertexter; OpenSubtitles är inte aktiverat i försöket.')
     settings = load_settings(config)
     if not settings['enabled'] or not settings['api_key']:
         raise OpenSubtitlesError('Nödlösningen med OpenSubtitles är inte påslagen under Inställningar.')

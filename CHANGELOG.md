@@ -6,6 +6,13 @@ De äldre posterna nedan beskriver läget vid respektive version. Senare
 rättelser gäller framför äldre slutsatser. Detta är inte en fullständig lista
 över varje version; mellanliggande ändringar finns i Git-historiken.
 
+## 0.8.545
+
+- Grundmodeller och valbara språkpaket visas separat. I modellvyn ser du hur mycket utrymme modellerna använder.
+- Tidsberäkningen tar bättre hänsyn till längden på det valda ljudspåret och korta ord vid replikgränser.
+- Flera kontroller av översättningar, namn, siffror och nekande uttryck har förbättrats.
+- Starten av talanalysen på moln-GPU har rättats. När hela ljudspåret analyseras i molnet kan hela det valda ljudspåret skickas dit.
+
 ## 0.8.401
 
 - Moln-GPU skickar även talintervallsdetekteringen till den hyrda servern och stoppar om rätt GPU-stöd saknas.
@@ -350,7 +357,7 @@ Samlad utgåva av utvecklingsversionerna 0.8.267–0.8.334.
 
 ## 0.8.231
 
-- **Varje serie får sin egen rubrik.** I ett bibliotek som `/tv/Animation/Gummi Bears/Season 1/…` eller `/tv/Tv Shows/Grimm/Season 2/…` blev kategorimappen ("Animation", "Tv Shows") rubrik och alla seriers säsonger lades ihop under den. Nu läses serien ur mappen ovanför säsongsmappen (även när varje avsnitt ligger i en egen mapp), och kategorin visas som liten text bredvid ("Animation · 2 säsonger · 67 avsnitt"). Samma serienamn i två kategorier blir två grupper. Fungerar direkt på redan sparade skanningar, utan ny skanning.
+- **Varje serie får sin egen rubrik.** I ett bibliotek som `/tv/Animation/Sample Series B/Season 1/…` eller `/tv/Tv Shows/Sample Series C/Season 2/…` blev kategorimappen ("Animation", "Tv Shows") rubrik och alla seriers säsonger lades ihop under den. Nu läses serien ur mappen ovanför säsongsmappen (även när varje avsnitt ligger i en egen mapp), och kategorin visas som liten text bredvid ("Animation · 2 säsonger · 67 avsnitt"). Samma serienamn i två kategorier blir två grupper. Fungerar direkt på redan sparade skanningar, utan ny skanning.
 - **Serier-sidan är inte längre seg.** Med 2 200 avsnitt blev sidan 4 MB med nästan 3 000 utfällbara block och 1 750 formulär, och webbläsaren tog lång tid på sig (särskilt vid varje automatisk omladdning). I bibliotek med över 300 avsnitt listas nu bara serierna (cirka 60 kB för 52 serier), och en serie hämtar sina säsonger när den öppnas (`/library/series`, runt 60 ms). Öppna serier och säsonger kommer ihåg sitt läge vid omladdning. "Välj alla saknade" gäller de serier som är öppna.
 
 ## 0.8.230

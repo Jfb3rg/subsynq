@@ -573,6 +573,10 @@ IMPERIAL_UNITS = {
 _NUMBER = r'(\d+(?:[.,]\d+)?|' + '|'.join(_NUMBER_WORDS) + r')'
 
 SWEDISH_MEANING_RULE = (
+    'Interpret Swedish verb-particle constructions as a whole. Hålla med någon '
+    '(including håll/håller/höll/hållit med a personal complement) means agree with '
+    'that person or group. It does not mean stay with them, remain attentive, '
+    'or keep watching. Preserve any actual negation of this agreement. '
     'Preserve numeric scales without exchanging currencies: one crore (கோடி, करोड़) is ten million; '
     'one lakh (लाख) is one hundred thousand. Convert the count to Swedish miljoner/miljarder '
     'with the same value, e.g. 500 crore = 5 miljarder, never 500 miljarder. '
@@ -671,6 +675,42 @@ def source_grammar_notes(source):
     return None
 
 
+
+_AGREEMENT_TARGET = re.compile(
+    r'\b(?:hålla|håll|håller|höll|hållit)\s+'
+    r'(?:(?:jag|du|han|hon|vi|ni|de|man)\s+)?'
+    r'(?:(?:inte|aldrig)\s+)?med\s+(?:mig|dig|honom|henne|oss|er|dem|dom)\b', re.IGNORECASE)
+
+_NEGATED_SUBJECT = re.compile(
+    r'\b(?:gör|gjorde|förstår|förstod|kan|kunde|vill|ville|ska|skall|skulle|'
+    r'har|hade|är|var|blir|blev|vet|visste|tycker|tyckte|ser|såg|tror|trodde|'
+    r'tänker|tänkte|kommer|kom|klarar|klarade|behöver|behövde)\s+'
+    r'(?:(?:ju|väl|nog|heller|kanske|visst)\s+){0,2}'
+    r'(?:inte|aldrig)\s+(?:jag|du|han|hon|vi|ni|de)\b', re.IGNORECASE)
+
+
+def target_grammar_notes(target):
+    match = _AGREEMENT_TARGET.search(str(target))
+    notes = None
+    if match:
+        notes = {'target_quote':match.group(), 'lemma':'hålla med någon',
+                'predicate':'agreement with a person or group',
+                'polarity':'Read the complete actual target including auxiliaries and negation; the lemma alone is not a polarity verdict',
+                'valency':'agree with that person/group; not remain with them or continue watching'}
+    order = _NEGATED_SUBJECT.search(str(target))
+    if order:
+        notes = dict(notes or {})
+        notes['word_order'] = {
+            'target_quote':order.group(),
+            'rule':('In inverted Swedish main clauses, a contrastively stressed pronominal '
+                    'subject may follow a sentence adverbial such as inte. Verify the actual '
+                    'subject, fronted constituent and contrast in the full dialogue. This order '
+                    'alone is not faulty grammar. This fact does not establish the grammar, '
+                    'meaning or negation of the whole cue; check those independently.'),
+            'reference':'Svenska Akademiens grammatik, volume 4, Satsadverbial §8, p.94',
+        }
+    return notes
+
 def counted_animal_feet(source):
     """A body-part count, not a travelled distance; require the explicit count relation."""
     return bool(re.search(
@@ -693,12 +733,92 @@ ENGLISH_EXONYMS = {
 }
 ENGLISH_EXONYMS = {english: swedish for english, swedish in ENGLISH_EXONYMS.items() if english != swedish}
 
+_ADDRESS_SETUP = re.compile(r"\b(?:t['’]es|tu es|vous êtes|you are|you['’]re)\s+[^.!?…]+\b(?:de|in|of)\s*$", re.I)
+_ADDRESS_QUESTION = re.compile(r"\b(?:tu|vous|you)\b[^?]*\?\s*$", re.I)
+_FRENCH_NAMED_SUBJECT = re.compile(r"^(?:elle|il)\s+[^,.!?…]+,\s+(?:la|le)\s+([^\W\d_]+)\s*,", re.I)
+_FRENCH_PERSON = re.compile(r"^(?:cette\s+(?:célébrité|femme|personne|journaliste|présentatrice)|ce\s+(?:journaliste|présentateur|monsieur))\b", re.I)
+
+
+def direct_address_place_name(rows, index):
+    row = rows[index]
+    source = str(row.get('source') or '').strip()
+    name = source.rstrip('.,!')
+    if name not in ENGLISH_EXONYMS or not 0 < index < len(rows) - 1:
+        return None
+    before, after = rows[index-1], rows[index+1]
+    first = str(before.get('source') or '').strip()
+    place = re.search(rf'\b{re.escape(name)}[.!]?$', first)
+    if place is None or not _ADDRESS_QUESTION.search(str(after.get('source') or '')):
+        return None
+    setup = first[:place.start()]
+    start = index-1
+    if not setup and index >= 2:
+        start = index-2
+        setup = str(rows[start].get('source') or '')
+    if not _ADDRESS_SETUP.search(setup):
+        return None
+    for left, right in zip(rows[start:index+1], rows[start+1:index+2]):
+        end, begins = left.get('end'), right.get('start')
+        if not (isinstance(end, (int, float)) and isinstance(begins, (int, float)) and 0 <= begins-end <= 1.5):
+            return None
+    return name
+
+
+def person_name_references(rows):
+    known, references = set(), {}
+    for index, row in enumerate(rows):
+        address = direct_address_place_name(rows, index)
+        if address:
+            known.add(address)
+        if not known or index + 1 == len(rows):
+            continue
+        subject = _FRENCH_NAMED_SUBJECT.match(str(row.get('source') or '').strip())
+        following = rows[index + 1]
+        if subject is None or subject[1] not in known or not _FRENCH_PERSON.match(str(following.get('source') or '').strip()):
+            continue
+        end, start = row.get('end'), following.get('start')
+        if isinstance(end, (int, float)) and isinstance(start, (int, float)) and 0 <= start - end <= 1.5:
+            references[row['id']] = subject[1]
+    return references
+
+
+def person_name_geography(target, name):
+    return re.match(rf'^\s*({re.escape(ENGLISH_EXONYMS[name])})\b', target, re.I)
+
+
+_FRENCH_SELF_STAGE = re.compile(
+    r"\b(?:pourquoi|d['’]où vient)\s+ce besoin de\s+(?P<person>me|te|se|nous|vous)\s+mettre en scène\b", re.I)
+_SWEDISH_STAGE_CALQUE = re.compile(r'\bsätta upp en scen (?:för|åt) (?P<person>mig|dig|sig|oss|er)\b', re.I)
+_REFLEXIVE_PERSON = {'me': {'mig'}, 'te': {'dig'}, 'se': {'sig'}, 'nous': {'oss'}, 'vous': {'dig', 'er'}}
+_SWEDISH_SELF = {'mig': 'mig själv', 'dig': 'dig själv', 'sig': 'sig själv', 'oss': 'oss själva', 'er': 'sig'}
+
+
+def french_stage_calque(source, target):
+    origin = _FRENCH_SELF_STAGE.search(source)
+    if origin is None or not source.rstrip().endswith('?'):
+        return None
+    literal = _SWEDISH_STAGE_CALQUE.search(target)
+    if literal and literal['person'].casefold() in _REFLEXIVE_PERSON[origin['person'].casefold()]:
+        return origin, literal
+    return None
+
+
+def repair_french_stage_calque(source, target):
+    found = french_stage_calque(source, target)
+    if not found:
+        return target
+    _, literal = found
+    verb = 'Iscensätta' if literal.group()[0].isupper() else 'iscensätta'
+    reflexive = _SWEDISH_SELF[literal['person'].casefold()]
+    return target[:literal.start()] + f'{verb} {reflexive}' + target[literal.end():]
+
 
 def swedish_context_flags(rows, target_key='sv'):
     """Narrow, source-anchored checks for observed word-sense errors, not guessed audio."""
     if target_key != 'sv':
         return []
     flags = []
+    references = person_name_references(rows)
     for index, row in enumerate(rows):
         source, target = str(row.get('source', '')), str(row.get('sv') or '')
         s, t = source.casefold(), target.casefold()
@@ -813,7 +933,18 @@ def swedish_context_flags(rows, target_key='sv'):
             findings.append((_INTERCEPT.search(source).group(), wrong_intercept,
                              f'Intercept är att genskjuta (hinna ifatt och stoppa på vägen) eller, om ett meddelande, att snappa upp; '
                              f'"{wrong_intercept}" betyder något annat.'))
+        if stage := french_stage_calque(source, target):
+            findings.append((stage[0].group(), stage[1].group(),
+                             'Frågan gäller personens sätt att iscensätta sig själv. Bevara den reflexiva betydelsen.'))
+        address = direct_address_place_name(rows, index)
+        if address and target.strip().rstrip('.,!').casefold() == ENGLISH_EXONYMS[address].casefold():
+            findings.append((address, target, 'Ordet används som namn på personen som tilltalas. Behåll personnamnet i den svenska repliken.'))
+        reference = references.get(row['id'])
+        if reference and (geography := person_name_geography(target, reference)):
+            findings.append((reference, geography[1], 'Källans pronomen och den följande repliken syftar på personen. Behåll personnamnet.'))
         for english, swedish in ENGLISH_EXONYMS.items():
+            if english in (address, reference):
+                continue
             # SAMPLE GAMMA (regression case): "attack on Ukraine" became "attack mot Ukraine"; Swedish writes Ukraina.
             kept = re.search(rf'\b{english}\b', target)
             if kept and re.search(rf'\b{english}\b', source) and not re.search(rf'\b{swedish}\b', target):
@@ -1048,11 +1179,14 @@ def file_consistency_flags(rows):
     for index, row in enumerate(rows):
         source, target = str(row.get('source', '')), str(row.get('sv') or '')
         words = re.findall(r'[^\W\d_]+', source)
+        next_address = direct_address_place_name(rows, index+1) if index+1 < len(rows) else None
         only_names = bool(words) and all(name_key(word) in forms or word.casefold() in _CALL_WORDS for word in words)
         for key, written in forms.items():
             if not only_names:
                 break
             form = next((f for f in written if re.search(rf'(?<![\w]){re.escape(f)}(?![\w])', source)), None)
+            if form and form == next_address:
+                continue    # The preceding mention is the geographical use within the confirmed address pattern.
             if form and kept.get(key) and not _close_to(form, target):
                 flags.append({'id': row['id'], 'category': 'meaning', 'source_quote': form, 'target_quote': target,
                               'reason': f'Namnet "{form}" står oöversatt på andra ställen i filen men är översatt eller borta här; skriv det likadant.'})
@@ -1110,12 +1244,90 @@ _EFTER_CLAUSE = re.compile(r"\befter\s+(?:jag|du|han|hon|vi|ni|man)\s+\w+", re.I
 _BARE_ALLIES = re.compile(r"(?<![\w])(?<!de )(?<!De )(?<!DE )(?<!våra )(?<!Våra )(?<!alla )(?<!Alla )allierade\b", re.IGNORECASE)
 
 
+_COMMON_GENDER_DEFINITE = r'(?:teaterleken|leken|situationen|filmen|historien|debatten)'
+_SWEDISH_AGREEMENT_REPAIRS = (
+    (re.compile(r'\b(?P<wrong>vilket)(?=\s+(?:talang|förmåga|prestation|insats)\b)', re.I), 'vilken'),
+    (re.compile(rf'\b(?P<wrong>det)(?=\s+här\s+{_COMMON_GENDER_DEFINITE}\b)', re.I), 'den'),
+    (re.compile(rf'\bden här {_COMMON_GENDER_DEFINITE}\s+är\s+(?:(?:helt|jävla|verkligen|så)\s+)*(?P<wrong>idiotiskt)(?=\s*[.!?…]*\s*$)', re.I), 'idiotisk'),
+)
+
+
+def repair_swedish_agreement(text):
+    for pattern, replacement in _SWEDISH_AGREEMENT_REPAIRS:
+        def agreed(match):
+            start = match.start('wrong') - match.start()
+            end = match.end('wrong') - match.start()
+            word = replacement.capitalize() if match['wrong'][0].isupper() else replacement
+            return match.group()[:start] + word + match.group()[end:]
+        text = pattern.sub(agreed, text)
+    return text
+
+
+_SWEDISH_PASSIVE_PARTICIPLES = {
+    'arresteras': 'arresterad',
+    'avskedas': 'avskedad',
+    'grips': 'gripen',
+    'gripas': 'gripen',
+    'intervjuas': 'intervjuad',
+    'kidnappas': 'kidnappad',
+    'räddas': 'räddad',
+    'våldtas': 'våldtagen',
+}
+_SWEDISH_DOUBLE_PASSIVE = re.compile(
+    r'\b(?:jag|du|han|hon)\s+(?:bli|blir|blev|blivit)\s+'
+    r'(?:(?:inte|aldrig|också|även)\s+)*'
+    r'(?P<verb>' + '|'.join(_SWEDISH_PASSIVE_PARTICIPLES) + r')\b', re.I)
+
+
+def repair_swedish_passive(text):
+    def participle(match):
+        return match.group()[:match.start('verb') - match.start()] + _SWEDISH_PASSIVE_PARTICIPLES[match['verb'].lower()]
+    return _SWEDISH_DOUBLE_PASSIVE.sub(participle, text)
+
+
+_SCANDINAVIAN_TIME_RANGE = re.compile(
+    r'^den dag(?:en)?\s+(?:jag|jeg|du|han|hon|hun|vi|ni|dere|i)\s+.+?\s+(?<!fram\s)(?:till|til)\s+i ?dag[.!?…]*$', re.I)
+_SWEDISH_TIME_RANGE = re.compile(
+    r'^den dagen\s+(?:jag|du|han|hon|vi|ni)\s+.+?\s+(?<!fram\s)till\s+i ?dag[.!?…]*$', re.I)
+
+
+def repair_open_swedish_time_range(source, target):
+    if _SCANDINAVIAN_TIME_RANGE.fullmatch(source.strip()) and _SWEDISH_TIME_RANGE.fullmatch(target):
+        return 'Från ' + target[0].lower() + target[1:]
+    return target
+
+
+def repair_swedish_auxiliary_continuation(previous, current, previous_target, target):
+    if not previous or not re.search(r'\bavoir\s*$', str(previous.get('source') or ''), re.I):
+        return target
+    if not re.match(r'^\s*été\b', str(current.get('source') or '')):
+        return target
+    end, start = previous.get('end'), current.get('start')
+    if not (isinstance(end, (int, float)) and isinstance(start, (int, float)) and 0 <= start - end <= .5):
+        return target
+    if not re.search(r'\b(?:har|hade|ha)\s+varit\s*$', previous_target, re.I):
+        return target
+    return re.sub(r'^\s*(?:var|är)\s+(?=\w)', '', target, count=1, flags=re.I)
+
+
 def swedish_grammar_flags(rows):
     """Unambiguous gender disagreement, "efter" before a clause without "att" and "the Allies" without its article; no guessed source words or
     inflection edits."""
     flags = []
-    for row in rows:
+    for index, row in enumerate(rows):
         target = str(row.get('sv') or '')
+        previous = rows[index-1] if index else None
+        previous_target = str((previous or {}).get('sv') or '')
+        if (repair_swedish_agreement(target) != target
+                or repair_swedish_auxiliary_continuation(previous, row, previous_target, target) != target):
+            flags.append({'id': row['id'], 'category': 'grammar', 'source_quote': str(row.get('source', '')),
+                          'target_quote': target, 'reason': 'Rätta svensk genusöverensstämmelse eller dubbelt hjälpverb över replikgränsen.'})
+        if match := _SWEDISH_DOUBLE_PASSIVE.search(target):
+            flags.append({'id': row['id'], 'category': 'grammar', 'source_quote': str(row.get('source', '')),
+                          'target_quote': match.group(), 'reason': 'Efter bli ska s-passiven här stå i perfekt particip.'})
+        if repair_open_swedish_time_range(str(row.get('source') or ''), target) != target:
+            flags.append({'id': row['id'], 'category': 'grammar', 'source_quote': str(row.get('source', '')),
+                          'target_quote': target, 'reason': 'Tidsintervallet behöver den inledande prepositionen ”från”.'})
         clause = _EFTER_CLAUSE.search(target)
         if clause:
             flags.append({'id': row['id'], 'category': 'grammar', 'source_quote': str(row.get('source', '')), 'target_quote': clause.group(),

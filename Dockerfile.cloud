@@ -20,6 +20,7 @@ COPY --from=models /huggingface/hub/models--Qwen--Qwen3-ForcedAligner-0.6B/ /mod
 COPY --from=models /ollama/models/ /models/ollama/models/
 COPY ai/ /ai/
 COPY app/ /app/
+RUN python -c "import hashlib,pathlib,urllib.request; from sys import path; path.insert(0,'/app'); from cloud_gpu import SILERO_URL,SILERO_SHA256; data=urllib.request.urlopen(SILERO_URL,timeout=120).read(); assert hashlib.sha256(data).hexdigest()==SILERO_SHA256; pathlib.Path('/opt/silero-v6.jit').write_bytes(data)"
 ENV HF_HOME=/models/huggingface HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_XET=1 OLLAMA_MODELS=/models/ollama/models
 RUN python /ai/cloud_preflight.py && touch /opt/subsynq-prepared

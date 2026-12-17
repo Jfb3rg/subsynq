@@ -28,6 +28,42 @@ class OllamaConnectionTests(unittest.TestCase):
         opening.assert_called_once()
         sleeping.assert_not_called()
 
+    def crash(self, text='an error was encountered while running the model: unexpected EOF'):
+        return urllib.error.HTTPError('http://model', 500, 'failed', {}, io.BytesIO(json.dumps({'error': text}).encode()))
+
+    def test_a_crashed_model_runner_is_asked_again(self):
+        answer = Response(json.dumps({'done_reason': 'stop', 'response': 'Hej.'}).encode())
+        with patch.object(worker.urllib.request, 'urlopen', side_effect=[self.crash(), answer]) as opening, patch.object(worker.time, 'sleep') as sleeping:
+            result = worker.call_ollama({'model': 'test'})
+        self.assertEqual(result['response'], 'Hej.')
+        self.assertEqual(opening.call_count, 2)
+        sleeping.assert_called_once_with(5)
+
+    def test_the_other_runner_crash_wordings_are_asked_again_too(self):
+        for text in ('llama runner process has terminated: exit status 2', 'model runner terminated unexpectedly'):
+            answer = Response(json.dumps({'done_reason': 'stop', 'response': 'Hej.'}).encode())
+            with self.subTest(text=text), patch.object(worker.urllib.request, 'urlopen', side_effect=[self.crash(text), answer]) as opening, \
+                    patch.object(worker.time, 'sleep'):
+                self.assertEqual(worker.call_ollama({'model': 'test'})['response'], 'Hej.')
+            self.assertEqual(opening.call_count, 2)
+
+    def test_a_runner_that_keeps_crashing_stops_after_three_attempts_with_its_own_message(self):
+        with patch.object(worker.urllib.request, 'urlopen', side_effect=[self.crash(), self.crash(), self.crash()]) as opening, \
+                patch.object(worker.time, 'sleep') as sleeping:
+            with self.assertRaisesRegex(RuntimeError, 'HTTP 500.*unexpected EOF.*Tekniskt modellfel'):
+                worker.call_ollama({'model': 'test'})
+        self.assertEqual(opening.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleeping.call_args_list], [5, 10])
+
+    def test_a_crash_is_not_asked_again_once_the_job_is_cancelled(self):
+        with patch.object(worker.urllib.request, 'urlopen', side_effect=[self.crash()]) as opening, patch.object(worker.time, 'sleep'), \
+                patch.object(worker.MODEL_JOB, 'job_id', 5, create=True), patch.object(worker.MODEL_JOB, 'active_model', None, create=True), \
+                patch.object(worker.MODEL_JOB, 'used', False, create=True), patch.object(worker, 'check_cancelled', side_effect=[None, None, worker.JobCancelled('stop')]), \
+                patch.object(worker, 'require_active_model'):
+            with self.assertRaises(worker.JobCancelled):
+                worker.call_ollama({'model': 'test'})
+        self.assertEqual(opening.call_count, 1)
+
     def test_transport_refusal_has_only_three_attempts(self):
         with patch.object(worker.urllib.request, 'urlopen', side_effect=
                           urllib.error.URLError('refused')) as opening, \

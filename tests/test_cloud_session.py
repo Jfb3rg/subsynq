@@ -80,6 +80,29 @@ class ModuleTests(unittest.TestCase):
         self.assertIn('0.30 USD', card)
         self.assertIn('Stängs automatiskt', card)
 
+    def test_the_start_button_is_always_there_on_the_moln_gpu_page(self):
+        for preference in ('cpu', 'auto', 'nvidia-cuda', 'cloud-vast'):
+            with self.subTest(preference=preference):
+                card = cloud_session.render({'state': 'off'}, preference, 't', always_button=True)
+                self.assertIn('/cloud/session/start', card)
+                self.assertIn('Starta molnsession', card)
+        for state in ({'state': 'failed', 'message': 'x'}, {'state': 'off', 'message': 'y'}):
+            self.assertIn('/cloud/session/start', cloud_session.render(state, 'cpu', 't', always_button=True))
+
+    def test_a_running_session_still_shows_stop_on_the_moln_gpu_page(self):
+        now = time.time()
+        card = cloud_session.render({'state': 'ready', 'since': now - 60, 'ready_at': now - 30, 'last_activity': now}, 'cpu', 't', now=now, always_button=True)
+        self.assertIn('/cloud/session/stop', card)
+        self.assertNotIn('/cloud/session/start', card)
+
+    def test_the_other_pages_keep_showing_start_only_with_a_cloud_choice(self):
+        self.assertNotIn('/cloud/session/start', cloud_session.render({'state': 'off'}, 'cpu', 't'))
+        self.assertNotIn('/cloud/session/start', cloud_session.render({'state': 'off'}, 'cpu', 't', always_button=False))
+
+    def test_the_card_does_not_tell_the_user_to_choose_hardware_first(self):
+        card = cloud_session.render({'state': 'off'}, 'cpu', 't', always_button=True)
+        self.assertNotIn('Välj Moln-GPU under Hårdvara', card)
+
     def test_card_escapes_the_message(self):
         card = cloud_session.render({'state': 'failed', 'message': '<script>x</script>'}, 'cloud-vast', 't')
         self.assertNotIn('<script>', card)
@@ -108,8 +131,8 @@ class RouteTests(unittest.TestCase):
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
 
-    def post(self, route, token):
-        body = urllib.parse.urlencode({'token': token}).encode()
+    def post(self, route, token, **fields):
+        body = urllib.parse.urlencode({'token': token, **fields}).encode()
         request = urllib.request.Request(f'http://127.0.0.1:{self.httpd.server_port}{route}', body)
         try:
             urllib.request.build_opener(NoRedirect).open(request, timeout=10)
@@ -123,6 +146,37 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.post('/cloud/session/stop', server.SCAN_TOKEN), 303)
         self.assertEqual(cloud_session.pending(self.database), 'stop')
 
+    def test_dev1_overview_and_queue_recover_after_stop(self):
+        from job_execution import save
+        from jobs import enqueue_restart, latest_jobs
+
+        with sqlite3.connect(self.database) as db:
+            db.executemany('INSERT INTO metadata VALUES (?, ?)', [
+                ('instance_id', 'test-instance'), ('created_at', '2026-01-01T00:00:00+00:00')])
+        def get_page(path):
+            with urllib.request.urlopen(f'http://127.0.0.1:{self.httpd.server_port}{path}', timeout=10) as response:
+                return response.read().decode()
+        with patch.dict(server.os.environ, {'SUBSYNQ_EXPERIMENT': 'dev1'}), \
+                patch.object(server, 'enabled_cloud_providers', return_value={'vast'}):
+            save(self.database, 'auto')
+            self.assertTrue('<option value="auto" selected>Automatiskt (CPU)</option>' in get_page('/'))
+            self.assertIn("action='/cloud/session/start'", get_page('/'))
+            self.assertEqual(self.post('/cloud/session/start', server.SCAN_TOKEN), 303)
+            cloud_session.take(self.database)
+            cloud_session.save(self.database, {'state': 'ready', 'provider': 'vast'})
+            self.assertTrue('<option value="auto" selected>Automatiskt (Moln-GPU' in get_page('/'))
+            save(self.database, 'cloud-gpu')
+            media = '/tv/test.mkv'
+            job_id = enqueue_restart(self.database, media, 'test.mkv', '/tv/test.ai.sv.srt')
+            self.assertEqual(self.post('/cloud/session/stop', server.SCAN_TOKEN), 303)
+            self.assertTrue('<option value="auto" selected>Automatiskt (CPU)</option>' in get_page('/'))
+            job = latest_jobs(self.database)[media]
+            self.assertEqual((job['status'], job['execution_mode']), ('restart_queued', 'cloud-gpu'))
+            self.assertIn("action='/jobs/cancel'", get_page('/queue'))
+            self.assertEqual(self.post('/jobs/cancel', server.SCAN_TOKEN, job_id=job_id, media_path=media,
+                                       return_kind='queue'), 303)
+            self.assertEqual(latest_jobs(self.database)[media]['status'], 'cancelled')
+
     def test_the_answer_returns_to_the_page_the_button_was_on(self):
         for referer, expected in (('/', '/'), ('/queue', '/queue'), ('/settings/cloud', '/settings/cloud'), ('/settings', '/queue'), ('', '/queue')):
             with self.subTest(referer=referer):
@@ -132,6 +186,18 @@ class RouteTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as answer:
                     urllib.request.build_opener(NoRedirect).open(request, timeout=10)
                 self.assertEqual((answer.exception.code, answer.exception.headers['Location']), (303, expected))
+
+    def test_the_moln_gpu_page_shows_the_start_button_whatever_the_hardware_choice_is(self):
+        with sqlite3.connect(self.database) as db:
+            db.executemany('INSERT OR REPLACE INTO metadata VALUES (?, ?)', [('instance_id', 'test-instance'), ('created_at', '2026-01-01T00:00:00+00:00'),
+                                                                             ('hardware_preference', 'cpu')])
+        listing = {'offers': [], 'fetched_at': 'now', 'error': None}
+        with patch.object(server, 'catalog', return_value=listing):
+            page = urllib.request.urlopen(f'http://127.0.0.1:{self.httpd.server_port}/settings/cloud', timeout=10).read().decode()
+        self.assertIn("action='/cloud/session/start'", page)
+        with patch.object(server, 'catalog', return_value=listing):
+            overview = urllib.request.urlopen(f'http://127.0.0.1:{self.httpd.server_port}/queue', timeout=10).read().decode()
+        self.assertNotIn("action='/cloud/session/start'", overview)
 
     def test_the_card_is_on_the_cloud_settings_page(self):
         with sqlite3.connect(self.database) as db:
@@ -201,10 +267,41 @@ class WorkerTests(unittest.TestCase):
         rented = self.start('cloud-cpu-runpod')
         self.assertEqual(rented.call_args.args[1:], ('runpod', 'cpu'))
 
-    def test_without_a_cloud_choice_nothing_is_rented(self):
-        rented = self.start('cpu')
+    def saved(self):
+        with sqlite3.connect(self.database) as db:
+            return dict(db.execute("SELECT key, value FROM metadata WHERE key IN ('hardware_preference', 'job_execution_mode')"))
+
+    def test_start_without_a_cloud_choice_uses_the_saved_plans_provider_and_sets_the_hardware_to_it(self):
+        for provider in ('vast', 'runpod'):
+            with self.subTest(provider=provider):
+                with patch.object(worker, 'load_cloud_profile', return_value={'provider': provider}):
+                    rented = self.start('cpu')
+                self.assertEqual(rented.call_args.args[1:], (provider, 'cuda'))
+                self.assertEqual(self.saved(), {'hardware_preference': f'cloud-{provider}', 'job_execution_mode': 'cloud-gpu'})
+                worker._KEPT_CLOUD = None
+
+    def test_dev1_start_uses_saved_provider_without_persisting_cloud_as_default(self):
+        from job_execution import save
+        save(self.database, 'auto')
+        with patch.object(worker, 'DEV1_EXPERIMENT', True), \
+                patch.object(worker, 'load_cloud_profile', return_value={'provider': 'runpod'}):
+            rented = self.start('auto')
+        self.assertEqual(rented.call_args.args[1:], ('runpod', 'cuda'))
+        self.assertEqual(self.saved(), {'hardware_preference': 'auto', 'job_execution_mode': 'auto'})
+        self.assertEqual(cloud_session.active_gpu(cloud_session.load(self.database)), 'cloud-runpod')
+
+    def test_an_unknown_plan_provider_never_rents_anything(self):
+        with patch.object(worker, 'load_cloud_profile', return_value={'provider': 'other'}):
+            rented = self.start('auto')
         rented.assert_not_called()
         self.assertEqual(cloud_session.load(self.database)['state'], 'failed')
+        self.assertEqual(self.saved(), {})
+
+    def test_a_cloud_choice_already_made_is_left_alone(self):
+        with patch.object(worker, 'load_cloud_profile', return_value={'provider': 'runpod'}):
+            rented = self.start('cloud-vast')
+        self.assertEqual(rented.call_args.args[1:], ('vast', 'cuda'))
+        self.assertEqual(self.saved(), {})
 
     def test_a_failed_start_reports_and_keeps_nothing(self):
         self.start(rent=RuntimeError('Inga lediga servrar'))
@@ -271,6 +368,21 @@ class WorkerTests(unittest.TestCase):
         self.destroy.assert_called_once_with('vast', 555)
         self.assertIsNone(worker._KEPT_CLOUD)
         self.assertEqual(cloud_session.load(self.database)['state'], 'off')
+
+    def test_dev1_unhealthy_or_unreleasable_server_still_closes(self):
+        for released,healthy in [(False,True),(True,False)]:
+            with self.subTest(released=released,healthy=healthy):
+                self.destroy.reset_mock()
+                worker._KEPT_CLOUD = None
+                worker._SESSION_IN_USE = True
+                cloud_session.save(self.database,{'state':'ready'})
+                with patch.object(worker,'DEV1_EXPERIMENT',True), \
+                        patch.object(worker,'unload_cloud_models',return_value=released), \
+                        patch.object(worker,'cloud_server_is_ready',return_value=healthy):
+                    worker.finish_cloud_chain({'id':1},'vast','cuda',555,'u','c',True)
+                self.destroy.assert_called_once_with('vast',555)
+                self.assertEqual(cloud_session.load(self.database)['state'],'off')
+                self.assertIsNone(worker._KEPT_CLOUD)
 
     def test_a_server_kept_without_a_session_is_still_closed_when_the_queue_is_empty(self):
         worker._KEPT_CLOUD = kept_server(session=False)

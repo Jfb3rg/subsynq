@@ -73,7 +73,7 @@ class HarmonizeTests(unittest.TestCase):
         self.assertEqual(harmonized[4]['source'], KB[4]['source'])
         self.assertEqual(KB[1]['source'], 'Hekla är en vampyr.', 'the input rows are not changed')
 
-    def test_the_real_nelly_rapp_readings_settle_it(self):
+    def test_alternate_name_readings_settle_it(self):
         """regression case(KB-Whisper) and the large-v3 reading of just those rows, as they came out: row 9's own reading has no name at all."""
         texts = rows('Häckla är tillbaka.', 'Hekla är en vampyr.', 'Med krafter farligare än vi någonsin skådat.',
                      'Nu tror man att Hekla vill hitta porten till underjorden.', 'Om vi ska ha en chans mot Ekla måste vi ha silverkorset.', 'Stjärten.', 'Skärten. Måste det vara.')
@@ -160,7 +160,7 @@ class WorkerStepTests(unittest.TestCase):
 
     def test_only_jobs_that_kb_whisper_read_are_checked_and_the_result_is_saved(self):
         source = Path(worker.__file__).read_text(encoding='utf-8')
-        self.assertIn("if (job.get('swedish_reader') or {}).get('chosen'):\n        raw_rows = harmonize_names(job, media, raw_rows)", source)
+        self.assertIn("if not DEV1_EXPERIMENT and (job.get('swedish_reader') or {}).get('chosen'):\n        raw_rows = harmonize_names(job, media, raw_rows)", source)
         self.assertLess(source.index('raw_rows, source_choices = choose_between_readings(job, raw_rows)'),
                         source.index('raw_rows = harmonize_names(job, media, raw_rows)'), 'after the choice between readings, which can restore an old spelling')
         self.assertIn("'name_harmony': job.get('name_harmony'),", source)

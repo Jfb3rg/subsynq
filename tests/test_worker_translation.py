@@ -272,6 +272,33 @@ class WorkerTranslationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker.validate_translation_comparisons(valid, rows, [])
 
+    def test_dev1_unreviewable_single_cue_reports_its_id_without_approving_it(self):
+        rows=[{'id':7,'start':1.,'end':2.,'source':'Hello.','sv':'Hej.'}]
+        audit=[]
+        with patch.object(worker,'DEV1_EXPERIMENT',True), patch.object(worker,'FOCUSED_REVIEW',True), \
+                patch.object(worker,'call_ollama',return_value={'response':'{"flags":[]}'}):
+            with self.assertRaises(worker.TranslationReviewResponseError) as error:
+                worker.assess_translation_quality(rows,audit=audit)
+        self.assertEqual(error.exception.ids,[7])
+        self.assertEqual(len(audit),2)
+        self.assertTrue(all(a['status']=='reviewer_error' for a in audit))
+
+    def test_dev1_scope_comparison_cannot_approve_neighbor_content(self):
+        rows=[{'id':0,'source':'Hello.','sv':'Hej. Hon gick hem.'}]
+        verdict={'comparisons':[{'id':0,'source_meaning':'A greeting.',
+                 'target_meaning':'A greeting plus an additional action.',
+                 'meaning_preserved':True,'scope_preserved':False}]}
+        with self.assertRaises(ValueError):
+            worker.validate_translation_comparisons(verdict,rows,[],require_scope=True)
+        verdict['comparisons'][0]['meaning_preserved']=False
+        with self.assertRaises(ValueError):
+            worker.validate_translation_comparisons(verdict,rows,[],require_scope=True)
+        flag=quality_flag(rows[0],'Extra handling hämtad från grannraden.','meaning')
+        worker.validate_translation_comparisons(verdict,rows,[flag],require_scope=True)
+        verdict['comparisons'][0].pop('scope_preserved')
+        with self.assertRaises(ValueError):
+            worker.validate_translation_comparisons(verdict,rows,[flag],require_scope=True)
+
     def test_second_pass_repairs_a_clear_semantic_and_grammar_error(self):
         responses = [
             {'response': json.dumps({'rows': [

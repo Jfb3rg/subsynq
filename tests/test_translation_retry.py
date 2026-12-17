@@ -87,6 +87,22 @@ class TranslateAndReviewTests(unittest.TestCase):
         self.assertIn('översättningens slutkontroll', worker.fallback_reason_text(worker.TranslationQualityError('x')))
         self.assertIn('källkontrollen', worker.fallback_reason_text(worker.SourceQualityError('x')))
 
+    def test_invalid_reviewer_response_retries_target_without_treating_it_as_source_error(self):
+        failure=worker.TranslationReviewResponseError('invalid quote',[1])
+        result,error,stages,translate,review,kept=self.run_flow([failure,None],{})
+        self.assertIsNone(error)
+        self.assertEqual(translate.call_args_list[1].kwargs['refused'],{1:['Stanna kvar.']})
+        self.assertEqual(result[1]['source'],ROWS[1]['source'])
+        self.assertEqual(stages,['review','retry','review'])
+        self.assertTrue(kept)
+
+    def test_second_invalid_reviewer_response_fails_without_an_audio_reread(self):
+        failure=worker.TranslationReviewResponseError('invalid quote',[1])
+        with patch.object(worker,'reread_after_final_attempt') as reread:
+            result,error,stages,translate,review,kept=self.run_flow([failure,failure],{})
+        self.assertIsInstance(error,worker.TranslationQualityError)
+        self.assertIn('två översättningsförsök',str(error));reread.assert_not_called()
+
 
 class RefusedWordingInThePromptTests(unittest.TestCase):
     def setUp(self):

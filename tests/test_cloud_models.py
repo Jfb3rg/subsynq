@@ -171,7 +171,7 @@ class ActiveModelLabelTests(unittest.TestCase):
         source = open(worker.__file__, encoding='utf-8').read()
         self.assertNotIn('Gemma 3 12B', source)
         for label in ("f'Översättning med {active_gemma_models()[0]}'", "f'Granskning med {active_gemma_models()[1]}'",
-                      "f'Källkontroll med {active_gemma_models()[0]}'"):
+                      "f'Källkontroll med {shown_model_name(MODEL_NAME)}'"):
             self.assertIn(label, source)
 
 
@@ -194,7 +194,12 @@ class OptionalModelTests(unittest.TestCase):
 
     def test_the_candidate_model_is_never_one_of_the_required_models(self):
         self.assertTrue(worker.CANDIDATE_MODEL_NAME)
-        models, _, _ = worker.cloud_model_plan('cuda', 24)
+        with patch.object(worker, 'DEV1_EXPERIMENT', False), patch.object(worker, 'MODEL_NAME', 'gemma3:12b'), \
+                patch.object(worker, 'REVIEW_MODEL_NAME', 'gemma4:12b'), patch.object(worker, 'CLOUD_TRANSLATION_MODEL', ''), \
+                patch.object(worker, 'CLOUD_REVIEW_MODEL', ''):
+            models, _, _ = worker.cloud_model_plan('cuda', 24)
+        self.assertEqual(models, ['gemma3:12b', 'gemma4:12b'])
+        self.assertNotIn('translategemma:12b', models)
         self.assertNotIn(worker.CANDIDATE_MODEL_NAME, models)
 
 

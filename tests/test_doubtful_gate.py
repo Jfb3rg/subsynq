@@ -183,7 +183,8 @@ class ReportPageTests(unittest.TestCase):
         self.assertIn('Källtexten betyder', html)
         self.assertNotIn('<table', html, 'stacked blocks read the same on a phone')
         self.assertIn('overflow-wrap:anywhere', html, 'a long unbroken word must not push the page sideways')
-        self.assertIn('tvivlade på 1 repliker', html)
+        self.assertIn('Orsak till markering', html)
+        self.assertEqual(html.count("class='doubtful-row'"), 1)
 
     def test_english_and_a_missing_report(self):
         self.assertIn('Lines that may be wrong', doubtful_report.render_report_content(self.report(), 'en'))

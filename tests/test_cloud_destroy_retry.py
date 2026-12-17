@@ -67,15 +67,14 @@ class DestroyRetryTests(unittest.TestCase):
         destroy.assert_called_once_with('runpod', 'key', 'abc')
 
     def test_the_idle_hour_says_so_when_the_server_could_not_be_closed(self):
-        saved = []
         kept = {'provider': 'vast', 'instance_id': 123, 'session': True}
-        with patch.object(worker, '_KEPT_CLOUD', kept), patch.object(worker.cloud_session, 'load', return_value={}), \
+        with patch.object(worker, '_KEPT_CLOUD', kept), \
                 patch.object(worker.cloud_session, 'idle_seconds', return_value=10 ** 6), \
-                patch.object(worker.cloud_session, 'save', side_effect=lambda db, state: saved.append(state)), \
                 patch.object(worker.cloud_gpu, 'destroy_chain_instance', side_effect=RuntimeError('timeout')):
             worker.expire_kept_cloud_server()
-        self.assertEqual(saved[0]['state'], 'off')
-        self.assertIn('kunde INTE stängas', saved[0]['message'])
+        saved = worker.cloud_session.load(self.database)
+        self.assertEqual(saved['state'], 'off')
+        self.assertIn('kunde INTE stängas', saved['message'])
         self.assertEqual(self.pending(), [123])
 
     def test_the_retry_waits_a_minute_between_rounds(self):

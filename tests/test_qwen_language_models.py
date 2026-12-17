@@ -16,7 +16,7 @@ import worker
 def load_service(asr, aligner, environment=None):
     """Import ai/qwen_asr_service.py with fake torch/qwen_asr (sequential mode off: models stay resident in the process)."""
     fake_torch = SimpleNamespace(float32='float32', float16='float16', bfloat16='bfloat16',
-                                 cuda=SimpleNamespace(is_available=lambda: False))
+                                 cuda=SimpleNamespace(is_available=lambda: False, init=Mock()))
     spec = importlib.util.spec_from_file_location('qwen_service_language_test', Path('/ai/qwen_asr_service.py'))
     service = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {'torch': fake_torch, 'qwen_asr': SimpleNamespace(Qwen3ASRModel=asr, Qwen3ForcedAligner=aligner)}), \

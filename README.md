@@ -55,8 +55,9 @@ finns i [unraid/](unraid/README.md). GitHubs [publiceringsflöde](.github/workfl
 testar källkoden och publicerar Docker-imager. Se arbetsgångens resultat och
 releaser för publicerade versioner.
 
-Du behöver Docker med Compose v2, befintliga mediamappar och **cirka 30 GB ledigt**
-för modellerna. AI-körningen behöver också tillräckligt ledigt RAM för
+Du behöver Docker med Compose v2 och befintliga mediamappar. Räkna med **närmare
+100 GB ledigt** om du vill kunna texta alla språk; bara grundmodellerna och de språk du
+väljer hämtas (se [Välj språk](#välj-språk)). AI-körningen behöver också tillräckligt ledigt RAM för
 modellerna **utöver andra appar på värden**. Containrarnas minnestak är inte
 en garanti för att värdens minne räcker.
 
@@ -125,10 +126,16 @@ Whisper large-v3 används för taligenkänning. Qwen3-ASR och selektiva Whisper
 large-v2-pass kontrollerar osäkra delar. Gemma 3 12B används för
 källgranskning och översättning, Gemma 4 12B för slutgranskning och rättning. TranslateGemma 12B (en extra modell) skriver en ny översättning av rader där rättningen och granskningen inte kommer överens; den nya översättningen granskas som alla andra. Alla modeller körs där du valt att köra: på din egen maskin, eller på den hyrda servern om du valt hyrd GPU.
 
-**Modellerna laddas ner automatiskt** första gången workern startar (cirka 28 GB:
+**Grundmodellerna laddas ner automatiskt** första gången workern startar (cirka 36 GB:
 Whisper och Qwen från Hugging Face, Gemma via Ollama). Det kräver internet och
-ledigt utrymme i `data/models`. Undertextjobb väntar tills alla modeller finns, och
-förloppet visas överst på varje sida. Redan nedladdade modeller laddas inte ner igen.
+ledigt utrymme i `data/models`. Undertextjobb väntar tills grundmodellerna och de språk
+du har slagit på finns, och förloppet visas överst på varje sida. Redan nedladdade
+modeller laddas inte ner igen.
+
+**Diskutrymme:** grundmodellerna (cirka 36 GB) hämtas alltid. Varje språk du slår på
+tar 1–6 GB, alla tolv språken tillsammans cirka 39 GB, och programmets Docker-avbildningar
+cirka 10 GB. Med alla språk blir SubSynq alltså **närmare 100 GB**. Lägg `data/` på en
+disk med gott om plats.
 
 Vilka modeller som används står i filen `app/models.json`, inte i koden. Vill du
 byta eller uppgradera en modell lägger du en egen kopia som `/config/models.json`
@@ -137,10 +144,29 @@ gamla ligger kvar tills du själv tar bort den under **Inställningar → Modell
 SubSynq tar aldrig bort något av sig själv. Kvalitetskontrollerna är avstämda mot de
 modeller som listas, så kör ett prov efter ett modellbyte.
 
-Under **Inställningar → Modeller** finns också frivilliga **språkpaket**, avstängda
-som standard: KB-Whisper large för svenskt tal och NB-Whisper large för norskt tal
-(cirka 6 GB var). Påslagna laddas de ner och används som extra läsare när ljudet är
-på det språket.
+### Välj språk
+
+**Alla språkpaket är frivilliga.** Under **Inställningar → Modeller** kan du
+slå på ett språk och hämta paketet, slå av det och ta bort inaktiva paket från
+disken. Vilka specialister som används beror på språk, körläge och tillgängligt stöd.
+Ett installerat paket innebär inte att det används vid varje körning.
+
+| Språk | Storlek |
+| --- | --- |
+| Engelska | 2,5 GB |
+| Svenska | 2,9 GB |
+| Norska (bokmål och nynorska) | 6,2 GB |
+| Danska | 3,1 GB |
+| Franska | 3,1 GB |
+| Tyska | 3,1 GB |
+| Spanska (även mexikansk spanska) | 4,4 GB |
+| Ryska | 3,1 GB |
+| Japanska | 1,5 GB |
+| Hindi | 3,1 GB |
+| Tamil | 4,8 GB |
+| Kinesiska (mandarin och kantonesiska) | 0,9 GB |
+
+Grundmodellen Whisper large-v3 kan läsa tal även utan ett särskilt språkpaket.
 
 SubSynq kontrollerar också var 12:e timme om det finns en **nyare version** av de
 listade modellerna. Det visas under **Inställningar → Modeller** som "ny version finns",

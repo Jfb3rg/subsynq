@@ -47,11 +47,15 @@ class CatalogueTests(unittest.TestCase):
         a, b, c = parse_catalogue(data)
         self.assertEqual((a.optional, a.language, b.optional, b.language, c.optional), (True, "sv", False, "", False))
 
-    def test_the_swedish_and_norwegian_readers_ship_as_optional_packs_and_everything_else_stays_required(self):
+    def test_every_language_reader_ships_as_an_optional_pack_and_the_core_stays_required(self):
         specs = parse_catalogue(json.loads(SHIPPED.read_text(encoding="utf-8")))
-        self.assertEqual({s.name: (s.optional, s.language) for s in specs if s.optional},
-                         {"KBLab/kb-whisper-large": (True, "sv"), "NbAiLab/nb-whisper-large": (True, "no")})
-        self.assertEqual(len([s for s in specs if not s.optional and not s.extra]), 7)
+        packs = {s.name: (s.optional, s.language) for s in specs if s.optional}
+        self.assertEqual(packs["KBLab/kb-whisper-large"], (True, "sv"))
+        self.assertEqual(packs["NbAiLab/nb-whisper-large"], (True, "no"))
+        self.assertEqual(len(packs), 15)
+        self.assertEqual(sorted(s.name for s in specs if not s.optional),
+                         sorted(["large-v3", "large-v2", "Qwen/Qwen3-ASR-1.7B", "Qwen/Qwen3-ForcedAligner-0.6B", "silero_vad_v6.onnx", "gemma3:12b", "gemma4:12b",
+                                 "translategemma:12b", "speechbrain/lang-id-voxlingua107-ecapa"]))
         self.assertEqual([s.name for s in specs if s.extra], ["lemuralabs/tamil-asr-qwen3", "translategemma:12b"])
 
 
@@ -179,20 +183,20 @@ def card_status():
 class CardTests(unittest.TestCase):
     def test_the_pack_has_its_own_card_and_is_not_in_the_main_table(self):
         page = models_card.render_models_page(card_status(), "tok")
-        self.assertIn("Språkpaket (frivilliga)", page)
-        main = page.split("Språkpaket (frivilliga)")[0]
+        self.assertIn("Språk (frivilliga språkpaket)", page)
+        main = page.split("Språk (frivilliga språkpaket)")[0]
         self.assertNotIn("KB-Whisper", main)
         self.assertIn("Whisper large-v3", main)
 
     def test_a_pack_that_is_off_offers_to_switch_on_and_says_how_much_it_downloads(self):
         html = models_card.render_language_packs(card_status(), "tok", "sv")
         self.assertIn("action='/models/pack'", html)
-        self.assertIn("name='id' value='whisper-kb-swedish'", html)
+        self.assertIn("name='language' value='sv'", html)
         self.assertIn("name='enabled' value='1'", html)
         self.assertIn("Slå på och hämta", html)
         self.assertIn("Hämta ungefär 2.9 GB", html)
         self.assertIn("<span data-pack-state>av</span>", html)
-        self.assertIn("Språk: svenska · 2.9 GB", html)
+        self.assertIn("<strong>Svenska</strong> <small class='muted'>2.9 GB", html)
         self.assertNotIn("<table", html, "stacked blocks: a table with buttons is cut off on a phone")
         self.assertNotIn("Ta bort från disken", html, "nothing on the disk to remove")
 

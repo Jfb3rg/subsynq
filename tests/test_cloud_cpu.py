@@ -2,6 +2,7 @@ import base64
 import http.client
 import io
 import json
+import lzma
 import re
 import shlex
 import sqlite3
@@ -31,9 +32,8 @@ PEM_KEY = '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----'
 
 
 def unpack_bundle(script):
-    """What the server does with the bundle (base64 -d | tar xz): {file name: text}."""
     encoded = script.split("<<'SUBSYNQ_BUNDLE_EOF'\n", 1)[1].split('SUBSYNQ_BUNDLE_EOF', 1)[0]
-    archive = tarfile.open(fileobj=io.BytesIO(base64.b64decode(encoded)), mode='r:gz')
+    archive = tarfile.open(fileobj=io.BytesIO(base64.b85decode(encoded.strip())), mode='r:xz')
     return {member.name: archive.extractfile(member).read().decode('utf-8')
             for member in archive.getmembers()}
 
@@ -88,7 +88,8 @@ class OnstartScriptTests(unittest.TestCase):
     def test_script_runs_everything_long_in_the_background(self):
         script = self.build()
         boot = bootstrap_of(script)
-        self.assertIn('nohup bash /root/bootstrap.sh', script)
+        self.assertIn('cd /root || exit', script)
+        self.assertIn('exec bash bootstrap.sh', script)
         self.assertTrue(script.rstrip().endswith('disown'))
         for needle in (TOKEN, 'ollama pull gemma3:12b', 'ollama pull gemma4:12b',
                        'SUBSYNQ_CLOUD_OLLAMA_MODELS=gemma3:12b,gemma4:12b',
@@ -144,9 +145,8 @@ class OnstartScriptTests(unittest.TestCase):
     def unpack(script):
         """What the server does with the bundle: base64 -d | tar xz."""
         encoded = script.split("<<'SUBSYNQ_BUNDLE_EOF'\n", 1)[1].split('SUBSYNQ_BUNDLE_EOF', 1)[0]
-        archive = tarfile.open(fileobj=io.BytesIO(base64.b64decode(encoded)), mode='r:gz')
-        return {member.name: archive.extractfile(member).read().decode('utf-8')
-                for member in archive.getmembers()}, [member.mode for member in archive.getmembers()]
+        archive = tarfile.open(fileobj=io.BytesIO(base64.b85decode(encoded.strip())), mode='r:xz')
+        return unpack_bundle(script), [member.mode for member in archive.getmembers()]
 
     def test_real_service_sources_fit_under_vasts_script_limit_and_unpack_intact(self):
         for device in ('cpu', 'cuda'):
@@ -161,14 +161,14 @@ class OnstartScriptTests(unittest.TestCase):
             for name in ('cloud_cpu_service.py', 'qwen_asr_service.py'):
                 original = Path('/ai', name).read_text(encoding='utf-8')
                 # The server gets the same program, compacted: same code, no comments/docstrings.
-                self.assertEqual(files[name], cloud_gpu.compact_python(original))
+                self.assertEqual(files[name], cloud_gpu.compact_python(original, rename_locals=True))
                 self.assertLess(len(files[name]), len(original))
                 compile(files[name], name, 'exec')
             self.assertIn('class Handler', files['cloud_cpu_service.py'])
             self.assertIn('def child_main', files['qwen_asr_service.py'])
             self.assertEqual(files['server.pem'], PEM_CERT + PEM_KEY)
             self.assertEqual(set(modes), {0o600})
-            self.assertIn('tar -xzf /root/bundle.tgz -C /root', script)
+            self.assertIn('BUNDLE_EOF', script)
             # No readable copy of the sources or the key is left in the script text.
             self.assertNotIn('class Handler', script)
             self.assertNotIn('BEGIN PRIVATE KEY', script)
@@ -179,6 +179,57 @@ class OnstartScriptTests(unittest.TestCase):
         self.assertIn('torch==2.9.1', files['constraints-qwen.txt'])
         files, _ = self.unpack(self.real_script('cpu'))
         self.assertIn('torch==2.9.1+cpu', files['constraints-qwen.txt'])
+
+    def test_all_gpu_specialist_install_commands_inherit_the_cuda_constraint(self):
+        script = cloud_gpu.build_chain_onstart_script(
+            TOKEN, ['gemma4:12b'], device='cuda', tls_cert=PEM_CERT, tls_key=PEM_KEY,
+            gateway_source=Path('/ai/cloud_cpu_service.py').read_text(),
+            qwen_source=Path('/ai/qwen_asr_service.py').read_text(),
+            qwen_constraints=Path('/ai/constraints-qwen.txt').read_text(),
+            whisper_constraints=Path('/ai/constraints-worker.txt').read_text(), specialist_runtime=True)
+        files = unpack_bundle(script)
+        track = files['bootstrap.sh'].split('track_qwenpy() {\n', 1)[1].split('\n}\n', 1)[0]
+        shell = ('tstep() { :; }\npython3() { :; }\n'
+                 'pip_install() { echo "$PIP_CONSTRAINT|$*"; }\n'
+                 'track_qwenpy() {\n' + track + '\n}\ntrack_qwenpy\n')
+        with tempfile.TemporaryDirectory() as folder:
+            constraint = str(Path(folder) / 'cuda')
+            result = subprocess.run(['bash', '-eu', '-c', shell.replace('/root/cuda', constraint)], capture_output=True, text=True)
+            self.assertEqual(Path(constraint).read_text(), 'torch==2.9.1+cu128\ntorchaudio==2.9.1+cu128\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = result.stdout.splitlines()
+        self.assertEqual(len(commands), 5)
+        self.assertTrue(all(line.startswith(constraint + '|') for line in commands))
+        self.assertIn('nemo_toolkit[asr]==2.7.0', commands[-2])
+        self.assertIn('onnxruntime-gpu==1.26.0', commands[-1])
+        self.assertIn('pciutils ffmpeg', files['bootstrap.sh'])
+
+    def test_complete_archive_really_unpacks_before_bootstrap(self):
+        script = self.real_script('cuda')
+        encoded = script.split("<<'SUBSYNQ_BUNDLE_EOF'\n", 1)[1].split('SUBSYNQ_BUNDLE_EOF', 1)[0]
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, 'b').write_text(encoded)
+            subprocess.run([sys.executable, '-c', cloud_gpu.BUNDLE_UNPACK], cwd=folder, check=True)
+            for name in ('cloud_cpu_service.py', 'qwen_asr_service.py'):
+                self.assertEqual(Path(folder, name).read_text(), cloud_gpu.compact_python(Path('/ai', name).read_text(), rename_locals=True))
+        self.assertLess(script.index('BUNDLE_EOF'), script.index('exec bash bootstrap.sh'))
+        self.assertIn(cloud_gpu.SILERO_SHA256, bootstrap_of(script))
+        self.assertNotIn('onnxruntime-gpu', bootstrap_of(script))
+
+    def test_background_shell_transport_decodes_complete_sources_without_running_them(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder, 'ready')
+            stub = f"printf ready > {shlex.quote(str(marker))}\n"
+            with patch.object(cloud_gpu, 'BOOTSTRAP_TEMPLATE', stub):
+                script = self.real_script('cuda')
+            script = script.split('nohup tail', 1)[0].replace('disown\n', '')
+            script = script.replace('/root', folder) + '\nwait\n'
+            result = subprocess.run(['bash'], input=script, text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(marker.read_text(), 'ready')
+            for name in ('cloud_cpu_service.py', 'qwen_asr_service.py'):
+                self.assertEqual(Path(folder, name).read_text(), cloud_gpu.compact_python(Path('/ai', name).read_text(), rename_locals=True))
+            self.assertFalse(Path(folder, 'b').exists())
 
     def test_a_script_over_the_limit_is_refused_before_anything_is_rented(self):
         import os
@@ -327,7 +378,7 @@ class BootstrapPipRetryTests(unittest.TestCase):
             boot = bootstrap_of(OnstartScriptTests().build(device=device))
             self.assertIn(cloud_gpu.CHAIN_PIP_INSTALL_SCRIPT, boot)
             # Qwen torch, qwen-asr, faster-whisper and the Hugging Face client.
-            self.assertEqual(boot.count('pip_install /root/'), 5 if device == 'cuda' else 4)
+            self.assertEqual(boot.count('pip_install /root/'), 4)
             self.assertNotIn('--no-cache-dir', boot)
             result = subprocess.run(['bash', '-n'], input=boot, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
