@@ -8,7 +8,7 @@ def install_runtime_gateway(namespace, root=None):
     original_get = handler.do_GET
     expected = os.environ['SUBSYNQ_CLOUD_RUNTIME_SHA256']
     root = Path('/root') if root is None else Path(root)
-    names = {'cloud_full_track.py', 'resident_asr.py', 'parakeet_process.py', 'full_track_whisper.py', 'cloud_children.py', 'cloud_readers.json', 'forced_alignment.py', 'ctc_specialists.py', 'ctc_model_files.json', 'sensevoice.py', 'sensevoice_files.json', 'qwen_languages.py', 'cloud_mrx.py', 'mrx_audio.py'}
+    names = {'cloud_full_track.py', 'resident_asr.py', 'parakeet_process.py', 'full_track_whisper.py', 'cloud_children.py', 'cloud_readers.json', 'forced_alignment.py', 'ctc_specialists.py', 'ctc_model_files.json', 'sensevoice.py', 'sensevoice_files.json', 'qwen_languages.py', 'requirements-ruamel-clib.txt', 'cloud_mrx.py', 'mrx_audio.py'}
 
     def post(self):
         path = self.route()

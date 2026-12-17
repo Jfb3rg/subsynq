@@ -466,7 +466,7 @@ def local_model_test():
                     'librosa==0.10.2.post1', 'soundfile==0.12.1', 'einops', 'rotary-embedding-torch==0.8.3',
                     'yamlargparse', 'pydub', 'python_speech_features==0.6', 'torchinfo', 'gdown',
                     'scenedetect==0.6.6', 'opencv-python-headless==4.10.0.84', 'huggingface-hub',
-                    'faster-whisper==1.2.1', 'av==18.1.0'], check=True, env=environment, timeout=600)
+                    'faster-whisper==1.2.1', 'av==18.1.1'], check=True, env=environment, timeout=600)
                 subprocess.run([python, '-m', 'pip', 'install', '--no-cache-dir', '--no-deps',
                     'clearvoice==0.1.2'], check=True, env=environment, timeout=180)
             elif args.family == 'tamil':

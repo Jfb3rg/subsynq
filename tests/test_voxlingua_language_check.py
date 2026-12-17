@@ -168,6 +168,7 @@ class BatchTests(TestCase):
                 qwen_languages.run(str(request), str(Path(folder)/'o.json'), 'sv', Mock(), 'cpu', 'x')
 
 
+@patch.object(qwen_languages, 'NEEDS_YAML_CLIB', False)
 class RuntimeTests(TestCase):
     def test_locally_a_missing_speechbrain_is_an_error_and_nothing_is_installed(self):
         run = Mock()

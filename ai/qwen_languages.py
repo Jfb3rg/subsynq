@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -70,7 +71,42 @@ def voxlingua_folder(local=LOCAL_VOXLINGUA, local_root=LOCAL_READER_FOLDER, rent
     return folder
 
 
+# Match the environment marker on ruamel.yaml 0.17.40.
+NEEDS_YAML_CLIB = sys.implementation.name == 'cpython' and sys.version_info[:2] < (3, 13)
+YAML_TARGET = Path('/root/voxlingua-yaml-clib')
+
+
+def ensure_yaml_clib(local_root, run):
+    if not NEEDS_YAML_CLIB:
+        return
+    local = Path(local_root).is_dir()
+    target = str(YAML_TARGET)
+    if not local and os.path.isdir(target) and target not in sys.path:
+        sys.path.insert(0, target)
+    # The extension imports ruamel.yaml, which may only be provisioned later.
+    if importlib.util.find_spec('_ruamel_yaml') is not None:
+        return
+    if local:
+        raise RuntimeError('ruamel.yaml.clib saknas i språktjänstens avbild.')
+    lock = Path(__file__).with_name('requirements-ruamel-clib.txt')
+    run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '--no-deps', '--only-binary=:all:',
+         '--require-hashes', '--target', target, '-r', str(lock)], check=True, timeout=300)
+    if target not in sys.path:
+        sys.path.insert(0, target)
+    importlib.invalidate_caches()
+
+
 def voxlingua_ready(local_root=LOCAL_READER_FOLDER, run=subprocess.run):
+    ensure_yaml_clib(local_root, run)
+    ensure_speechbrain(local_root, run)
+    if NEEDS_YAML_CLIB:
+        import _ruamel_yaml  # noqa: F401
+
+
+def ensure_speechbrain(local_root, run):
+    target = '/root/voxlingua-packages'
+    if not Path(local_root).is_dir() and os.path.isdir(target) and target not in sys.path:
+        sys.path.insert(0, target)
     try:
         import speechbrain.inference.classifiers  # noqa: F401
         return
@@ -80,14 +116,15 @@ def voxlingua_ready(local_root=LOCAL_READER_FOLDER, run=subprocess.run):
     import torch
     version = torch.__version__.split('+')[0]
     index = 'cpu' if not torch.version.cuda else 'cu'+torch.version.cuda.replace('.', '')
-    target = '/root/voxlingua-packages'
     run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '--no-deps', '--target', target, *VOXLINGUA_PACKAGES], check=True, timeout=900)
     try:
         import torchaudio  # noqa: F401
     except ImportError:
         run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '--no-deps', '--target', target,
              f'torchaudio=={version}', '--index-url', f'https://download.pytorch.org/whl/{index}'], check=True, timeout=900)
-    sys.path.insert(0, target)
+    if target not in sys.path:
+        sys.path.insert(0, target)
+    importlib.invalidate_caches()
     import speechbrain.inference.classifiers  # noqa: F401
 
 

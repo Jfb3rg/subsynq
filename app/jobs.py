@@ -50,6 +50,7 @@ def initialize_jobs(database):
             db.execute("ALTER TABLE subtitle_jobs ADD COLUMN audio_track INTEGER")
         if 'execution_mode' not in existing:
             db.execute('ALTER TABLE subtitle_jobs ADD COLUMN execution_mode TEXT')
+        db.execute("CREATE INDEX IF NOT EXISTS subtitle_jobs_media_id ON subtitle_jobs(media_path, id)")
         # Recreate it because SQLite cannot alter an index predicate in place.
         db.execute("DROP INDEX IF EXISTS one_active_subtitle_job")
         db.execute("""CREATE UNIQUE INDEX one_active_subtitle_job

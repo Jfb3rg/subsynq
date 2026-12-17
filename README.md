@@ -36,8 +36,7 @@ docker compose up -d --build
 ```
 
 Öppna sedan `http://<värdens adress>:8765`. **Första starten hämtar AI-modellerna
-automatiskt** (se [Modeller](#modeller-och-körsätt)); förloppet visas överst i
-webbgränssnittet.
+automatiskt**. Följ hämtningen längst ned på **Inställningar → Modeller**.
 
 Så här ställer du in `.env` på Unraid:
 
@@ -74,10 +73,18 @@ Installationen består av fyra tjänster:
 
 1. Öppna webbgränssnittet på installationens valda adress och port.
 2. Välj hårdvara under **Inställningar** och skanna biblioteket.
-3. Öppna en film, ett avsnitt eller ett klipp och välj **Skapa svensk AI-undertext**.
+3. Öppna en film, ett avsnitt eller ett klipp och välj **Skapa undertext**.
 4. Följ arbetet under **Kö**. Vid fel visar historiken orsaken; varje avslutad körning kan köras om.
 5. Öppna den skapade undertexten och kontrollera text och tider mot videon. Står det
    **Visa osäkra repliker** vid jobbet, börja med de raderna.
+
+I **Filmer**, **Serier** och **Extra** kan du växla mellan lista, kort och
+kompakt vy. Sök och filtrera i varje bibliotek och spara egna inställningar
+under **Mina vyer**. Öppna en titel för att se filinformation och jobbhistorik.
+Förhandsbilder skapas lokalt när raderna syns. Välj kompakt vy för att dölja dem.
+
+I **Serier** når sökningen även stängda säsonger. Öppna säsongen för att
+markera avsnitt. Massval omfattar de synliga avsnitten i öppna säsonger.
 
 Är ljudet otydligt på några repliker (till exempel musik under talet) läses de om
 med tre modeller. Det som fortfarande är oklart behålls med den bästa läsningen och
@@ -115,7 +122,7 @@ annars ett engelskt. Kommentar- och syntolkningsspår hoppas över, en
 språkmärkning kontrolleras mot ljudet och spår utan märkning avlyssnas. Finns
 flera spår på samma språk väljs filens standardspår, sedan det med flest kanaler.
 Finns varken svenska eller engelska används filens standardspår. Bredvid
-**Skapa svensk AI-undertext** finns rutan **Ljudspår** där du kan välja ett
+**Skapa undertext** finns rutan **Ljudspår** där du kan välja ett
 spår själv; det valet används alltid, även vid omförsök och omkörning.
 
 ## Modeller och körsätt
@@ -141,7 +148,7 @@ Ett skrivskyddat modellager tillåter inga ändringar av filerna.
 **Grundmodellerna laddas ner automatiskt** första gången workern startar (cirka 28 GB:
 Whisper och Qwen från Hugging Face, Gemma via Ollama). Det kräver internet och
 ledigt utrymme i `data/models`. Undertextjobb väntar tills grundmodellerna och de språk
-du har slagit på finns, och förloppet visas överst på varje sida. Redan nedladdade
+du har slagit på finns. Modellsidan visar vilka som återstår. Redan nedladdade
 modeller laddas inte ner igen.
 
 **Diskutrymme:** grundmodellerna (cirka 28 GB) hämtas alltid. Varje språk du slår på
@@ -159,9 +166,14 @@ modeller som listas, så kör ett prov efter ett modellbyte.
 ### Välj språk
 
 **Alla språkpaket är frivilliga.** Under **Inställningar → Modeller** kan du
-slå på ett språk och hämta paketet, slå av det och ta bort inaktiva paket från
-disken. Vilka specialister som används beror på språk, körläge och tillgängligt stöd.
+välja ett språk och hämta paketet. **Pausa** gäller en enda modell.
+Väljer du **Ta bort** för ett aktivt språkpaket visas vilka modeller som
+berörs. Du kan avbryta, inaktivera och behålla filerna eller bekräfta borttagning. Vilka specialister som används beror på språk, körläge och tillgängligt stöd.
 Ett installerat paket innebär inte att det används vid varje körning.
+
+För tyska Whisper hämtar programmet en versionslåst CTranslate2-export och
+kontrollerar alla fem filerna innan installationen godkänns. Om en tidigare
+hämtning var ofullständig kan du försöka igen från modellsidan.
 
 | Språk | Storlek |
 | --- | --- |

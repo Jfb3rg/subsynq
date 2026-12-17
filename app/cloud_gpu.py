@@ -17,6 +17,7 @@ import shlex
 import os
 import re
 import tarfile
+import tokenize
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -129,7 +130,7 @@ track_qwenpy() {
 track_whisperpy() {
   tstep 'pip: Whisper-miljö'
   python3 -m venv /root/whisper-venv
-  pip_install /root/whisper-venv/bin/pip -c /root/constraints-worker.txt faster-whisper==1.2.1 av==18.1.0
+  pip_install /root/whisper-venv/bin/pip -c /root/constraints-worker.txt faster-whisper==1.2.1 av==18.1.1
 }
 track_ollama() {
   tstep 'installerar Ollama'
@@ -174,6 +175,9 @@ run_track qwenmodels track_qwenmodels
 step 'väntar på Python-miljöer och modeller'
 wait "$PID_qwenpy"
 wait "$PID_whisperpy"
+for p in /root/{qwen,whisper}-venv/bin/python; do
+  "$p" -c 'import av,sys;sys.exit(av.__version__!="18.1.1")'
+done
 wait "$PID_whispermodels"
 wait "$PID_qwenmodels"
 step 'startar Qwen och molntjänsten'
@@ -231,7 +235,7 @@ def build_onstart_script(gpu_service_source):
         # pip re-validating the already-installed transformers stack against it.
         "pip install --no-cache-dir accelerate==1.10.1 safetensors==0.6.2 "
         "soundfile==0.13.1 transformers==4.57.6\n"
-        "pip install --no-cache-dir qwen-asr==0.0.6\n"
+        "pip install --no-cache-dir qwen-asr==0.0.6 av==18.1.1\n"
         "cat > /root/gpu_service.py <<'SUBSYNQ_GPU_SERVICE_EOF'\n"
         f"{gpu_service_source}\n"
         "SUBSYNQ_GPU_SERVICE_EOF\n"
@@ -426,7 +430,30 @@ def compact_python(source, *, rename_locals=False):
     text = ast.unparse(tree) + "\n"
     # One space per indentation level instead of four: the same program (checked below), about 290 fewer characters in the boot script.
     narrow = "\n".join(" " * ((len(line) - len(line.lstrip(" "))) // 4) + line.lstrip(" ") for line in text.split("\n"))
-    return narrow if ast.dump(ast.parse(narrow)) == ast.dump(ast.parse(text)) else text
+    expected = ast.dump(ast.parse(text))
+    if ast.dump(ast.parse(narrow)) != expected:
+        return text
+    # Leave space for the audio checks under the provider limit. Remove only
+    # horizontal padding at operator tokens, never punctuation in strings.
+    if rename_locals:
+        lines = list(map(list, narrow.splitlines(keepends=True)))
+        for token in tokenize.generate_tokens(io.StringIO(narrow).readline):
+            if token.type != tokenize.OP or token.string not in (',', ':', '=', '==', '!=', '+', '*', '/', '+='):
+                continue
+            row, col = token.start
+            line = lines[row - 1]
+            end = token.end[1]
+            if token.string not in (',', ':') and col and line[col - 1] == ' ':
+                line[col - 1] = ''
+            if end < len(line) and line[end] == ' ':
+                line[end] = ''
+        compact = ''.join(''.join(line) for line in lines)
+        try:
+            if ast.dump(ast.parse(compact)) == expected:
+                return compact
+        except SyntaxError:
+            pass
+    return narrow
 
 
 def chain_image(device):
@@ -573,7 +600,7 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
         # Apply to every Qwen/specialist install, including dependencies added after Qwen.
         bootstrap = bootstrap.replace('track_qwenpy() {\n',
             "track_qwenpy() {\n  export PIP_CONSTRAINT=/root/cuda\n"
-            "  printf 'torch==2.9.1+cu128\\ntorchaudio==2.9.1+cu128\\n' > $PIP_CONSTRAINT\n")
+            "  printf 'torch==2.9.1+cu128\\ntorchaudio==2.9.1+cu128\\nav==18.1.1\\n' > $PIP_CONSTRAINT\n")
     if prepared:
         bootstrap = (
             "set -e -o pipefail\n"
@@ -583,6 +610,10 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
             "HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false\n"
             "step 'kontrollerar färdiga offline-modeller'\n"
             "test -f /opt/subsynq-prepared\n"
+            # Older prepared images have only the model-file check. Validate both interpreters here too.
+            "check_pyav() { \"$1\" -c 'import av,sys;sys.exit(av.__version__!=\"18.1.1\")'; }\n"
+            "check_pyav python\n"
+            "LD_LIBRARY_PATH=/opt/qwen/lib:${LD_LIBRARY_PATH:-} check_pyav /opt/qwen/bin/python\n"
             "python /ai/cloud_preflight.py\n"
             "step 'startar Ollama och Qwen från färdig image'\n"
             f"OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NO_CLOUD=1 OLLAMA_NUM_PARALLEL={llm_parallel()} "

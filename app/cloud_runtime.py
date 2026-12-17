@@ -53,6 +53,7 @@ def package(qwen_source=None):
              'mrx_audio.py':source_file('mrx_audio.py'),
              'full_track_whisper.py':source_file('full_track_whisper.py'),
              'qwen_languages.py':source_file('qwen_languages.py'),
+             'requirements-ruamel-clib.txt':source_file('requirements-ruamel-clib.txt'),
              'forced_alignment.py':source_file('forced_alignment.py'),
              'sensevoice.py':source_file('sensevoice.py'),
              'sensevoice_files.json':source_file('sensevoice_files.json'),

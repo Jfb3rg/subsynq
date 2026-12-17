@@ -1,0 +1,6 @@
+# ruamel.yaml 0.17.40 on CPython 3.11/3.12, Linux x86_64 and aarch64.
+ruamel.yaml.clib==0.2.15 ; platform_python_implementation == "CPython" and python_version < "3.13" \
+    --hash=sha256:11e5499db1ccbc7f4b41f0565e4f799d863ea720e01d3e99fa0b7b5fcd7802c9 \
+    --hash=sha256:617d35dc765715fa86f8c3ccdae1e4229055832c452d4ec20856136acc75053f \
+    --hash=sha256:71845d377c7a47afc6592aacfea738cc8a7e876d586dfba814501d8c53c1ba60 \
+    --hash=sha256:ef71831bd61fbdb7aa0399d5c4da06bea37107ab5c79ff884cc07f2450910262

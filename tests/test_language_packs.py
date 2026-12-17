@@ -107,6 +107,23 @@ class ManagerTests(unittest.TestCase):
     def status(self, folder):
         return json.loads((Path(folder) / "models-status.json").read_text(encoding="utf-8"))
 
+    def test_confirmed_pack_removal_waits_for_idle_and_never_touches_core(self):
+        with tempfile.TemporaryDirectory() as folder:
+            models = [spec('core'), spec('first', True, 'es'), spec('second', True, 'es')]
+            backend = FakeBackend(present={'core', 'first', 'second'})
+            manager = self.manager(backend, folder, models)
+            mm.set_language(folder, 'es', True, models)
+            manager.run_once()
+            mm.set_language(folder, 'es', False, models, remove=['fake|first', 'fake|second'])
+            manager.is_busy = lambda: True
+            manager.run_once()
+            self.assertFalse(backend.removed)
+            manager.is_busy = lambda: False
+            manager.run_once()
+            self.assertEqual(backend.present, {'core'})
+            self.assertFalse(manager.request_path.exists())
+            self.assertFalse(backend.downloads)
+
     def test_a_pack_that_is_off_is_not_downloaded_and_does_not_hold_the_models_up(self):
         with tempfile.TemporaryDirectory() as folder:
             backend = FakeBackend(present={"a"})
@@ -215,7 +232,7 @@ class CardTests(unittest.TestCase):
         status["models"][1].update(enabled=True, state="downloading", percent=40, detail="1.2 GB")
         html = models_card.render_language_packs(status, "tok", "en")
         self.assertIn("name='enabled' value='0'", html)
-        self.assertIn("Switch off", html)
+        self.assertIn("Disable", html)
         self.assertIn("40 %", html)
         self.assertNotIn("Remove from the disk", html)
 
@@ -247,13 +264,47 @@ class PackRouteTests(unittest.TestCase):
         self.addCleanup(self.httpd.shutdown)
 
     def post(self, **fields):
-        body = urllib.parse.urlencode({"token": server.SCAN_TOKEN, **fields}).encode()
+        body = urllib.parse.urlencode({"token": server.SCAN_TOKEN, **fields}, doseq=True).encode()
         request = urllib.request.Request(f"http://127.0.0.1:{self.httpd.server_port}/models/pack", body)
         try:
             urllib.request.build_opener(NoRedirect).open(request, timeout=10)
         except urllib.error.HTTPError as error:
             return error.code, error.headers.get("Location") or error.read().decode()
         raise AssertionError("expected a redirect or an error")
+
+    def test_confirmed_pack_removal_preserves_other_requests_and_reactivation_cancels(self):
+        specs = parse_catalogue(json.loads(SHIPPED.read_text()))
+        keys = [m.key for m in specs if m.language == 'es' and m.optional]
+        self.assertEqual(len(keys), 2)
+        path = self.config / mm.REMOVE_REQUEST_FILE
+        mm.request_removal(self.config, ['other'])
+        self.assertEqual(self.post(language='es', enabled='1')[0], 303)
+        for args in (dict(remove=keys), dict(remove=keys[:1], confirm='remove'),
+                     dict(remove=keys + ['other'], confirm='remove'), dict(confirm='remove')):
+            self.assertEqual(self.post(language='es', enabled='0', **args)[0], 400)
+        with mock.patch.dict('os.environ', {'SUBSYNQ_MODEL_AUTODOWNLOAD': '0'}):
+            self.assertEqual(self.post(language='es', enabled='0', remove=keys, confirm='remove')[0], 403)
+        self.assertEqual(self.post(language='es', enabled='0', token='bad', remove=keys, confirm='remove')[0], 403)
+        self.assertIn('whisper-spanish', enabled_packs(self.config))
+        self.assertEqual(json.loads(path.read_text())['keys'], ['other'])
+        self.assertEqual(self.post(language='es', enabled='0', remove=keys, confirm='remove'),
+                         (303, '/settings/models?requested=remove'))
+        self.assertFalse(enabled_packs(self.config))
+        self.assertEqual(json.loads(path.read_text())['keys'], ['other'] + keys)
+        self.post(language='es', enabled='1')
+        self.post(language='es', enabled='0')
+        self.assertEqual(json.loads(path.read_text())['keys'], ['other'])
+
+    def test_read_only_storage_allows_language_preferences_but_no_download(self):
+        with mock.patch.dict('os.environ', {'SUBSYNQ_MODEL_AUTODOWNLOAD': '0'}):
+            self.assertEqual(self.post(language='de', enabled='1')[0], 403)
+            self.assertEqual(self.post(id='whisper-german', enabled='1')[0], 403)
+            self.assertEqual(enabled_packs(self.config), set())
+            (self.config / 'models-status.json').write_text(json.dumps({
+                'models': [{'id': 'whisper-german', 'state': 'present', 'optional': True}]}))
+            self.assertEqual(self.post(language='de', enabled='1')[0], 303)
+            self.assertEqual(self.post(language='de', enabled='0')[0], 303)
+            self.assertFalse((self.config / mm.REMOVE_REQUEST_FILE).exists())
 
     def test_switching_the_swedish_pack_on_and_off(self):
         self.assertEqual(self.post(id="whisper-kb-swedish", enabled="1"), (303, "/settings/models?requested=pack"))

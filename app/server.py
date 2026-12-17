@@ -20,6 +20,10 @@ from probe import probe_media
 from presentation import LANGUAGES as TRACK_LANGUAGES, format_file_size, render_tracks
 from hardware import allowed_preferences, hardware_signature, load_hardware, render_hardware
 import cloud_session
+import extra_library
+import extra_details
+import extra_preview
+import subprocess
 import job_execution
 import job_history
 import opensubtitles
@@ -41,7 +45,7 @@ import auth
 import subtitle_cleanup
 from subtitle_paths import subtitle_candidates, isolated as isolated_outputs
 
-VERSION = "0.8.547"
+VERSION = "0.8.555"
 CLEANUP_ROOTS = (Path("/movies"), Path("/tv"), Path("/extra"))
 # Vast.ai and Runpod.io can both rent a server running the whole AI chain
 # (ai/worker.py rent_cloud_chain() via cloud_gpu.py's provider facade). A saved
@@ -59,6 +63,7 @@ TRUST_PROXY = os.environ.get("SUBSYNQ_TRUST_PROXY", "0").strip().lower() in ("1"
 CONFIG = Path(os.environ.get("SUBSYNQ_CONFIG", "/config"))
 DATABASE = CONFIG / "subsynq.db"
 PAGE = Path(__file__).with_name("index.html").read_text(encoding="utf-8")
+PAGE = PAGE.replace("{{interface_style}}", Path(__file__).with_name("interface.css").read_text(encoding="utf-8"))
 ICON_DIR = Path(__file__).with_name("icons")
 ICON_NAMES = ("subsynq", "whisper", "qwen", "gemma", "cpu", "ram", "gpu", "cloud")
 
@@ -120,20 +125,28 @@ ACCENTS = {
 LIBRARY_KIND_LABELS = (("movie", "Filmer"), ("episode", "Serier"), ("media", "Extra"))
 
 
-def library_show(value):
-    """"missing" = the list shows only files that still need a Swedish subtitle; anything else = all files."""
+def library_show(value, kind=None):
+    if kind in scan_state.LIBRARY_ROOTS and value in extra_library.FILTERS:
+        return value
     return "missing" if value == "missing" else "all"
 
 
 def show_input(show):
-    """Hidden field that carries the list filter through a form post (nothing for the plain list)."""
-    return "<input type='hidden' name='return_show' value='missing'>" if show == "missing" else ""
+    """Carry the selected library filter through actions and redirects."""
+    if show in extra_library.FILTERS and show != "all":
+        return f"<input type='hidden' name='return_show' value='{show}'>"
+    return ""
+
+
+def _show_query(kind, show):
+    selected = library_show(show, kind)
+    return "" if selected == "all" else "&show=" + selected
 
 
 def library_return_path(kind, event, show="all"):
     if kind not in {"movie", "episode", "media"}:
         kind = "episode"
-    return f"/library?kind={kind}&job={event}" + ("&show=missing" if show == "missing" else "")
+    return f"/library?kind={kind}&job={event}" + _show_query(kind, show)
 
 
 def format_local_timestamp(iso_stamp):
@@ -266,6 +279,7 @@ def perform_library_scan(choice=scan_state.ALL, quick=False):
             state = {}
             items = scan_library(roots, probe=probe_media, kind_overrides=overrides, progress=SCAN_STATUS.progress,
                                  previous=earlier.get("items") or [], directories=known_directories if quick else None, state=state)
+            extra_library.remember_additions(items, earlier.get("items") or [], time.time_ns() // 1_000_000)
             result = scan_state.merge_scan(earlier, roots, items, datetime.now(timezone.utc).isoformat(), choice == scan_state.ALL)
             directories = {path: record for path, record in known_directories.items() if not scan_state._under(path, roots)}
             directories.update(state.get("directories") or {})
@@ -293,15 +307,18 @@ def render_scan_buttons(selected, library, scanning, token, lang="sv", show="all
     stamp = format_local_timestamp(scan_state.scanned_at_for(library, root)) or t("scan_never", lang)
     missing = ("" if connected else
                f"<p class='muted'>{escape(t('scan_optional_missing', lang).format(folder=root))}</p>")
-    return (
+    choices = (
         "<form action='/scan' method='post' class='scan-actions'>"
         f"<input type='hidden' name='kind' value='{escape(selected, quote=True)}'>"
         f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>{show_input(show)}"
         f"<button type='submit' name='library' value='{escape(selected, quote=True)}'{one_disabled}>"
         f"{escape(t('scan_btn_' + selected, lang))}</button>"
         f"<button type='submit' name='library' value='{scan_state.ALL}' class='secondary-button'{all_disabled}>"
-        f"{escape(t('scan_btn_all', lang))}</button></form>"
-        f"{missing}<p class='muted'>{escape(t('scan_last', lang).format(folder=root, when=stamp))}</p>")
+        f"{escape(t('scan_btn_all', lang))}</button></form>")
+    if selected in scan_state.LIBRARY_ROOTS:
+        choices = (f"<details class='scan-menu'><summary>{escape(t('extra_scan', lang))}</summary>"
+                   f"{choices}</details>")
+    return choices + missing + f"<p class='muted'>{escape(t('scan_last', lang).format(folder=root, when=stamp))}</p>"
 
 
 def run_background_scan(choice):
@@ -406,6 +423,7 @@ def add_media_to_library(media):
             return None
         item = {**found[0], "kind": overrides.get(str(media), "episode" if root.name == "tv" else "movie" if root.name == "movies" else "media"),
                 **episode_identity(media, root)}
+        extra_library.remember_additions([item], library.get("items") or [], time.time_ns() // 1_000_000)
         items = [existing for existing in library.get("items") or [] if existing.get("path") != str(media)]
         position = next((index for index, existing in enumerate(items)
                          if scan_state._rank(existing) > scan_state._rank(item)
@@ -485,7 +503,7 @@ def asr_display(job, lang):
     return job
 
 
-def render_media_row(item, nested=False, token="", job=None, ignore_existing=False, lang="sv", show="all"):
+def render_media_row(item, nested=False, token="", job=None, ignore_existing=False, lang="sv", show="all", *, extra=False):
     missing = needs_swedish_subtitle(item, ignore_existing)
     from_opensubtitles = bool(item.get("opensub_sv_exists")) and not item.get("ai_sv_exists") and not item.get("embedded_sv_exists")
     row_class = (" class='subtitle-missing'" if missing and not from_opensubtitles
@@ -502,6 +520,7 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
     else:
         status = t("status_missing", lang)
     job_html = ""
+    cancel = view = fallback = ""
     if item.get("embedded_sv_exists") and not item.get("ai_sv_exists"):
         swedish_tracks = [track for track in item.get("probe", {}).get("subtitle", [])
                           if str(track.get("language", "")).lower().replace("_", "-")
@@ -527,7 +546,7 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
         status = f"{labels[job['status']]} · {job.get('progress', 0)} %"
         job_html = f"<small class='job-message'>{escape(job.get('message') or '')}</small>"
         if job['status'] in CANCELLABLE and token:
-            job_html += (
+            cancel = (
                 "<form action='/jobs/cancel' method='post' class='cancel-job-form preserve-seasons' "
                 f"onsubmit=\"return confirm('{escape(t('confirm_cancel_job', lang), quote=True)}')\">"
                 f"<input type='hidden' name='token' value='{escape(token)}'>"
@@ -536,6 +555,8 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
                 f"<input type='hidden' name='job_id' value='{int(job['id'])}'>"
                 f"<button type='submit' class='small-button danger'>{escape(t('action_cancel_job', lang))}</button></form>"
             )
+        if not extra:
+            job_html += cancel
     elif job and job.get("status") == "failed":
         status_class = "failed"
         status = t("status_failed", lang)
@@ -598,8 +619,10 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
         )
     if item.get('ai_sv_exists'):
         media_query = quote(item['path'], safe='')
-        job_html += (f"<a class='small-link' href='/subtitles/view?media={media_query}'>"
-                     f"{escape(t('action_view_subtitle', lang))}</a>")
+        view = (f"<a class='small-link' href='/subtitles/view?media={media_query}'>"
+                f"{escape(t('extra_view' if extra else 'action_view_subtitle', lang))}</a>")
+        if not extra:
+            job_html += view
     if item.get('ai_en_exists'):
         media_query = quote(item['path'], safe='')
         job_html += (f"<a class='small-link' href='/subtitles/view?media={media_query}&lang=en'>"
@@ -609,18 +632,19 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
         "failed", "quality_failed", "completed", "deleted", "cancelled"))
     start_html = ""
     if can_start and token:
+        retry = job and job.get('status') in ('failed', 'quality_failed')
+        start_label = ('extra_retry' if retry else 'extra_create') if extra else 'action_create_subtitle'
         start_html = (
             "<form action='/jobs/start' method='post' class='start-job-form preserve-seasons'>"
             f"<input type='hidden' name='token' value='{escape(token)}'>"
             f"<input type='hidden' name='media_path' value='{escape(item['path'])}'>{show_input(show)}"
             f"{render_audio_track_choice(item, lang)}"
-            f"<button type='submit' class='small-button'>{escape(t('action_create_subtitle', lang))}</button></form>"
+            f"<button type='submit' class='small-button'>{escape(t(start_label, lang))}</button></form>"
         )
-    start_html += visible_delete
     if token and not_active and not item.get('ai_sv_exists') and opensubtitles.enabled(CONFIG):
         # The emergency fallback on the file itself (the user, 2026-11-02: to test it on a real film or series), next to "create".
-        start_html += opensubtitles.render_button(item['path'], token, return_kind=item.get('kind', ''),
-                                                  return_show='missing' if show == 'missing' else '')
+        fallback = opensubtitles.render_button(item['path'], token, return_kind=item.get('kind', ''),
+                                                  return_show=show if show != 'all' else '')
     kind_label_keys = {'episode': 'kind_label_episode', 'movie': 'kind_label_movie'}
     kind_label = t(kind_label_keys.get(item.get('kind'), 'kind_label_media'), lang)
     can_delete = bool(item.get('ai_sv_exists')) and not_active
@@ -631,6 +655,13 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
         bulk_box = (f"<input type='checkbox' class='bulk-check' name='media_path' form='bulk-form' "
                     f"value='{escape(item['path'], quote=True)}' data-start='{int(bool(can_start))}' "
                     f"data-delete='{int(can_delete)}' data-recreate='{int(can_delete)}' aria-label='{escape(item['name'], quote=True)}'> ")
+    if extra:
+        primary = cancel if not not_active else view or start_html
+        if not not_active:
+            job_html += view
+        return extra_library.row(item, lang, bulk_box, status, status_class, job, primary,
+                                 job_html + fallback + visible_delete)
+    start_html += visible_delete + fallback
     pill = f"<span class='subtitle-status {status_class}'>{status}</span>"
     if not not_active:
         # A job is working: its progress, message and cancel button stay in view.
@@ -655,8 +686,11 @@ ACTIVE_JOB_STATUSES = frozenset({"queued", "transcribing", "translating", "verif
                                  "restart_queued", "restarting"})
 
 
-def render_bulk_bar(selected, token, lang="sv", show="all"):
+def render_bulk_bar(selected, token, lang="sv", show="all", *, compact=False):
     """One form for acting on many ticked library rows at once (see render_media_row)."""
+    def bulk_label(key):
+        return escape(t(('extra_bulk_' if compact or selected == 'media' else 'bulk_') + key, lang))
+
     confirm_start = escape(t("bulk_confirm_start", lang), quote=True)
     confirm_delete = escape(t("bulk_confirm_delete", lang), quote=True)
     confirm_recreate = escape(t("bulk_confirm_recreate", lang), quote=True)
@@ -664,17 +698,18 @@ def render_bulk_bar(selected, token, lang="sv", show="all"):
         "<form id='bulk-form' class='bulk-bar preserve-seasons' data-bulk-bar action='/jobs/bulk' method='post'>"
         f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
         f"<input type='hidden' name='return_kind' value='{escape(selected, quote=True)}'>{show_input(show)}"
-        f"<p class='muted' data-bulk-hint hidden>{escape(t('bulk_none_usable', lang))}</p>"
+        + (f"<small class='muted'>{escape(t('season_bulk_scope', lang))}</small>" if compact and selected=='episode' else '')
+        + f"<p class='muted' data-bulk-hint hidden>{escape(t('bulk_none_usable', lang))}</p>"
         f"<p class='muted'><strong><span data-bulk-count>0</span> {escape(t('bulk_selected', lang))}</strong> · "
-        f"<button type='button' class='small-button' data-bulk-select='start'>{escape(t('bulk_select_missing', lang))}</button> "
-        f"<button type='button' class='small-button' data-bulk-select='delete'>{escape(t('bulk_select_ai', lang))}</button> "
-        f"<button type='button' class='small-button' data-bulk-select='none'>{escape(t('bulk_select_none', lang))}</button></p>"
+        f"<button type='button' class='small-button' data-bulk-select='start'>{bulk_label('select_missing')}</button> "
+        f"<button type='button' class='small-button' data-bulk-select='delete'>{bulk_label('select_ai')}</button> "
+        f"<button type='button' class='small-button' data-bulk-select='none'>{bulk_label('select_none')}</button></p>"
         "<p><button type='submit' name='action' value='start' class='small-button' "
-        f"data-confirm='{confirm_start}'>{escape(t('bulk_start', lang))} (<span data-usable>0</span>)</button> "
+        f"data-confirm='{confirm_start}'>{bulk_label('start')} (<span data-usable>0</span>)</button> "
         "<button type='submit' name='action' value='delete' class='small-button danger' "
-        f"data-confirm='{confirm_delete}'>{escape(t('bulk_delete', lang))} (<span data-usable>0</span>)</button> "
+        f"data-confirm='{confirm_delete}'>{bulk_label('delete')} (<span data-usable>0</span>)</button> "
         "<button type='submit' name='action' value='recreate' class='small-button danger' "
-        f"data-confirm='{confirm_recreate}'>{escape(t('bulk_recreate', lang))} (<span data-usable>0</span>)</button></p>"
+        f"data-confirm='{confirm_recreate}'>{bulk_label('recreate')} (<span data-usable>0</span>)</button></p>"
         "<p class='bulk-ask' data-bulk-ask hidden><strong data-bulk-ask-text></strong> "
         f"<button type='button' class='small-button' data-bulk-yes>{escape(t('bulk_ask_yes', lang))}</button> "
         f"<button type='button' class='small-button' data-bulk-no>{escape(t('bulk_ask_no', lang))}</button></p></form>")
@@ -733,7 +768,7 @@ def series_group_name(series, category):
     return f"{category} / {series}" if category else series
 
 
-def render_seasons(group_name, seasons, token, jobs, ignore_existing, lang, show="all"):
+def render_seasons(group_name, seasons, token, jobs, ignore_existing, lang, show="all", *, rich=False, defer=False):
     """The season blocks (with their episode rows) of ONE series."""
     output = []
     for season in sorted(seasons, key=lambda label: (
@@ -745,13 +780,18 @@ def render_seasons(group_name, seasons, token, jobs, ignore_existing, lang, show
         missing = sum(needs_swedish_subtitle(item, ignore_existing) for item in episodes)
         missing_text = (f" · {missing} {t('missing_subtitle_suffix', lang)}" if missing
                         else f" · {t('all_have_subtitle', lang)}")
-        rows = "".join(render_media_row(item, nested=True, token=token, job=jobs.get(item['path']),
-                                          ignore_existing=ignore_existing, lang=lang, show=show) for item in episodes)
+        rows = "" if defer else "".join(
+            render_media_row(item, nested=True, token=token, job=jobs.get(item['path']),
+                             ignore_existing=ignore_existing, lang=lang, show=show, extra=rich) for item in episodes)
+        index = f" data-index='{extra_library.season_index(episodes, jobs)}'" if rich else ""
+        loading = (f"<small data-loading hidden>{escape(t('series_loading', lang))}</small>"
+                   f"<button type='button' data-load-retry hidden>{escape(t('extra_retry', lang))}</button>"
+                   if rich else "")
         season_key = escape(f"{group_name}␟{season}", quote=True)
         output.append(
-            f"<details class='season-group' data-season='{season_key}'><summary>"
+            f"<details class='season-group' data-season='{season_key}'{index}><summary>"
             f"<span class='folder-icon' aria-hidden='true'></span> "
-            f"{escape(season)} <small>{len(episodes)} {escape(t('episodes_count', lang))}{missing_text}</small></summary>"
+            f"{escape(season)} <small>{len(episodes)} {escape(t('episodes_count', lang))}{missing_text}</small></summary>{loading}"
             f"<table class='stack files'><thead><tr><th>{escape(t('table_header_episode', lang))}</th>"
             f"<th>{escape(t('table_header_subtitle', lang))}</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></details>")
@@ -767,14 +807,191 @@ def render_series_body(items, group_name, token="", jobs=None, ignore_existing=F
     return None
 
 
-def render_library(items, selected, token="", jobs=None, ignore_existing=False, lang="sv", show="all"):
+def library_kind(query):
+    kind = query.get('kind', ['media'])[0]
+    if kind not in scan_state.LIBRARY_ROOTS:
+        raise ValueError('Unknown library')
+    return kind
+
+
+def extra_resource(resource, query):
+    kind = library_kind(query)
+    roots = tuple(scan_state.LIBRARY_ROOTS.values())
+    keys = set(query.get('ids', [''])[0].split(','))
+    with sqlite3.connect(DATABASE, timeout=2) as db:
+        db.row_factory = sqlite3.Row
+        items = extra_details.lookup(db, keys, roots, kind)
+        if resource == 'reviews':
+            return extra_details.reviews(db, CONFIG, items)
+        if len(keys) != 1 or not items:
+            raise ValueError('Unknown file')
+        item = next(iter(items.values()))
+        if resource == 'history':
+            pref = db.execute("SELECT value FROM metadata WHERE key='ui_language'").fetchone()
+            lang = 'en' if pref and pref[0] == 'en' else 'sv'
+            before = int(query.get('before', [2**63-1])[0])
+            return extra_details.history(db, CONFIG, item, before, lambda s: queue_status_label(s, lang))
+
+        def busy():
+            marks = ','.join('?' for status in ACTIVE_JOB_STATUSES)
+            return SCAN_STATUS.running or db.execute(
+                f'SELECT 1 FROM subtitle_jobs WHERE status IN ({marks}) LIMIT 1', tuple(ACTIVE_JOB_STATUSES)).fetchone()
+        return extra_preview.thumbnail(item, item['mount'], busy)
+
+
+def extra_context(token, lang, kind):
+    return extra_library._digest((token, lang, kind, opensubtitles.enabled(CONFIG)))
+
+
+def series_stamp(items, jobs, ignore):
+    # Progress changes should only refresh the affected row, not rebuild the tree.
+    return extra_library._digest((ignore, [
+        (m['_id'], m.get('series'), m.get('season'), m.get('episode_code'), m.get('mtime_ns'),
+         m.get('size_bytes'), m.get('probe'), m.get('ai_sv_exists'), m.get('embedded_sv_exists'),
+         m.get('opensub_sv_exists'), (jobs.get(m['path']) or {}).get('status') in ('failed', 'quality_failed'))
+        for m in items]))
+
+
+# One bounded snapshot for consecutive batches from the same tab. Invalidate on
+# scan, status or display changes. Progress only invalidates individual rows.
+# Never cache a form token or mutate the snapshot used by another request.
+_snapshot_lock = threading.Lock()
+_snapshot_cache = None
+
+
+def library_snapshot(raw, kind, show, jobs, ignore, lang):
+    global _snapshot_cache
+    version = (hashlib.sha256(raw).digest(), kind, show, {path:j.get("status") for path,j in jobs.items()}, ignore, lang)
+    with _snapshot_lock:
+        if _snapshot_cache and _snapshot_cache[0] == version:
+            _, result, previous = _snapshot_cache
+            if previous == jobs:
+                return result
+            counts, coverage, catalog, stamp = result
+            changed = {}
+            for path, job in jobs.items():
+                if job == previous.get(path):
+                    continue
+                key = extra_library.media_key(path)
+                if key in catalog:
+                    item = catalog[key]
+                    source = {k:v for k,v in item.items() if k not in ('_title','_id','_rev')}
+                    revision = extra_library.row_revision(source, item['_title'], job, ignore)
+                    changed[key] = dict(item, _rev=revision)
+            if changed:
+                result = counts, coverage, catalog | changed, stamp
+            _snapshot_cache = version, result, jobs
+            return result
+        items = [m for m in json.loads(raw).get('items', []) if m.get('kind', 'media') == kind]
+        counts, coverage, visible = extra_library.snapshot(
+            items, jobs, ignore, show, ACTIVE_JOB_STATUSES, needs_swedish_subtitle)
+        stamp = series_stamp(visible, jobs, ignore) if kind == 'episode' else ''
+        result = counts, coverage, {m['_id']:m for m in visible}, stamp
+        _snapshot_cache = (version, result, jobs) if len(raw) <= 16*1024*1024 else None
+        return result
+
+
+def extra_rows(query):
+    """Authenticated read-only snapshot. An idle tab only requests short row revisions."""
+    kind = library_kind(query)
+    show = library_show(query.get('show', ['all'])[0], kind)
+    requested = set(filter(None, query.get('ids', [''])[0].split(',')))
+    if len(requested) > 60:
+        raise ValueError('Too many rows')
+    with sqlite3.connect(DATABASE) as db:
+        data = dict(db.execute("SELECT key,value FROM metadata WHERE key IN "
+                               "('library_scan','ui_language','ignore_existing_subtitle')"))
+    jobs = latest_jobs(DATABASE)
+    ignore = data.get('ignore_existing_subtitle') == '1'
+    lang = 'en' if data.get('ui_language') == 'en' else 'sv'
+    counts, coverage, catalog, stamp = library_snapshot(
+        (data.get('library_scan') or '{}').encode(), kind, show, jobs, ignore, lang)
+    rows = {key: render_media_row(m, token=SCAN_TOKEN, job=jobs.get(m['path']), ignore_existing=ignore,
+                                  lang=lang, show=show, extra=True)
+            for key in requested if (m := catalog.get(key))}
+    selected = requested or catalog
+    # A new tree carries a full manifest once. Idle tabs need only expanded seasons.
+    if kind == 'episode' and not requested and query.get('stamp', [''])[0] == stamp and 'watch' in query:
+        selected = query['watch'][0].split(',')
+    result = {'counts': counts, 'coverage': coverage, 'rows': rows, 'context': extra_context(SCAN_TOKEN, lang, kind),
+              'versions': {key:catalog[key]['_rev'] for key in selected if key in catalog}}
+    if kind == 'episode':
+        result['stamp'] = stamp
+        if not requested and query.get('stamp', [''])[0] != stamp:
+            result['tree'] = render_library(list(catalog.values()), kind, SCAN_TOKEN, jobs, ignore, lang, show,
+                                            rich=True, skeleton=True)
+    return result
+
+
+def render_extra_page(library, paths, items, jobs, ignore_existing, show, token, scanning, notice, lang, kind="media"):
+    """One category per file. Active jobs take precedence over subtitle coverage."""
+    counts, coverage, visible = extra_library.snapshot(
+        items, jobs, ignore_existing, show, ACTIVE_JOB_STATUSES, needs_swedish_subtitle)
+    percent = round(100 * coverage / len(items)) if items else 0
+    labels = {key: t('extra_' + key, lang) for key in
+              ('ai', 'embedded', 'opensub', 'none', 'unknown', 'eta', 'empty', 'no_match',
+               'trailers', 'bonus', 'versions', 'other', 'approved', 'unrated', 'uncertain', 'retry',
+               'loading', 'load_error', 'earlier', 'no_jobs', 'report', 'time', 'time_missing', 'remove',
+               'saved', 'storage_error', 'full', 'no_video')}
+    labels.update(matches=t('library_matches', lang), noneMissing=t('filter_none_missing', lang),
+                  count=t('filter_count', lang), files=t('library_files', lang))
+    title = t('library_files' if show == 'all' else 'filter_count', lang).format(shown=len(visible), total=len(items))
+    config = escape(json.dumps(labels, ensure_ascii=False))
+    meter = (f"<div class='coverage'><span><b data-share>{percent}%</b> "
+             f"{escape(t('extra_coverage', lang))}</span>"
+             f"<meter min='0' max='100' value='{percent}' aria-label='{escape(t('extra_coverage', lang))}'></meter></div>")
+    compact = (f"<button type='button' class='extra-compact' aria-pressed='false'>"
+               f"{escape(t('extra_compact', lang))}</button>")
+    stamp = series_stamp(visible, jobs, ignore_existing) if kind == 'episode' else ''
+    scan = render_scan_buttons(kind, library, scanning, token, lang, show)
+    filters = extra_library.overview(counts, show, lang, kind)
+    if items:
+        listing = render_library(visible, kind, token, jobs, ignore_existing, lang, show, rich=True)
+        prompt = escape(t('extra_search' if kind == 'media' else 'library_search_' + kind, lang), quote=True)
+        sort = extra_library.sort_controls(lang, True, kind)
+        controls = (f"<div class='extra-tools'><input type='search' class='extra-search' data-extra-search "
+                    f"placeholder='{prompt}' aria-label='{prompt}' autocomplete='off'>{sort}{extra_library.toolbar(lang)}"
+                    "<details class='extra-bulk'>"
+                    f"<summary>{escape(t('extra_select', lang))} <span data-extra-count>0</span></summary>"
+                    f"{render_bulk_bar(kind, token, lang, show, compact=True)}</details></div>")
+        controls = extra_library.view_controls(lang, compact) + controls
+    else:
+        controls = ''
+        listing = f"<p class='extra-empty'>{escape(t('no_video_files', lang))}</p>"
+    folders = []
+    for name, info in paths.items():
+        state = ('extra_connected' if info['exists'] else
+                 'extra_optional' if name in scan_state.OPTIONAL_ROOTS else 'extra_unavailable')
+        folders.append(f"<tr><td><code>{escape(name)}</code></td><td>{escape(t(state, lang))}</td></tr>")
+    help_key = {'movie':'library_movie_help', 'episode':'library_series_help', 'media':'extra_help'}[kind]
+    return ("<div class='extra-library'>"
+            f"<div class='card extra-panel' data-show='{show}' data-locale='{lang}' data-labels='{config}' data-context='{extra_context(token, lang, kind)}' data-kind='{kind}' data-stamp='{stamp}'>"
+            "<div class='extra-head'>"
+            f"<h2 data-file-count>{escape(title)}</h2>{scan}</div>"
+            f"{notice}{filters}{meter}{controls}"
+            f"<button type='button' data-stale hidden>{escape(t('library_stale', lang))}</button>"
+            f"<small data-offline role='status' hidden>{escape(t('extra_offline', lang))}</small>"
+            f"<div class='library-list'>{listing}</div>"
+            f"<p data-extra-empty role='status' hidden>{escape(t('extra_no_match', lang))}</p></div>"
+            f"{extra_library.dialogs(lang)}"
+            f"<details class='card extra-help'><summary>{escape(t('extra_info', lang))}</summary>"
+            f"<p>{escape(t(help_key, lang))}</p><table><thead><tr>"
+            f"<th>{escape(t('extra_folder', lang))}</th><th>{escape(t('models_col_state', lang))}</th>"
+            f"</tr></thead><tbody>{''.join(folders)}</tbody></table></details></div>")
+
+
+
+def render_library(items, selected, token="", jobs=None, ignore_existing=False, lang="sv", show="all", *, rich=False, skeleton=False):
     jobs = jobs or {}
     if selected != "episode":
         rows = "".join(render_media_row(item, token=token, job=jobs.get(item['path']),
-                                         ignore_existing=ignore_existing, lang=lang, show=show) for item in items)
-        return (f"<table class='stack files'><thead><tr><th>{escape(t('table_header_file', lang))}</th>"
-                f"<th>{escape(t('table_header_subtitle', lang))}</th></tr></thead>"
-                f"<tbody>{rows}</tbody></table>") if rows else f"<p>{escape(t('no_video_files', lang))}</p>"
+                                         ignore_existing=ignore_existing, lang=lang, show=show,
+                                         extra=rich or selected == "media") for item in items)
+        heading = 'extra_heading' if selected == 'media' else 'table_header_file'
+        subtitles = 'extra_subtitles' if selected == 'media' else 'table_header_subtitle'
+        return (f"<table class='stack files'><thead><tr><th>{escape(t(heading, lang))}</th>"
+                f"<th>{escape(t(subtitles, lang))}</th></tr></thead>"
+                f"<tbody>{rows}</tbody></table>") if rows or rich or selected == 'media' else f"<p>{escape(t('no_video_files', lang))}</p>"
     grouped = group_series(items, lang)
     lazy = len(items) > LAZY_SERIES_MIN_EPISODES
     output = []
@@ -787,17 +1004,22 @@ def render_library(items, selected, token="", jobs=None, ignore_existing=False, 
                                else f" · {t('all_have_subtitle', lang)}")
         group_name = series_group_name(series, category)
         series_key = escape(group_name, quote=True)
-        # A big library would otherwise put thousands of rows in one page; a series then loads its seasons when opened.
-        body = (f"<div class='series-body' data-series-body data-failed='{escape(t('series_load_failed', lang), quote=True)}'><p class='muted'>{escape(t('series_loading', lang))}</p></div>"
-                if lazy else render_seasons(group_name, seasons, token, jobs, ignore_existing, lang, show))
-        lazy_attribute = " data-lazy='1'" if lazy else ""
+        if rich:
+            body = render_seasons(group_name, seasons, token, jobs, ignore_existing, lang, show,
+                                  rich=True, defer=lazy or skeleton)
+        elif lazy:
+            body = (f"<div class='series-body' data-series-body data-failed='{escape(t('series_load_failed', lang), quote=True)}'>"
+                    f"<p class='muted'>{escape(t('series_loading', lang))}</p></div>")
+        else:
+            body = render_seasons(group_name, seasons, token, jobs, ignore_existing, lang, show)
+        lazy_attribute = " data-lazy='1'" if lazy and not rich else ""
         output.append(
             f"<details class='series-group' data-series='{series_key}'{lazy_attribute}><summary>"
             f"<span class='folder-icon' aria-hidden='true'></span> "
             f"<h3>{escape(series)}</h3> <small>{escape(category + ' · ') if category else ''}{len(seasons)} {escape(t('seasons_count', lang))} · "
             f"{total_episodes} {escape(t('episodes_count', lang))}{series_missing_text}</small></summary>"
             f"{body}</details>")
-    return "".join(output) if output else f"<p>{escape(t('no_episodes', lang))}</p>"
+    return "".join(output) if output or rich else f"<p>{escape(t('no_episodes', lang))}</p>"
 
 
 def initialize():
@@ -888,7 +1110,8 @@ def render_sidebar(active, active_jobs, hardware, lang="sv", auth_enabled=False)
     def nav_link(href, label, key, count=None):
         classes = "active" if key == active else ""
         count_html = f"<span class='count'>{count}</span>" if count is not None else ""
-        return f"<a href='{escape(href, quote=True)}' class='{classes}'>{escape(label)}{count_html}</a>"
+        current = " aria-current='page'" if key == active else ""
+        return f"<a{current} href='{escape(href, quote=True)}' class='{classes}'>{escape(label)}{count_html}</a>"
 
     kind_keys = {"movie": "kind_movie", "episode": "kind_episode", "media": "kind_media"}
     bibliotek_links = "".join(
@@ -896,7 +1119,7 @@ def render_sidebar(active, active_jobs, hardware, lang="sv", auth_enabled=False)
         for kind, _label in LIBRARY_KIND_LABELS
     )
     nav_html = (
-        "<div class='nav'>"
+        "<div class='nav' role='navigation'>"
         + nav_link("/", t("nav_overview", lang), "overview")
         + nav_link("/queue", t("nav_queue", lang), "queue", active_jobs)
         + nav_link("/cleanup", t("nav_cleanup", lang), "cleanup")
@@ -995,16 +1218,17 @@ def render_stat_cards(counts, active_jobs, lang="sv"):
         total, with_subtitle = counts.get(kind, (0, 0))
         sub_text = t("stat_has_subtitle", lang).format(count=with_subtitle, total=total)
         cards.append(
-            f"<div class='stat-card'><div class='label'>{escape(label.upper())}</div>"
+            f"<a class='stat-card' href='/library?kind={kind}'><div class='label'>{escape(label.upper())}</div>"
             f"<div class='value'>{total}</div>"
-            f"<div class='sub'>{escape(sub_text)}</div></div>"
+            f"<div class='sub'>{escape(sub_text)}</div>"
+            f"<meter min='0' max='{max(total, 1)}' value='{with_subtitle}' aria-label='{escape(sub_text)}'></meter></a>"
         )
     queue_sub = (t("jobs_queued_now", lang).format(count=active_jobs) if active_jobs
                 else t("no_jobs_queued_now", lang))
     cards.append(
-        f"<div class='stat-card accent'><div class='label'>{escape(t('queue_label', lang))}</div>"
+        f"<a class='stat-card accent' href='/queue'><div class='label'>{escape(t('queue_label', lang))}</div>"
         f"<div class='value'>{active_jobs}</div>"
-        f"<div class='sub'>{escape(queue_sub)}</div></div>"
+        f"<div class='sub'>{escape(queue_sub)}</div></a>"
     )
     return "<div class='stat-grid'>" + "".join(cards) + "</div>"
 
@@ -1677,7 +1901,11 @@ def confirm_actions_enabled():
 
 
 def render_page(page_title, active_nav, content, theme, accent, jobs, hardware, token, lang="sv"):
-    body = PAGE.replace("{{theme}}", escape(theme, quote=True))
+    is_extra = active_nav in ('library:media', 'library:episode', 'library:movie')
+    body = PAGE.replace("{{extra_script}}", extra_library.SCRIPT if is_extra else '')
+    body = body.replace("{{extra_style}}", extra_library.STYLE if is_extra else '')
+    body = body.replace("{{ui_lang}}", "en" if lang == "en" else "sv")
+    body = body.replace("{{theme}}", escape(theme, quote=True))
     body = body.replace("{{confirm}}", "1" if confirm_actions_enabled() else "0")
     body = body.replace("{{layout}}", escape(current_layout(), quote=True))
     body = body.replace("{{status_strip}}", render_status_strip(jobs, hardware, lang))
@@ -1687,9 +1915,7 @@ def render_page(page_title, active_nav, content, theme, accent, jobs, hardware, 
     body = body.replace("{{running_label}}", escape(t("running", lang)))
     body = body.replace("{{sidebar}}", render_sidebar(active_nav, active_job_count(jobs), hardware, lang,
                                                       auth_enabled=bool(auth_settings()[0])))
-    # While the AI models are still being downloaded, say so at the top of every page.
-    banners = (scan_state.render_scan_banner(SCAN_STATUS.snapshot(), lang)
-               + models_card.render_models_banner(models_card.load_status(CONFIG), lang))
+    banners = scan_state.render_scan_banner(SCAN_STATUS.snapshot(), lang)
     return body.replace("{{content}}", banners + content)
 
 
@@ -2108,12 +2334,36 @@ class Handler(BaseHTTPRequestHandler):
             language = form.get('language', [''])[0]
             specs = model_manager.load_catalogue(model_manager.catalogue_paths(str(CONFIG))).specs
             known = {spec.id for spec in specs if spec.optional}
-            switch_on = form.get('enabled', [''])[0] == '1'
+            remove = form.get('remove', [])
+            if remove and model_manager.read_only_models():
+                self.respond(403, 'text/plain', 'Modellagret är skrivskyddat.')
+                return
+            if form.get('enabled') not in (['1'], ['0']) or ('confirm' in form and not remove):
+                self.respond(400, 'text/plain', 'Ogiltigt språkval.')
+                return
+            switch_on = form.get('enabled') == ['1']
+            if switch_on and model_manager.read_only_models():
+                # Language preferences may still change, but a missing reader would require a download.
+                targets = {spec.id for spec in specs if spec.optional and
+                           ((spec.language == language or language in model_manager.pack_codes(spec.language))
+                            if language else spec.id == pack_id)}
+                snapshot = models_card.load_status(CONFIG) or {}
+                installed = {m['id'] for m in snapshot.get('models', []) if m.get('state') == 'present'}
+                if targets - installed:
+                    self.respond(403, 'text/plain', 'Modellagret är skrivskyddat.')
+                    return
+            if remove:
+                # The exact list shown in the confirmation must still match the whole language pack.
+                keys = {s.key for s in specs if s.optional and language and s.language == language}
+                if (form.get('enabled') != ['0'] or pack_id or set(remove) != keys
+                        or form.get('confirm') != ['remove'] or len(form.get('language', [])) != 1):
+                    self.respond(400, 'text/plain', 'Kontrollera språkpaketet och försök igen.')
+                    return
             try:
                 if language:
-                    model_manager.set_language(CONFIG, language, switch_on, specs)
+                    model_manager.set_language(CONFIG, language, switch_on, specs, remove=remove)
                 elif pack_id in known:
-                    model_manager.set_pack(CONFIG, pack_id, switch_on)
+                    model_manager.set_pack(CONFIG, pack_id, switch_on, specs)
                 else:
                     raise ValueError(pack_id)
             except ValueError:
@@ -2124,7 +2374,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             logging.info('Språkpaket %s: %s', language or pack_id, 'på' if switch_on else 'av')
             self.send_response(303)
-            self.send_header('Location', '/settings/models?requested=pack')
+            self.send_header('Location', '/settings/models?requested=' + ('remove' if remove else 'pack'))
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
@@ -2135,8 +2385,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(400, 'text/plain', 'Inga modeller är markerade.')
                 return
             try:
-                model_manager._write_json(CONFIG / model_manager.REMOVE_REQUEST_FILE,
-                                          {'keys': keys, 'requested_at': datetime.now(timezone.utc).isoformat()})
+                model_manager.request_removal(CONFIG, keys)
             except OSError as error:
                 self.respond(503, 'text/plain', f'Begäran kunde inte sparas: {error}')
                 return
@@ -2282,7 +2531,7 @@ class Handler(BaseHTTPRequestHandler):
             remember_opensubtitles_notice(notice)
             return_kind = form.get('return_kind', [''])[0]
             self.send_response(303)
-            self.send_header('Location', library_return_path(return_kind, 'opensubtitles', library_show(form.get('return_show', [''])[0]))
+            self.send_header('Location', library_return_path(return_kind, 'opensubtitles', form.get('return_show', [''])[0])
                              if return_kind else '/queue?saved=opensubtitles')
             self.send_header('Content-Length', '0')
             self.end_headers()
@@ -2322,7 +2571,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(400, 'text/plain', str(error))
                 return
             self.send_response(303)
-            self.send_header('Location', library_return_path(item['kind'], 'queued', library_show(form.get('return_show', [''])[0])))
+            self.send_header('Location', library_return_path(item['kind'], 'queued', form.get('return_show', [''])[0]))
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
@@ -2369,7 +2618,7 @@ class Handler(BaseHTTPRequestHandler):
                     skipped += 1
             logging.info('Flervalsåtgärd %s: %d köade, %d hoppades över', action, done, skipped)
             self.send_response(303)
-            self.send_header('Location', library_return_path(return_kind, 'bulk', library_show(form.get('return_show', [''])[0]))
+            self.send_header('Location', library_return_path(return_kind, 'bulk', form.get('return_show', [''])[0])
                              + f'&bulk_action={action}&done={done}&skipped={skipped}')
             self.send_header('Content-Length', '0')
             self.end_headers()
@@ -2396,7 +2645,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_response(303)
             self.send_header('Location', '/queue?job=deleted' if form.get('return_kind', [''])[0] == 'queue'
-                             else library_return_path(item['kind'], 'deleted', library_show(form.get('return_show', [''])[0])))
+                             else library_return_path(item['kind'], 'deleted', form.get('return_show', [''])[0]))
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
@@ -2437,7 +2686,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(400, 'text/plain', str(error))
                 return
             self.send_response(303)
-            self.send_header('Location', library_return_path(item['kind'], 'restarting', library_show(form.get('return_show', [''])[0])))
+            self.send_header('Location', library_return_path(item['kind'], 'restarting', form.get('return_show', [''])[0]))
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
@@ -2459,7 +2708,7 @@ class Handler(BaseHTTPRequestHandler):
                 library = json.loads(saved[0]) if saved else {'items': []}
                 item = runnable_library_item(library, media_path)
                 destination = library_return_path(item['kind'] if item else 'episode', 'cancelled',
-                                                  library_show(form.get('return_show', [''])[0]))
+                                                  form.get('return_show', [''])[0])
             self.send_header('Location', destination)
             self.send_header('Content-Length', '0')
             self.end_headers()
@@ -2482,7 +2731,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(303)
         selected = form.get("kind", ["episode"])[0]
         self.send_header("Location", "/library?kind=" + (selected if selected in ("movie", "episode", "media") else "episode")
-                         + ("&show=missing" if library_show(form.get("return_show", [""])[0]) == "missing" else ""))
+                         + _show_query(selected, form.get("return_show", [""])[0]))
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -2718,6 +2967,42 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.redirect('/login?next=' + quote(path + ('?' + query_string if query_string else ''), safe=''))
             return
+        if path in ('/api/extra/thumb', '/api/extra/history', '/api/extra/reviews'):
+            resource = path.rsplit('/', 1)[1]
+            try:
+                payload = extra_resource(resource, parse_qs(query_string))
+            except (extra_preview.Busy, sqlite3.Error):
+                self.respond(503, 'application/json', '{}')
+                return
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                self.respond(404, 'application/json', '{}')
+                return
+            if resource == 'thumb':
+                self.send_response(200 if payload else 404)
+                self.send_header('Content-Type', 'image/jpeg')
+                self.send_header('Content-Length', str(len(payload)))
+                self.send_header('Cache-Control', 'private, no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.respond(200, 'application/json', json.dumps(payload, ensure_ascii=False))
+            return
+        if path == '/api/extra/rows':
+            try:
+                payload = extra_rows(parse_qs(query_string))
+            except (sqlite3.Error, OSError, ValueError):
+                self.respond(503, 'application/json', '{}')
+                return
+            tag = '"' + extra_library._digest(payload) + '"'
+            if self.headers.get('If-None-Match') == tag:
+                self.send_response(304)
+                self.send_header('ETag', tag)
+                self.send_header('Cache-Control', 'private, no-store')
+                self.end_headers()
+            else:
+                self.respond(200, 'application/json', json.dumps(payload, ensure_ascii=False), etag=tag)
+            return
         if path == '/reports/acoustic' and not acoustic_report.enabled():
             self.respond(404, "text/plain", "Not found")
             return
@@ -2791,10 +3076,10 @@ class Handler(BaseHTTPRequestHandler):
             except (sqlite3.Error, OSError, RuntimeError, ValueError):
                 self.respond(503, 'text/plain', 'Biblioteket kunde inte läsas.')
                 return
-            show = library_show(parse_qs(query_string).get('show', [''])[0])
+            show = library_show(parse_qs(query_string).get('show', [''])[0], 'episode')
             episodes = [item for item in library['items'] if item.get('kind', 'media') == 'episode']
-            if show == 'missing':
-                episodes = [item for item in episodes if needs_swedish_subtitle(item, data['ignore_existing_subtitle'])]
+            _, _, episodes = extra_library.snapshot(episodes, jobs, data['ignore_existing_subtitle'], show,
+                                                     ACTIVE_JOB_STATUSES, needs_swedish_subtitle)
             body = render_series_body(episodes, group, SCAN_TOKEN, jobs, data['ignore_existing_subtitle'], data['ui_language'], show)
             if body is None:
                 self.respond(404, 'text/plain', 'Serien finns inte i den aktuella skanningen.')
@@ -3030,12 +3315,8 @@ class Handler(BaseHTTPRequestHandler):
                 selected = query.get("kind", ["episode"])[0]
                 if selected not in ("movie", "episode", "media"):
                     selected = "episode"
-                show = library_show(query.get("show", [""])[0])
+                show = library_show(query.get("show", [""])[0], selected)
                 everything = [item for item in library["items"] if item.get("kind", "media") == selected]
-                visible = ([item for item in everything if needs_swedish_subtitle(item, data["ignore_existing_subtitle"])]
-                           if show == "missing" else everything)
-                rows = "".join(f"<tr><td><code>{escape(name)}</code></td><td>{'Tillgänglig' if info['exists'] else ('Valfri, inte ansluten' if name in scan_state.OPTIONAL_ROOTS else 'Saknas')}</td></tr>"
-                               for name, info in data["paths"].items())
                 queued_notice = ('<p class="success" role="status">✓ Undertextjobbet är köat. Statusen visas vid avsnittet.</p>'
                                  if query.get('job', [''])[0] == 'queued' else '')
                 if query.get('job', [''])[0] == 'deleted':
@@ -3049,24 +3330,9 @@ class Handler(BaseHTTPRequestHandler):
                         done=query.get("done", ["0"])[0][:9], skipped=query.get("skipped", ["0"])[0][:9])) + '</p>')
                 kind_keys = {"movie": "kind_movie", "episode": "kind_episode", "media": "kind_media"}
                 kind_label = t(kind_keys.get(selected, "kind_media"), data["ui_language"])
-                file_count = (t("filter_count", data["ui_language"]).format(shown=len(visible), total=len(everything))
-                              if show == "missing" else f"{len(visible)} filer")
-                library_html = (f"<p>{escape(t('filter_none_missing', data['ui_language']))}</p>"
-                                if show == "missing" and everything and not visible else
-                                render_library(visible, selected, SCAN_TOKEN, jobs, data['ignore_existing_subtitle'],
-                                               data['ui_language'], show))
-                content = (
-                    f"<div class='card'><h2>{escape(kind_label)} · {escape(file_count)}</h2>"
-                    f"<p class='muted'>{escape(t('scan_intro', data['ui_language']))}</p>"
-                    f"{render_scan_buttons(selected, library, SCAN_STATUS.running, SCAN_TOKEN, data['ui_language'], show)}"
-                    f"{queued_notice}"
-                    f"{render_library_filter(selected, show, len(everything), sum(needs_swedish_subtitle(item, data['ignore_existing_subtitle']) for item in everything), data['ui_language']) if everything else ''}"
-                    f"{render_bulk_bar(selected, SCAN_TOKEN, data['ui_language'], show) if visible else ''}"
-                    f"<div class='library-list'>{library_html}</div>"
-                    "<p class='muted'>SubSynq startar aldrig hela biblioteket automatiskt i nuvarande version, om inte automatisk sökning/jobbstart aktiveras under Inställningar. En inbäddad svensk originalundertext, exempelvis PGS, räknas normalt som täckning och hoppas över – det går att ändra under Inställningar. Befintliga AI-undertexter skrivs aldrig över. En underkänd AI-fil kan tas bort här och därefter köras om, och en fil vars video bytts ut sedan undertexten skapades får en egen \"Kör igen\"-knapp.</p></div>"
-                    f"<div class='card'><h2>Anslutna mappar</h2><p class='muted'>/tv är ditt valda seriebibliotek och /extra är valfri. /config sparar databasen och /models innehåller AI-modellerna.</p>"
-                    f"<table><thead><tr><th>Mapp i containern</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table></div>"
-                )
+                content = render_extra_page(library, data["paths"], everything, jobs,
+                                            data["ignore_existing_subtitle"], show, SCAN_TOKEN,
+                                            SCAN_STATUS.running, queued_notice, data["ui_language"], selected)
                 page_title, active_nav = kind_label, f"library:{selected}"
             body = render_page(page_title, active_nav, content, data["theme"], data["accent"],
                                 jobs, display_hardware, SCAN_TOKEN, data["ui_language"])
@@ -3074,12 +3340,14 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.respond(200, "application/json", json.dumps(library if path == "/api/library" else data))
 
-    def respond(self, code, content_type, body):
+    def respond(self, code, content_type, body, *, etag=None):
         payload = body.encode("utf-8")
         compressed = len(payload) >= GZIP_MIN_BYTES and "gzip" in self.headers.get("Accept-Encoding", "").lower()
         if compressed:      # pages are 40-70 KB of text and travel over a phone link: ~10 KB instead
             payload = gzip.compress(payload, compresslevel=5, mtime=0)
         self.send_response(code)
+        if etag:
+            self.send_header('ETag', etag)
         self.send_header("Content-Type", content_type + "; charset=utf-8")
         if compressed:
             self.send_header("Content-Encoding", "gzip")

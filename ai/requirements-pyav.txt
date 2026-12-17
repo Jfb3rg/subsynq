@@ -1,0 +1,4 @@
+# PyPI CPython abi3 wheels for Linux x86_64 and aarch64. Keep in sync with both ASR environments.
+av==18.1.1 \
+    --hash=sha256:99c8f12ad952f86376b80e3d3dbb792d76036018d3e25233c34d5f225faf55e1 \
+    --hash=sha256:86564224ad0029241181db8721093b8858d914ac0218cbe61c5575a172c4d80b

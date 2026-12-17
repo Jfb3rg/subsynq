@@ -6,6 +6,15 @@ De äldre posterna nedan beskriver läget vid respektive version. Senare
 rättelser gäller framför äldre slutsatser. Detta är inte en fullständig lista
 över varje version; mellanliggande ändringar finns i Git-historiken.
 
+## 0.8.555
+
+* Välj lista, kort eller kompakt vy i Filmer, Serier och Extra. Spara egna vyer och se lokala förhandsbilder, jobbstatus och historik.
+* Sök även i stängda säsonger. Stora seriebibliotek hämtar avsnittens åtgärder först när du öppnar säsongen.
+* Gå direkt från översiktens statistikkort till biblioteken och kön. Navigeringen och formulären har anpassats för små skärmar.
+* Sök och filtrera modeller. Följ hämtningen längst ned på modellsidan. Bekräfta borttagning av språkpaket och välj om filerna ska behållas.
+* Hämta och kontrollera alla fem filer för tyska Whisper. En ofullständig installation kan repareras.
+* Uppdatera PyAV till 18.1.1 och kontrollera YAML-stödet för Qwens språkidentifiering. Bygg om egna förberedda molnavbilder och deras CUDA-baser före användning.
+
 ## 0.8.547
 
 * Ta bort en inaktiv översättningsmodell från disken och hämta den igen med separata knappar. Pausvalet ligger kvar.

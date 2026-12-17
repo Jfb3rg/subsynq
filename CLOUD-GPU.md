@@ -62,6 +62,11 @@ Valt moln-GPU-läge gäller även KB-Whisper för svenska, NB-Whisper för norsk
   Den extra översättningsmodellen (TranslateGemma) hämtas av servern i bakgrunden efter de obligatoriska modellerna och kan aldrig hindra att servern blir klar; är den inte hämtad ännu hoppas steget över.
 - Vanlig installation kräver ingen egen förberedd molnimage. Lämna
   inställningen SUBSYNQ_CLOUD_IMAGE tom om du inte byggt och verifierat en.
+- Om du använder en egen förberedd avbild, bygg om båda CUDA-baserna och
+  molnavbilden från 0.8.555 innan du använder den med denna version.
+  Startkontrollen kräver PyAV 18.1.1 i båda Python-miljöerna.
+  Byggkontrollen verifierar också att Qwens YAML-läsare använder CParser.
+  En äldre avbild med fel beroenden kan därför nekas vid kontrollen.
 - Kontrollera hårdvaruval, API-nyckel, saldo, tillgängliga erbjudanden,
   nätverk och det konkreta felmeddelandet innan ett nytt försök.
 - Vid minnesbrist: kontrollera vilka modeller och steg som faktiskt var

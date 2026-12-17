@@ -35,24 +35,86 @@ class BannerTests(unittest.TestCase):
         self.assertEqual(models_card.render_models_banner(status("ready")), "")
         self.assertEqual(models_card.render_models_banner(status("checking")), "")
 
-    def test_downloading_banner_shows_each_model_with_progress(self):
+    def test_downloading_banner_shows_only_outstanding_models_with_progress(self):
         html = models_card.render_models_banner(status())
         self.assertIn("AI-modellerna laddas ner", html)
         self.assertIn("1 av 3 klara", html)
-        self.assertIn("Whisper large-v3", html)
+        self.assertNotIn("Whisper large-v3", html)
         self.assertIn("42 % · 1.8 GB", html)
         self.assertIn("width:42%", html)
-        self.assertIn("width:100%", html)
+        self.assertNotIn("width:100%", html)
         self.assertIn("väntar", html)
         self.assertIn("ungefär 12 GB kvar", html)
         self.assertIn("data-models-card", html)
+
+    def test_only_the_models_page_footer_lists_required_missing_models(self):
+        data = status("error")
+        data["models"][2].update(state="error", detail="broken")
+        data["models"].extend([
+            dict(id='unused', label='Optional', state='pending', optional=True, enabled=False),
+            dict(id='inactive', label='Inactive', state='pending', inactive=True)])
+        for readonly in (True, False):
+            with mock.patch.object(models_card, 'read_only_models', return_value=readonly):
+                page = models_card.render_models_page(data, 'tok')
+                self.assertEqual(page.count('data-models-card'), 1)
+                footer = models_card.render_models_banner(data)
+                self.assertTrue(page.endswith(footer))
+                self.assertIn('1 av 3 klara', footer)
+                self.assertNotIn('Optional', footer)
+                self.assertNotIn('Inactive', footer)
+                self.assertNotIn('worker', footer)
+                self.assertIn('data-model-tools', page)
+                self.assertIn("data-filter='attention'", page)
+                self.assertIn("data-filter='paused'", page)
+
+    def test_language_removal_requires_a_separate_full_pack_confirmation(self):
+        models = [dict(id=name, name=name, label=name, kind='hf-files', optional=True,
+                       language='es', state='present', enabled=True) for name in ('one', 'two')]
+        html = models_card.render_model_groups(models, 'sv', True, 'tok')
+        self.assertNotIn('Slå av', html)
+        self.assertEqual(html.count('data-remove-pack'), 2)
+        self.assertEqual(html.count("name='confirm' value='remove'"), 2)
+        self.assertEqual(html.count("name='remove' value='hf-files|two'"), 2)
+        self.assertIn('Inaktivera och behåll filer', html)
+        self.assertIn('Avbryt', html)
+        with mock.patch.object(models_card, 'read_only_models', return_value=True):
+            locked = models_card.render_model_groups(models, 'sv', True, 'tok')
+            self.assertEqual(locked.count('data-remove-pack'), 2)
+            self.assertIn('Inaktivera och behåll filer', locked)
+            self.assertIn('Ta bort från disken', locked)
+            self.assertIn("model-locked' disabled", locked)
+            self.assertNotIn("name='confirm' value='remove'", locked)
+            self.assertNotIn("name='remove'", locked)
+
+    def test_preview_includes_missing_reader_legacy_translation_updates_and_obsolete(self):
+        data = dict(state='ready', models=[
+            dict(id='reader', name='fr', language='fr', optional=True, enabled=False, state='pending'),
+            dict(id='translategemma-translation', kind='ollama', name='translategemma:12b',
+                 paused=True, state='present', update='available')],
+            obsolete=[dict(key='other', label='Optional', size_gb=1)])
+        with mock.patch.object(models_card, 'read_only_models', return_value=True):
+            page = models_card.render_models_page(data, 'tok')
+            self.assertIn('>Hämta</button>', page)
+            self.assertIn('>Ta bort från disken</button>', page)
+            self.assertIn('>Återuppta</button>', page)
+            self.assertNotIn("action='/models/pack'", page)
+            self.assertEqual(page.count("<fieldset class='model-preview' disabled>"), 2)
+            self.assertIn('Kontrollera nu', page)
+            self.assertIn('Uppdatera markerade', page)
+            self.assertIn('Ta bort markerade', page)
+        with mock.patch.object(models_card, 'read_only_models', return_value=False):
+            page = models_card.render_models_page(data, 'tok')
+            self.assertNotIn('model-locked', page)
+            self.assertNotIn('>Ta bort från disken</button>', page)
+            self.assertIn("action='/models/pack'", page)
+
 
     def test_error_banner_explains_and_names_the_problem(self):
         data = status("error", message="Kunde inte hämta Gemma: ConnectionError")
         data["models"][2].update(state="error", detail="ConnectionError")
         html = models_card.render_models_banner(data)
         self.assertIn("AI-modeller saknas", html)
-        self.assertIn("Kunde inte hämta Gemma: ConnectionError", html)
+        self.assertEqual(html.count("ConnectionError"), 1)
         self.assertIn("Försöker igen automatiskt", html)
         self.assertIn("fel: ConnectionError", html)
 
@@ -63,7 +125,7 @@ class BannerTests(unittest.TestCase):
 
     def test_english_and_html_escaping(self):
         data = status()
-        data["models"][0]["label"] = "<script>alert(1)</script>"
+        data["models"][1]["label"] = "<script>alert(1)</script>"
         html = models_card.render_models_banner(data, "en")
         self.assertIn("Downloading the AI models", html)
         self.assertIn("1 of 3 ready", html)
@@ -81,7 +143,7 @@ class BannerTests(unittest.TestCase):
 
 
 class RouteAndPageTests(unittest.TestCase):
-    def test_api_models_serves_the_status_file_and_render_page_shows_the_banner(self):
+    def test_api_models_serves_the_status_file_without_a_global_banner(self):
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "models-status.json").write_text(json.dumps(status()), encoding="utf-8")
             with mock.patch.object(server, "CONFIG", Path(folder)):
@@ -95,7 +157,7 @@ class RouteAndPageTests(unittest.TestCase):
                 self.assertEqual(json.loads(body)["state"], "downloading")
                 page = server.render_page("Test", "overview", "<p>INNEHÅLL</p>", "mork", "", {}, {"available": []},
                                           "tok", "sv")
-                self.assertLess(page.index("class='card models-card'"), page.index("INNEHÅLL"))
+                self.assertNotIn("class='card models-card'", page)
         with tempfile.TemporaryDirectory() as folder:
             with mock.patch.object(server, "CONFIG", Path(folder)):
                 page = server.render_page("Test", "overview", "<p>INNEHÅLL</p>", "mork", "", {}, {"available": []},

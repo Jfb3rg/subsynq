@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="sv" data-theme="{{theme}}" data-layout="{{layout}}" data-confirm="{{confirm}}">
+<html lang="{{ui_lang}}" data-theme="{{theme}}" data-layout="{{layout}}" data-confirm="{{confirm}}">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SubSynq · {{page_title}}</title>
@@ -495,24 +495,75 @@ a.status-chip:hover { border-color: var(--ac); color: var(--tx); }
 :root[data-layout="modernt"] .doubtful-row p { margin: 0; }
 :root[data-layout="modernt"] .models-table { display: none; }
 :root[data-layout="modernt"] .model-groups { display: block; }
-/* Model storage stays visible in both layouts and wraps on smaller screens. */
-.models-heading { display:flex; flex-direction:column; align-items:flex-start; gap:12px; margin-bottom:12px; }
+/* Same model filters and storage summary for both layouts. */
+.model-library { container-type:inline-size; }
+.model-library [hidden] { display:none !important; }
+.models-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
 .models-heading h2 { margin:0; }
-.model-storage { display:flex; flex-direction:column; gap:4px; padding:12px 16px; border:1px solid var(--bd); border-radius:12px; background:var(--hi); max-width:100%; box-sizing:border-box; }
-.model-storage-label { font-size:12px; font-weight:600; color:var(--sec); }
-.model-storage-value { font-size:28px; font-weight:700; line-height:1.15; color:var(--ac); font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
-.model-storage-value span { font-size:15px; font-weight:600; }
-.model-storage-note { font-size:12px; color:var(--mut); max-width:36ch; }
-:root[data-layout="oldschool"] .model-storage { border-radius:0; }
-.mgroup { margin-top: 14px; }
-.mgroup h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--mut); margin: 0 0 8px; }
-.mgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
-.mcard { border: 1px solid var(--bd); border-radius: 12px; background: var(--hi); padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.mcard .mname { font-weight: 650; overflow-wrap: anywhere; }
-.mcard .mmeta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 12px; color: var(--sec); }
-/* A model's buttons side by side; they wrap only when the screen is too narrow (Models page). */
-.mactions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
-.mactions form { margin: 0; }
+.model-storage { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:4px 10px; align-items:baseline; color:var(--sec); font-size:12px; }
+.model-storage-value { font-size:20px; font-weight:700; color:var(--tx); font-variant-numeric:tabular-nums; }
+.model-storage-value span { font-size:14px; }
+.model-storage-note { flex-basis:100%; text-align:right; font-size:11px; }
+.model-about { color:var(--sec); font-size:13px; margin:4px 0 16px; }
+.model-about summary, .mname summary { cursor:pointer; }
+.model-tools, .model-tabs { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.model-tools { justify-content:space-between; gap:12px; }
+.model-tools input { border:1px solid var(--bd); background:var(--bg); color:var(--tx); border-radius:9px; font:inherit; font-size:14px; padding:10px 12px; min-width:0; width:clamp(210px,32%,400px); }
+.model-tools input::placeholder { color:var(--sec); }
+.mactions { display: flex; flex-wrap: wrap; align-items:center; grid-area:buttons; justify-content:center; gap:6px; }
+.model-tabs button, .mactions .small-button { font-size:13px; font-weight:600; padding:7px 10px; line-height:1.25; border:1px solid var(--bd); color:var(--sec); background:transparent; }
+.model-tabs button { border-color:transparent; border-radius:20px; }
+.model-tabs button:hover, .mactions .small-button:hover { background:var(--hi); color:var(--tx); }
+.model-tabs button[aria-pressed=true], .mactions form[action='/models/pack']:has([name=enabled][value='1']) button { background:var(--acb); color:var(--ac); }
+.mactions .mremove:hover, .mactions .danger { color:var(--dg); border-color:color-mix(in srgb,var(--dg) 40%,transparent); }
+.mgroup { margin-top:26px; }
+.mgroup > h3 { font-size:14px; letter-spacing:.01em; font-weight:650; color:var(--sec); margin:0 0 10px; }
+.mgrid { border:1px solid var(--bd); border-radius:12px; overflow:hidden; }
+.mcard { display:grid; grid-template-columns:40px minmax(0,1fr) 78px 150px 228px; grid-template-areas:'icon name size state buttons' 'icon purpose size state buttons'; align-items:center; column-gap:14px; row-gap:3px; padding:13px 15px; }
+.mcard:not([hidden]) ~ .mcard { border-top:1px solid var(--bd); }
+.mcard:hover { background:color-mix(in srgb,var(--hi) 44%,transparent); }
+.msymbol { grid-area:icon; display:grid; place-items:center; width:40px; height:40px; border-radius:10px; font-size:13px; font-weight:700; color:var(--ac); background:var(--acb); }
+.msymbol:has(svg) { background:var(--hi); color:var(--sec); }
+.msymbol:not(:has(svg)) { overflow-wrap:anywhere; text-align:center; }
+.mname { grid-area:name; overflow-wrap:anywhere; color:var(--sec); font-size:13px; }
+.mname summary { font-size:15px; font-weight:650; color:var(--tx); list-style:none; }
+.mname summary::-webkit-details-marker { display:none; }
+.mname summary::after { content:'⌄'; display:inline-block; margin-left:7px; color:var(--sec); }
+.mname[open] summary::after { transform:rotate(180deg); }
+.mname .error:empty { display:none; }
+.mpurpose { grid-area:purpose; color:var(--sec); font-size:13px; overflow-wrap:anywhere; }
+.msize { grid-area:size; justify-self:center; color:var(--sec); font-size:13px; font-variant-numeric:tabular-nums; }
+.mstate { grid-area:state; justify-self:center; text-align:center; background:var(--hi); color:var(--sec); border-radius:12px; padding:4px 9px; font-size:12px; font-weight:600; overflow-wrap:anywhere; }
+.mstate::first-letter { text-transform:uppercase; }
+.mstate.ready { background:var(--okb); color:var(--ok); }
+.mstate.paused { background:var(--wnb); color:var(--wn); }
+.mstate.loading { background:var(--acb); color:var(--ac); }
+.mstate.error { background:color-mix(in srgb,var(--dg) 12%,transparent); color:var(--dg); }
+.mactions form { margin:0; }
+.pack-dialog { width:min(440px,88vw); box-sizing:border-box; color:var(--tx); background:var(--sur); border:1px solid var(--bd); border-radius:14px; padding:24px; text-align:left; font-size:14px; white-space:normal; }
+.pack-dialog::backdrop { background:rgba(0,0,0,.62); }
+.pack-dialog h3 { margin-top:0; font-size:18px; }
+.pack-dialog form { display:inline-block; margin:5px 5px 0 0; }
+.model-progress { display:grid; grid-template-columns:1fr 1fr 1fr; gap:12px; align-items:center; padding:10px 0; overflow-wrap:anywhere; }
+.models-card { overflow-wrap:anywhere; }
+@container (max-width:900px) {
+  .mcard { grid-template-columns:40px minmax(0,1fr) minmax(100px,190px); grid-template-areas:'icon name size' 'icon purpose size' '. state buttons'; row-gap:6px; }
+  .model-tools input { width:100%; }
+  .msize { justify-self:end; }
+  .mstate { justify-self:start; }
+  .model-storage { justify-content:flex-start; }
+  .model-storage-note { text-align:left; }
+}
+@container (max-width:550px) {
+  .mcard { grid-template-columns:36px minmax(0,1fr) auto; grid-template-areas:'icon name name' 'purpose purpose purpose' 'state state size' 'buttons buttons buttons'; column-gap:10px; row-gap:10px; padding:12px; }
+  .msymbol { width:36px; height:36px; }
+  .mactions { padding-top:3px; }
+  .model-tabs { display:grid; grid-template-columns:1fr 1fr; width:100%; gap:4px; }
+  .model-tabs button { font-size:12px; padding:6px 3px; }
+  .model-library .models-table td { min-width:0; }
+}
+@media (max-width:760px) { .model-progress { grid-template-columns:1fr; } }
+
 :root[data-layout="modernt"] :focus-visible { outline: 2px solid var(--ac); outline-offset: 2px; }
 @media (max-width: 900px) { :root[data-layout="modernt"] .doubtful-row { grid-template-columns: 1fr; } }
 @media (max-width: 700px) {
@@ -570,6 +621,26 @@ a.status-chip:hover { border-color: var(--ac); color: var(--tx); }
 :root[data-layout="oldschool"] .queue-row, :root[data-layout="oldschool"] .series-group summary, :root[data-layout="oldschool"] .season-group summary { border-radius: 0; }
 :root[data-layout="oldschool"] :focus-visible { outline: 1px dotted var(--tx); outline-offset: -3px; }
 @media (max-width: 700px) { :root[data-layout="oldschool"] .content { padding-bottom: 50px; } }
+/* Shared library widths also apply to the classic layout. */
+.content:has(> .model-library) > :is(.card, .model-preview, footer, .page-head),
+.content:has(> .extra-library) > :is(.extra-library, footer, .page-head) {
+  max-width:1160px; margin-inline:auto; box-sizing:border-box;
+}
+.model-preview { padding:0; border:0; min-width:0; margin-block:0; }
+.model-preview > .card { overflow-wrap:anywhere; }
+.model-library .models-heading h2, .extra-library .extra-head h2 { font-size:22px; font-weight:700; letter-spacing:-.025em; color:var(--tx); }
+.model-library .model-lock-note { display:flex; justify-content:center; align-items:center; gap:10px; padding:10px 12px; margin:10px 0 16px; border-radius:9px; color:var(--sec); font-size:13px; background:var(--hi); }
+.model-lock-note::before { content:''; flex:none; width:12px; height:10px; border-radius:3px; background:var(--sec); box-shadow:0 -4px 0 -3px var(--hi), 0 -6px 0 -2px var(--sec); margin-top:4px; }
+.model-library .mactions .model-locked, .model-preview .small-button:disabled { opacity:.78; border:1px dashed var(--bd); background:var(--hi); color:var(--sec); cursor:not-allowed; }
+.model-library .mname, .model-library .mpurpose { min-width:0; }
+.model-library .mgroup > h3 { margin-left:3px; color:var(--tx); }
+.model-library .model-tools { justify-content:center; gap:10px 28px; }
+@container (max-width:550px) {
+  .model-library .models-heading, .model-library .model-storage { justify-content:center; width:100%; }
+  .model-library .model-storage-note, .model-library > .model-about, .model-library .mgroup > h3 { text-align:center; }
+}
+{{interface_style}}
+{{extra_style}}
 </style>
 {{accent_css}}
 <div class="app">
@@ -601,7 +672,7 @@ const reloadLogKey='subsynq-reload-log',reloadPauseKey='subsynq-reload-pause';
 const reloadWindowMs=25000,reloadLimit=6,reloadPauseMs=300000;
 // A reload of the same kind waits at least this long after the last one, so a running job (its progress changes the
 // list every second or two) cannot make the page blink and fetch itself again every few seconds.
-const reloadMinGapMs={queue:15000,status:15000,hardware:15000,models:5000,scan:3000,cleanup:5000};
+const reloadMinGapMs={extra:15000,queue:15000,status:15000,hardware:15000,models:5000,scan:3000,cleanup:5000};
 // A user tapped "Kö" while a job ran; the page's own reload was issued before the new page
 // had arrived and replaced the tap, so the queue page could not be opened at all. A tap on a link or a form submit
 // therefore blocks every automatic reload for 15 s (3 s for a finger that only touched a link).
@@ -615,7 +686,7 @@ function linkOf(event){
 document.addEventListener('pointerdown',event=>{if(linkOf(event))noteNavigation(3000)},true);
 document.addEventListener('click',event=>{if(!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&linkOf(event))noteNavigation(15000)},true);
 document.addEventListener('submit',()=>noteNavigation(15000),true);
-const reloadReasons={queue:'jobblistan',scan:'skanningskortet',cleanup:'skanningen i Städa undertexter',models:'modellkortet',hardware:'hårdvarukortet',status:'statusraden'};
+const reloadReasons={extra:'Extra',queue:'jobblistan',scan:'skanningskortet',cleanup:'skanningen i Städa undertexter',models:'modellkortet',hardware:'hårdvarukortet',status:'statusraden'};
 function reloadState(){
   let log=[],until=0;
   try{
@@ -790,9 +861,9 @@ document.querySelectorAll('details.series-group[data-lazy]').forEach(group=>{
     }
   });
 });
-if(document.querySelector('.subtitle-status.working'))setTimeout(()=>{
-  if(hardwareChoicePending())return;
-  autoReload('status',rememberOpenSeasons);
+const extraPanel=document.querySelector('.extra-library');
+if(!extraPanel&&document.querySelector('.subtitle-status.working'))setTimeout(()=>{
+  if(!hardwareChoicePending())autoReload('status',rememberOpenSeasons);
 },10000);
 const queuePanel=document.querySelector('[data-jobs-signature]');
 if(queuePanel)setInterval(async()=>{
@@ -931,29 +1002,73 @@ if(logConsole)setInterval(async()=>{
     logConsole.scrollTop=logConsole.scrollHeight;
   }catch(error){/* Try again at the next interval. */}
 },3000);
-const modelsCard=document.querySelector('[data-models-card]');
-if(modelsCard)setInterval(async()=>{
-  // Live progress while the worker downloads the AI models; reload once everything is ready.
-  if(document.hidden)return;
+const library=document.querySelector('[data-model-library]');
+if(library){
+  const search=library.querySelector('input[type=search]');
+  const filters=[...library.querySelectorAll('[data-filter]')];
+  const rows=[...library.querySelectorAll('[data-tags]')].map(tag=>{
+    const row=tag.closest('.mcard, tr');
+    const text=[...row.querySelectorAll('.mname, .mpurpose, .msymbol, td:first-child, td:nth-child(2)')]
+      .map(node=>node.textContent).join(' ').toLowerCase();
+    return {row,text,tags:tag.dataset.tags.split(' ')};
+  });
+  let active='all';
   try{
-    const response=await fetch('/api/models',{cache:'no-store'});
-    if(!response.ok)return;
-    const status=await response.json();
-    if(status.ready||status.state==='ready'){autoReload('models');return;}
-    const text=modelsCard.dataset;
-    (status.models||[]).forEach(model=>{
-      const row=modelsCard.querySelector(`[data-model="${model.id}"]`);
-      if(!row)return;
-      const fill=row.querySelector('[data-model-fill]');
-      if(fill)fill.style.width=`${model.state==='present'?100:(model.percent||0)}%`;
-      const label=row.querySelector('[data-model-state]');
-      if(!label)return;
-      label.textContent=model.state==='present'?text.tPresent
-        :model.state==='downloading'?([model.percent!=null?`${model.percent} %`:'',model.detail||''].filter(Boolean).join(' · ')||text.tDownloading)
-        :model.state==='error'?`${text.tError}: ${model.detail||''}`:text.tPending;
+    const saved=JSON.parse(sessionStorage.getItem('models-view'));
+    if(saved && filters.some(b=>b.dataset.filter===saved.filter)){
+      active=saved.filter;
+      search.value=saved.query||'';
+    }
+  }catch(error){}
+  function showModels(){
+    const query=search.value.toLowerCase().trim();
+    filters.forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.filter===active)));
+    let found=false;
+    for(const {row,text,tags} of rows){
+      row.hidden=!text.includes(query)||(active!=='all'&&!tags.includes(active));
+      if(!row.hidden)found=true;
+    }
+    library.querySelectorAll('.mgroup, .models-table tbody').forEach(group=>{
+      group.hidden=!group.querySelector('.mcard:not([hidden]),tr:not([hidden]) td');
     });
-  }catch(error){/* Try again at the next interval. */}
-},3000);
+    library.querySelector('[data-model-empty]').hidden=found;
+    try{sessionStorage.setItem('models-view',JSON.stringify({filter:active,query:search.value}))}catch(error){}
+  }
+  filters.forEach(button=>button.addEventListener('click',()=>{active=button.dataset.filter;showModels()}));
+  search.addEventListener('input',showModels);
+  showModels();
+  library.querySelectorAll('[data-remove-pack]').forEach(button=>{
+    button.addEventListener('click',()=>button.nextElementSibling.showModal());
+  });
+  const modelsCard=document.querySelector('[data-models-card]');
+  let checking=false;
+  setInterval(async()=>{
+    if(checking||document.hidden||library.querySelector('dialog[open]'))return;
+    checking=true;
+    try{
+      const response=await fetch('/api/models',{cache:'no-store'});
+      if(!response.ok)return;
+      const status=await response.json();
+      if(!Array.isArray(status.models)||status.state==='checking')return;
+      const snapshot=JSON.stringify([status.state,status.notice,status.models.map(m=>[m.id,m.state,m.update])]);
+      if(snapshot!==library.dataset.modelLibrary){
+        if(!library.querySelector('dialog[open]') && document.activeElement!==search &&
+           !document.querySelector('form[action="/models/update"] input:checked, form[action="/models/remove"] input:checked'))
+          autoReload('models');
+        return;
+      }
+      if(!modelsCard)return;
+      for(const row of modelsCard.querySelectorAll('[data-model]')){
+        const model=status.models.find(m=>m.id===row.dataset.model);
+        if(!model || model.state!=='downloading')continue;
+        row.querySelector('[data-model-fill]').style.width=Math.min(100,Math.max(0,model.percent||0))+'%';
+        row.querySelector('[data-model-state]').textContent=[model.percent!=null?model.percent+' %':'',model.detail||'']
+          .filter(Boolean).join(' · ')||modelsCard.dataset.tDownloading;
+      }
+    }catch(error){/* Retry on the next interval. */}
+    finally{checking=false;}
+  },modelsCard?3000:10000);
+}
 document.querySelectorAll('[data-webhook-path]').forEach(code=>{
   // Show the full address (the one this page was opened from), ready to paste into Radarr, Sonarr, Jellyfin or Emby.
   code.textContent=location.origin+code.dataset.webhookPath;
@@ -973,11 +1088,18 @@ if(scanCard&&scanCard.dataset.state==='running')setInterval(async()=>{
 },1500);
 const bulkBar=document.querySelector('[data-bulk-bar]');
 if(bulkBar){
-  const boxes=()=>Array.from(document.querySelectorAll('.bulk-check'));
+  const extra=bulkBar.closest('.extra-library');
+  const boxes=()=>Array.from(document.querySelectorAll(extra?'.extra-library .bulk-check:enabled':'.bulk-check'))
+    .filter(box=>!extra||!box.closest('[hidden],details.series-group:not([open]),details.season-group:not([open])'));
   const count=bulkBar.querySelector('[data-bulk-count]');
   const refresh=()=>{
     const chosen=boxes().filter(box=>box.checked);
     if(count)count.textContent=chosen.length;
+    if(extra){
+      extra.querySelector('[data-extra-count]').textContent=chosen.length;
+      extra.classList.toggle('has-selection',chosen.length>0);
+      if(chosen.length)bulkBar.closest('details').open=true;
+    }
     let anyUsable=false;
     bulkBar.querySelectorAll('button[name="action"]').forEach(button=>{
       const key=button.value;
@@ -992,15 +1114,19 @@ if(bulkBar){
     if(hint)hint.hidden=!(chosen.length>0&&!anyUsable);
   };
   bulkBar.querySelectorAll('[data-bulk-select]').forEach(button=>button.addEventListener('click',()=>{
+    if(extra)closeAsk();
     const key=button.dataset.bulkSelect;
     boxes().forEach(box=>{box.checked=key!=='none'&&box.dataset[key]==='1';});
     refresh();
   }));
-  document.addEventListener('change',event=>{if(event.target.matches('.bulk-check'))refresh();});
+  document.addEventListener('change',event=>{if(event.target.matches('.bulk-check')){if(extra)closeAsk();refresh();}});
   document.addEventListener('subsynq:rows',refresh);
   const ask=bulkBar.querySelector('[data-bulk-ask]');
   let pending=null;
   const closeAsk=()=>{pending=null;if(ask)ask.hidden=true;};
+  if(extra){
+    {{extra_script}}
+  }
   bulkBar.addEventListener('submit',event=>{
     if(bulkBar.dataset.confirmed==='1'){bulkBar.dataset.confirmed='';return;}
     event.preventDefault();
@@ -1019,6 +1145,8 @@ if(bulkBar){
       const submitter=pending;
       closeAsk();
       if(!submitter)return;
+      if(extra&&[...extra.querySelectorAll('.bulk-check:checked')].some(box=>
+          box.disabled||box.closest('[hidden],details.series-group:not([open]),details.season-group:not([open])')))return;
       bulkBar.dataset.confirmed='1';
       if(bulkBar.requestSubmit){bulkBar.requestSubmit(submitter);}
       else{

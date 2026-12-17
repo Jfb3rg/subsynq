@@ -165,6 +165,10 @@ class OnstartScriptTests(unittest.TestCase):
                 self.assertEqual(files[name], cloud_gpu.compact_python(original, rename_locals=True))
                 self.assertLess(len(files[name]), len(original))
                 compile(files[name], name, 'exec')
+            for pin_file in ('constraints-worker.txt', 'constraints-qwen.txt'):
+                self.assertIn('av==18.1.1', files[pin_file].splitlines())
+            self.assertIn('/root/{qwen,whisper}-venv/bin/python', files['bootstrap.sh'])
+            self.assertIn('av.__version__!="18.1.1"', files['bootstrap.sh'])
             self.assertIn('class Handler', files['cloud_cpu_service.py'])
             self.assertIn('def child_main', files['qwen_asr_service.py'])
             self.assertEqual(files['server.pem'], PEM_CERT + PEM_KEY)
@@ -196,7 +200,7 @@ class OnstartScriptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             constraint = str(Path(folder) / 'cuda')
             result = subprocess.run(['bash', '-eu', '-c', shell.replace('/root/cuda', constraint)], capture_output=True, text=True)
-            self.assertEqual(Path(constraint).read_text(), 'torch==2.9.1+cu128\ntorchaudio==2.9.1+cu128\n')
+            self.assertEqual(Path(constraint).read_text(), 'torch==2.9.1+cu128\ntorchaudio==2.9.1+cu128\nav==18.1.1\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         commands = result.stdout.splitlines()
         self.assertEqual(len(commands), 5)
@@ -237,6 +241,13 @@ class OnstartScriptTests(unittest.TestCase):
         noise = os.urandom(60000).hex()  # incompressible, so the encoded bundle is huge
         with self.assertRaisesRegex(ValueError, 'över gränsen'):
             self.real_script(whisper_constraints=noise)
+
+    def test_compaction_preserves_string_punctuation_and_expressions(self):
+        source = "def f(x):\n    return 'a, b: x = y', x + 1, x == 2\n"
+        compact = cloud_gpu.compact_python(source, rename_locals=True)
+        namespace = {}
+        exec(compact, namespace)
+        self.assertEqual(namespace['f'](2), ('a, b: x = y', 3, True))
 
     def test_compact_python_keeps_behaviour_and_drops_only_comments_and_docstrings(self):
         source = ('"""Module doc."""\n# a comment\nX = 1  # trailing\n\n\nclass A:\n    """Doc."""\n'
@@ -294,6 +305,25 @@ class PreparedCloudTests(unittest.TestCase):
         boot = bootstrap_of(create.call_args[0][2])
         self.assertNotIn('/opt/subsynq-prepared', boot)
 
+    def test_prepared_audio_guard_runs_both_checks_before_service_start(self):
+        boot = bootstrap_of(OnstartScriptTests().real_script('cuda', prepared=True))
+        check = boot[boot.index('check_pyav()'):boot.index('python /ai/cloud_preflight.py')]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'bin').mkdir()
+            (root / 'bin/python').symlink_to(sys.executable)
+            (root / 'av.py').write_text(
+                "import os\n"
+                "role = 'QWEN' if os.environ.get('LD_LIBRARY_PATH', '').startswith(os.getcwd() + '/lib:') else 'WORKER'\n"
+                "__version__ = os.environ[role]\n")
+            for bad in (None, 'QWEN', 'WORKER'):
+                env = {role: 'outdated' if role == bad else '18.1.1' for role in ('QWEN', 'WORKER')}
+                env['PATH'] = str(root / 'bin')
+                result = subprocess.run(['/bin/bash', '-ec', check.replace('/opt/qwen', folder)],
+                                        env=env, cwd=folder, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, int(bad is not None), result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+
     def test_prepared_bootstrap_has_no_installations_or_model_downloads(self):
         for device in ('cpu', 'cuda'):
             boot = bootstrap_of(OnstartScriptTests().real_script(device, prepared=True))
@@ -302,6 +332,8 @@ class PreparedCloudTests(unittest.TestCase):
                 self.assertNotIn(forbidden, boot)
             self.assertIn('HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1', boot)
             self.assertIn('python /ai/cloud_preflight.py', boot)
+            self.assertIn('check_pyav /opt/qwen/bin/python', boot)
+            self.assertIn('av.__version__!="18.1.1"', boot)
             self.assertIn('HF_HUB_CACHE=/models/huggingface/hub', boot)
             self.assertIn('HF_HUB_CACHE=/models ', boot)
             result = subprocess.run(['bash', '-n'], input=boot, capture_output=True, text=True)

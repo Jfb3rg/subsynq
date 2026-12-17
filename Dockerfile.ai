@@ -3,7 +3,7 @@ FROM ${SUBSYNQ_BASE_IMAGE}
 USER root
 COPY ai/constraints-worker.txt /tmp/constraints-worker.txt
 # faster-whisper 1.2.1 passes metadata_errors to av.open(); PyAV 19 removed it.
-RUN pip install --no-cache-dir -c /tmp/constraints-worker.txt faster-whisper==1.2.1 av==18.1.0 psutil zopfli
+RUN pip install --no-cache-dir -c /tmp/constraints-worker.txt faster-whisper==1.2.1 av==18.1.1 psutil zopfli
 RUN echo 'onnx-asr==0.13.0 --hash=sha256:086b6b8caf6986e23d80a992dec4066e4427df315345a0bb0f342002861141cd' | python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r /dev/stdin
 COPY app/ /app/
 COPY ai/ /ai/

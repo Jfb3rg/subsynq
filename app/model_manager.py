@@ -15,9 +15,12 @@ recorded as installed can be removed.
 Local jobs wait until every listed model is present; deleting subtitles and rented
 cloud servers never need the local models.
 """
+from contextlib import contextmanager
+import fcntl
 import fnmatch
 import json
 import hashlib
+import reader_download
 import os
 import shutil
 import tempfile
@@ -221,27 +224,63 @@ def enabled_packs(config_dir="/config"):
     return _pack_file(config_dir)[0] | set(required_language_models())
 
 
-def set_pack(config_dir, spec_id, enabled):
-    ids, known = _pack_file(config_dir)
-    if enabled:
-        ids.add(spec_id)
-    else:
-        ids.discard(spec_id)
-    _save_packs(config_dir, ids, known | {spec_id})
+def set_pack(config_dir, spec_id, enabled, specs=()):
+    _change_packs(config_dir, {spec_id}, enabled, specs)
 
 
 def pack_codes(language_field):
     return {code.strip() for code in str(language_field or "").split("/") if code.strip()}
 
 
-def set_language(config_dir, language, enabled, specs):
+@contextmanager
+def _removal_lock(config):
+    # Both processes share this directory. The JSON files themselves are atomically replaced.
+    Path(config).mkdir(parents=True, exist_ok=True)
+    lock = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock)
+
+
+def _edit_removals(config, add=(), cancel=()):
+    path = Path(config) / REMOVE_REQUEST_FILE
+    pending = _read_json(path, {}).get("keys", [])
+    keys = list(dict.fromkeys(k for k in [*pending, *add] if k not in cancel))
+    if keys != pending:
+        if keys:
+            _write_json(path, {"keys": keys, "requested_at": _now()})
+        else:
+            path.unlink(missing_ok=True)
+
+
+def request_removal(config, keys):
+    """Preserve other requests while the worker is busy."""
+    with _removal_lock(config):
+        _edit_removals(config, add=keys)
+
+
+def _change_packs(config, ids, enabled, specs, remove=()):
+    with _removal_lock(config):
+        current, known = _pack_file(config)
+        keys = {s.key for s in specs if s.id in ids}
+        if remove and (enabled or set(remove) != keys or read_only_models()):
+            raise ValueError("Ogiltigt val för borttagning.")
+        if keys:
+            # Even an explicit "keep files" after a queued removal must cancel the old request.
+            _edit_removals(config, cancel=keys)
+        _save_packs(config, current | ids if enabled else current - ids, known | ids)
+        if remove:
+            _edit_removals(config, add=remove)
+
+
+def set_language(config_dir, language, enabled, specs, *, remove=()):
     ids = {spec.id for spec in specs if spec.optional and language
            and (spec.language == language or language in pack_codes(spec.language))}
     if not ids:
         raise ValueError(f"Okänt språkpaket: {language!r}")
-    current, known = _pack_file(config_dir)
-    current = (current | ids) if enabled else (current - ids)
-    _save_packs(config_dir, current, known | ids)
+    _change_packs(config_dir, ids, enabled, specs, remove)
 
 
 def migrate_packs(config_dir, specs, installed_keys):
@@ -504,6 +543,9 @@ class FilesBackend:
 
     def is_present(self, spec):
         folder = self._dir(spec)
+        export = reader_download.export_for(spec)
+        if export:
+            return reader_download.complete(folder, folder / REVISION_MARKER, export[1])
         if not (folder / REVISION_MARKER).is_file() or any(folder.rglob("*.incomplete")):
             return False
         return all(any(path.is_file() for path in folder.glob(pattern)) for pattern in spec.files)
@@ -511,6 +553,14 @@ class FilesBackend:
     def download(self, spec, report):
         from huggingface_hub import snapshot_download
         folder = self._dir(spec)
+        export = reader_download.export_for(spec)
+        if export:
+            source, record = export
+            total = sum(info['bytes'] for info in record['files'].values())
+            folder.mkdir(parents=True, exist_ok=True)
+            with _Watcher(folder, total, report):
+                reader_download.install(folder, folder / REVISION_MARKER, source, record, report)
+            return
         revision = _latest_revision(spec.name)
         total = _expected_bytes(spec.name, list(spec.files)) or int(spec.size_gb * GIB)
         folder.mkdir(parents=True, exist_ok=True)
@@ -531,7 +581,8 @@ class FilesBackend:
             return None
 
     def latest_version(self, spec):
-        return _latest_revision(spec.name)
+        export = reader_download.export_for(spec)
+        return export[1]['revision'] if export else _latest_revision(spec.name)
 
     def update(self, spec, report):
         """Download the newest revision into the same folder (only changed files are fetched)."""
@@ -701,7 +752,8 @@ class ModelManager:
             if spec.role not in ("candidate", "alternative") or spec.optional:
                 self._protected.add(ollama_tag(spec.name))
         try:
-            self._enabled = migrate_packs(self.config_dir, self.specs, set(self._ledger()))
+            with _removal_lock(self.config_dir):
+                self._enabled = migrate_packs(self.config_dir, self.specs, set(self._ledger()))
         except OSError as error:
             self.log(f"Kunde inte spara språkpaketen: {error}")
             self._enabled = enabled_packs(self.config_dir)
@@ -752,10 +804,18 @@ class ModelManager:
         if self.is_busy():
             self._notice = "Borttagningen väntar tills pågående undertextjobb är klara."
             return
+        with _removal_lock(self.config_dir):
+            if self.request_path.exists():
+                self._remove_requested_models()
+
+    def _remove_requested_models(self):
         request = _read_json(self.request_path, {})
         keys = request.get("keys", []) if isinstance(request, dict) else []
         ledger = self._ledger()
         wanted = {s.key for s in self.specs if self._is_wanted(s)}      # a switched-off language pack may be removed
+        # Avoid acting on an inventory taken before the user changed a language.
+        if enabled_packs(self.config_dir) != self._enabled:
+            return
         messages = []
         for key in dict.fromkeys(keys):
             entry = ledger.get(key)
