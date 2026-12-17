@@ -57,6 +57,10 @@ def _nfo_ids(path):
         text = Path(path).read_text(encoding='utf-8', errors='replace')[:200_000]
     except OSError:
         return {}
+    return parse_nfo_ids(text)
+
+
+def parse_nfo_ids(text):
     ids = {}
     for kind, value in re.findall(r'<uniqueid[^>]*type="(imdb|tmdb)"[^>]*>\s*([^<\s]+)\s*<', text, re.IGNORECASE):
         ids.setdefault(kind.lower(), value)
@@ -68,7 +72,7 @@ def _nfo_ids(path):
     imdb = re.fullmatch(r'tt(\d{5,10})', str(ids.get('imdb', '')).strip(), re.IGNORECASE)
     if imdb:
         result['imdb'] = int(imdb.group(1))
-    if str(ids.get('tmdb', '')).strip().isdigit():
+    if re.fullmatch(r'[0-9]{1,10}', ids.get('tmdb', '')):
         result['tmdb'] = int(ids['tmdb'])
     for key in ('season', 'episode'):
         match = re.search(rf'<{key}>\s*(\d{{1,4}})\s*</{key}>', text)

@@ -149,6 +149,7 @@ function restorePositionOnce(){
   if(restoreLater){restoreLater=false;restorePosition()}
 }
 if(!restoreLater)restorePosition();
+// artwork
 // extra_visible
 
 // Measure real batches/windows, never queue time or percentages across unequal stages.
@@ -197,7 +198,12 @@ function replaceOne(old,row){
   }
   if(old.dataset.stamp===row.dataset.stamp){
     const image=old.querySelector('.extra-preview img');
-    if(image)row.querySelector('.extra-preview').append(image);
+    if(image){
+      const host=hostOf(row);
+      host.append(image);
+      host.title=hostOf(old).title;
+      host.dataset.source=hostOf(old).dataset.source||'none';
+    }
   }
   forget(old);
   if(old.dataset.status!==row.dataset.status)row.classList.add('updated');

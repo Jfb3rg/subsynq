@@ -23,6 +23,8 @@ import cloud_session
 import extra_library
 import extra_details
 import extra_preview
+import artwork
+import artwork_settings
 import subprocess
 import job_execution
 import job_history
@@ -45,7 +47,7 @@ import auth
 import subtitle_cleanup
 from subtitle_paths import subtitle_candidates, isolated as isolated_outputs
 
-VERSION = "0.8.555"
+VERSION = "0.8.556"
 CLEANUP_ROOTS = (Path("/movies"), Path("/tv"), Path("/extra"))
 # Vast.ai and Runpod.io can both rent a server running the whole AI chain
 # (ai/worker.py rent_cloud_chain() via cloud_gpu.py's provider facade). A saved
@@ -787,11 +789,12 @@ def render_seasons(group_name, seasons, token, jobs, ignore_existing, lang, show
         loading = (f"<small data-loading hidden>{escape(t('series_loading', lang))}</small>"
                    f"<button type='button' data-load-retry hidden>{escape(t('extra_retry', lang))}</button>"
                    if rich else "")
+        cover = group_cover('season',group_name,season) if rich else ''
         season_key = escape(f"{group_name}␟{season}", quote=True)
         output.append(
             f"<details class='season-group' data-season='{season_key}'{index}><summary>"
             f"<span class='folder-icon' aria-hidden='true'></span> "
-            f"{escape(season)} <small>{len(episodes)} {escape(t('episodes_count', lang))}{missing_text}</small></summary>{loading}"
+            f"{cover}<span class='season-label'>{escape(season)}</span> <small>{len(episodes)} {escape(t('episodes_count', lang))}{missing_text}</small></summary>{loading}"
             f"<table class='stack files'><thead><tr><th>{escape(t('table_header_episode', lang))}</th>"
             f"<th>{escape(t('table_header_subtitle', lang))}</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></details>")
@@ -836,11 +839,30 @@ def extra_resource(resource, query):
             marks = ','.join('?' for status in ACTIVE_JOB_STATUSES)
             return SCAN_STATUS.running or db.execute(
                 f'SELECT 1 FROM subtitle_jobs WHERE status IN ({marks}) LIMIT 1', tuple(ACTIVE_JOB_STATUSES)).fetchone()
-        return extra_preview.thumbnail(item, item['mount'], busy)
+        settings = artwork_settings.load(CONFIG)
+        if not settings['video'] or (kind=='episode' and settings['shield']):
+            return b''
+        return extra_preview.thumbnail(item, item['mount'], busy, cache=False)
+
+
+def artwork_busy():
+    if SCAN_STATUS.running:
+        return True
+    working = ACTIVE_JOB_STATUSES - {'queued','restart_queued','delete_queued'}
+    marks = ','.join('?' for _ in working)
+    with sqlite3.connect(DATABASE,timeout=1) as db:
+        return bool(db.execute(f'SELECT 1 FROM subtitle_jobs WHERE status IN ({marks}) LIMIT 1',
+                               tuple(working)).fetchone())
+
+
+def group_cover(level, group_name, label=''):
+    key = artwork.group_key(level,group_name,label)
+    return (f"<span class='art-group' data-art='{key}' data-level='{level}' aria-hidden='true'>"
+            "<span>◇</span></span>")
 
 
 def extra_context(token, lang, kind):
-    return extra_library._digest((token, lang, kind, opensubtitles.enabled(CONFIG)))
+    return extra_library._digest((token, lang, kind, opensubtitles.enabled(CONFIG), artwork_settings.load(CONFIG)['version']))
 
 
 def series_stamp(items, jobs, ignore):
@@ -963,9 +985,10 @@ def render_extra_page(library, paths, items, jobs, ignore_existing, show, token,
         state = ('extra_connected' if info['exists'] else
                  'extra_optional' if name in scan_state.OPTIONAL_ROOTS else 'extra_unavailable')
         folders.append(f"<tr><td><code>{escape(name)}</code></td><td>{escape(t(state, lang))}</td></tr>")
+    shield = '1' if artwork_settings.load(CONFIG)['shield'] else '0'
     help_key = {'movie':'library_movie_help', 'episode':'library_series_help', 'media':'extra_help'}[kind]
     return ("<div class='extra-library'>"
-            f"<div class='card extra-panel' data-show='{show}' data-locale='{lang}' data-labels='{config}' data-context='{extra_context(token, lang, kind)}' data-kind='{kind}' data-stamp='{stamp}'>"
+            f"<div class='card extra-panel' data-show='{show}' data-locale='{lang}' data-labels='{config}' data-context='{extra_context(token, lang, kind)}' data-kind='{kind}' data-stamp='{stamp}' data-shield='{shield}'>"
             "<div class='extra-head'>"
             f"<h2 data-file-count>{escape(title)}</h2>{scan}</div>"
             f"{notice}{filters}{meter}{controls}"
@@ -1003,6 +1026,7 @@ def render_library(items, selected, token="", jobs=None, ignore_existing=False, 
         series_missing_text = (f" · {total_missing} {t('missing_subtitle_suffix', lang)}" if total_missing
                                else f" · {t('all_have_subtitle', lang)}")
         group_name = series_group_name(series, category)
+        cover = group_cover('series',group_name) if rich else ''
         series_key = escape(group_name, quote=True)
         if rich:
             body = render_seasons(group_name, seasons, token, jobs, ignore_existing, lang, show,
@@ -1016,7 +1040,7 @@ def render_library(items, selected, token="", jobs=None, ignore_existing=False, 
         output.append(
             f"<details class='series-group' data-series='{series_key}'{lazy_attribute}><summary>"
             f"<span class='folder-icon' aria-hidden='true'></span> "
-            f"<h3>{escape(series)}</h3> <small>{escape(category + ' · ') if category else ''}{len(seasons)} {escape(t('seasons_count', lang))} · "
+            f"{cover}<h3>{escape(series)}</h3> <small>{escape(category + ' · ') if category else ''}{len(seasons)} {escape(t('seasons_count', lang))} · "
             f"{total_episodes} {escape(t('episodes_count', lang))}{series_missing_text}</small></summary>"
             f"{body}</details>")
     return "".join(output) if output or rich else f"<p>{escape(t('no_episodes', lang))}</p>"
@@ -2031,7 +2055,7 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_webhook(path)
             return
         if self.path not in ("/scan", '/hardware', '/settings', '/settings/automation',
-                             '/settings/media', '/settings/webhook-token', '/settings/language',
+                             '/settings/media', '/settings/artwork', '/api/art/refresh', '/settings/webhook-token', '/settings/language',
                              '/cloud-cost', '/cloud-key', '/cloud-key/remove', '/cloud-refresh',
                              '/cloud-offer', '/jobs/start', '/jobs/retry', '/jobs/delete', '/jobs/restart', '/jobs/cancel', '/jobs/execution',
                              '/cleanup/trash', '/cleanup/restore', '/cleanup/empty', '/cleanup/retention', '/cleanup/rewrap',
@@ -2068,6 +2092,24 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not secrets.compare_digest(form.get("token", [""])[0], SCAN_TOKEN):
             self.respond(403, "text/plain", "Ladda om sidan och försök igen.")
+            return
+        if self.path == '/api/art/refresh':
+            self.serve_artwork(form,bool(password_hash),True)
+            return
+        if self.path == '/settings/artwork':
+            try:
+                result = artwork_settings.change(CONFIG,{k:v[0] for k,v in form.items()},bool(password_hash))
+            except ValueError:
+                result = 'invalid'
+            except (OSError,RuntimeError):
+                result = 'failed'
+            if self.headers.get('Accept')=='application/json':
+                self.respond(200,'application/json',json.dumps({'result':result}))
+            else:
+                self.send_response(303)
+                self.send_header('Location','/settings/media?art='+result+'#artwork')
+                self.send_header('Content-Length','0')
+                self.end_headers()
             return
         if self.path in ('/cloud-key', '/cloud-key/remove', '/cloud-refresh', '/cloud-offer'):
             provider = form.get('provider', [''])[0]
@@ -2927,6 +2969,33 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.respond(200, 'application/json', json.dumps({'status': 'queued', 'media': str(media)}))
 
+    def serve_artwork(self, query, protected, refresh=False):
+        def arg(key):
+            return query.get(key,[''])[0]
+        try:
+            options = artwork_settings.load(CONFIG,protected)
+            source, payload = artwork.get(DATABASE,scan_state.LIBRARY_ROOTS.values(),series_identity,
+                options,arg('kind'),arg('level'),arg('id'),arg('size'),artwork_busy,refresh)
+            if options['version']!=artwork_settings.load(CONFIG,protected)['version']:
+                raise extra_preview.Busy
+        except (extra_preview.Busy,sqlite3.Error,subprocess.TimeoutExpired):
+            self.respond(503,'application/json','{}')
+            return
+        except (OSError,ValueError,TypeError):
+            source,payload = 'none',b''
+        self.send_response(200 if payload else 404)
+        self.send_header('Content-Type','image/jpeg')
+        self.send_header('X-Art-Source',source)
+        self.send_header('Content-Length',str(len(payload)))
+        self.send_header('Cache-Control','private, no-store')
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.end_headers()
+        if payload:
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError,ConnectionResetError):
+                pass  # The user scrolled past this picture.
+
     def do_GET(self):
         path = urlsplit(self.path).path
         icon_match = re.fullmatch(r'/icons/([a-z]+)\.(svg|png)', path)
@@ -2966,6 +3035,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(401, 'application/json', json.dumps({'error': 'Logga in först.'}))
                 return
             self.redirect('/login?next=' + quote(path + ('?' + query_string if query_string else ''), safe=''))
+            return
+        if path == '/api/art':
+            self.serve_artwork(parse_qs(query_string),bool(password_hash))
             return
         if path in ('/api/extra/thumb', '/api/extra/history', '/api/extra/reviews'):
             resource = path.rsplit('/', 1)[1]
@@ -3164,7 +3236,8 @@ class Handler(BaseHTTPRequestHandler):
                         "('webhook_token','radarr_root_prefix','sonarr_root_prefix',"
                         "'jellyfin_movies_root_prefix','jellyfin_tv_root_prefix',"
                         "'emby_movies_root_prefix','emby_tv_root_prefix')"))
-                content = render_media_settings_content(
+                content = artwork_settings.render(CONFIG,SCAN_TOKEN,bool(password_hash),secrets_row,
+                    data["ui_language"],query.get("art",[""])[0]) + render_media_settings_content(
                     SCAN_TOKEN, secrets_row.get('webhook_token', ''),
                     secrets_row.get('radarr_root_prefix', ''),
                     secrets_row.get('sonarr_root_prefix', ''),
@@ -3356,7 +3429,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 if __name__ == "__main__":

@@ -824,7 +824,7 @@ def start_measurement(job, preference, use_gpu):
     MODEL_JOB.attempt = number
     MODEL_JOB.speed_tracker = (inference_speed.SpeedTracker(exclude_cold=True, shared_engine=device != 'cpu' or LLM_PARALLEL > 1)
                                if inference_speed.mode() != '0' else None)
-    performance.begin(CONFIG, DATABASE, job, number, '0.8.555', device)
+    performance.begin(CONFIG, DATABASE, job, number, '0.8.556', device)
 
 
 def select_job_hardware(job, preference):

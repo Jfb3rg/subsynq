@@ -67,7 +67,9 @@ function replaceTree(html){
   rememberFolders();
   const summary=document.activeElement.closest('.series-group>summary,.season-group>summary');
   const folder=summary?.parentElement.dataset;
+  for(const header of list.querySelectorAll('.art-group'))forget(header);
   list.innerHTML=html;
+  observeHeaders();
   indexSeasons();
   for(const row of rows){
     const season=owners.get(row.dataset.key);

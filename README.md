@@ -81,7 +81,26 @@ Installationen består av fyra tjänster:
 I **Filmer**, **Serier** och **Extra** kan du växla mellan lista, kort och
 kompakt vy. Sök och filtrera i varje bibliotek och spara egna inställningar
 under **Mina vyer**. Öppna en titel för att se filinformation och jobbhistorik.
-Förhandsbilder skapas lokalt när raderna syns. Välj kompakt vy för att dölja dem.
+Omslag hämtas när objekten syns. Kompakt vy hoppar över bilderna.
+
+### Omslag
+
+Under **Inställningar → Mediasystem → Omslag** väljer du bildkällor och
+deras ordning. Lokala bilder har förtur från början. En film kan till exempel
+ha en bild med samma filnamn följt av `-poster.jpg`. En serie kan ha
+`poster.jpg` i seriens mapp och `season01-poster.jpg` för första säsongen.
+Om en säsong saknar egen bild används seriens omslag när det finns.
+
+Du kan välja en videobild när omslag saknas eller dölja avsnittsbilder för
+att slippa se handlingen i förväg. Öppna en titel för att se varifrån
+bilden kommer och hämta om den. Bilderna lagras tillfälligt i minnet.
+
+Emby, Radarr, Sonarr och TMDB är valfria och avstängda från början.
+Aktivera lösenord under **Säkerhet** för att använda nätkällor. Ange adress,
+API-nyckel och motsvarande rotmappar för den tjänst du vill använda.
+Välj betrodda servrar och använd HTTPS när det går. Testa anslutningen,
+aktivera källan och spara. TMDB använder ett lästoken och identifierare
+från NFO-filer. Läs villkoren i inställningarna innan du aktiverar TMDB.
 
 I **Serier** når sökningen även stängda säsonger. Öppna säsongen för att
 markera avsnitt. Massval omfattar de synliga avsnitten i öppna säsonger.

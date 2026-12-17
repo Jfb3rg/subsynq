@@ -1182,4 +1182,22 @@ window.addEventListener('load',()=>setTimeout(()=>{
   }catch(error){/* A measurement must never disturb the page. */}
 },0));
 </script>
+<script>
+document.querySelectorAll('#artwork form').forEach(form=>form.addEventListener('submit',async event=>{
+  const button=event.submitter;
+  if(button?.value!=='test')return;
+  event.preventDefault();
+  const data=new URLSearchParams(new FormData(form));
+  data.set('action','test');
+  const status=form.querySelector('output');
+  button.disabled=true;
+  status.textContent='…';
+  try{
+    const response=await fetch('/settings/artwork',{method:'POST',headers:{Accept:'application/json'},body:data,
+      signal:AbortSignal.timeout(7500)});
+    status.textContent=response.ok&&(await response.json()).result==='ok'?status.dataset.good:status.dataset.bad;
+  }catch{status.textContent=status.dataset.bad}
+  finally{button.disabled=false}
+}));
+</script>
 </html>

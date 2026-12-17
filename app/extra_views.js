@@ -28,6 +28,7 @@ function remember(){
 function setMode(mode){
   layout=['list','cards','compact'].includes(mode)?mode:'list';
   for(const key of ['cards','compact'])extra.classList.toggle(key,layout===key);
+  if(ready)artModeChanged();
   for(const button of modes)
     button.setAttribute('aria-pressed',String((button.dataset.layoutMode||'compact')===layout));
 }
@@ -212,6 +213,7 @@ extra.addEventListener('click',e=>{
   const row=target.closest('tr');
   openKey=row.dataset.key;
   describe(row);
+  drawerArt(row);
   drawer.showModal();
   drawer.scrollTop=0;
   loadHistory();

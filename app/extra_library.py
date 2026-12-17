@@ -12,7 +12,7 @@ from presentation import format_file_size, format_bit_rate
 
 STYLE = Path(__file__).with_name('extra.css').read_text(encoding='utf-8')
 SCRIPT = Path(__file__).with_name('extra.js').read_text(encoding='utf-8')
-for _module in ('extra_views', 'extra_visible', 'series_browser'):
+for _module in ('extra_views', 'artwork', 'extra_visible', 'series_browser'):
     SCRIPT = SCRIPT.replace('// ' + _module, Path(__file__).with_name(_module + '.js').read_text(encoding='utf-8'))
 FILTERS = ('all', 'missing', 'available', 'working')
 SORTS = ('name', 'size', 'language', 'resolution', 'status', 'added')
@@ -166,7 +166,7 @@ def dialogs(lang):
     close = f"<button type='button' data-close aria-label='{label('close')}'>×</button>"
     return (f"<dialog class='extra-drawer' aria-labelledby='drawer-title'><header>"
             f"<small>{label('details')}</small>{close}</header><h2 id='drawer-title'></h2>"
-            f"<div data-file></div><h3>{label('history')}</h3><div data-history aria-live='polite'></div></dialog>"
+            f"<div data-art-info></div><div data-file></div><h3>{label('history')}</h3><div data-history aria-live='polite'></div></dialog>"
             f"<dialog class='view-dialog' aria-labelledby='view-title'><header>"
             f"<h2 id='view-title'>{label('views')}</h2>{close}</header><div data-saved></div>"
             f"<form data-save><label>{label('view_name')}<input maxlength='40' required autocomplete='off'></label>"

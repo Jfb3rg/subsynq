@@ -6,6 +6,12 @@ De äldre posterna nedan beskriver läget vid respektive version. Senare
 rättelser gäller framför äldre slutsatser. Detta är inte en fullständig lista
 över varje version; mellanliggande ändringar finns i Git-historiken.
 
+## 0.8.556
+
+* Visa omslag för filmer, serier och säsonger. Se bildkällan och hämta om en bild från biblioteket.
+* Välj lokala bilder eller anslut Emby, Radarr, Sonarr och TMDB under Inställningar → Mediasystem → Omslag. Nätkällorna är avstängda från början.
+* Dölj avsnittsbilder för att undvika avslöjanden. Välj om en videobild ska visas när omslag saknas.
+
 ## 0.8.555
 
 * Välj lista, kort eller kompakt vy i Filmer, Serier och Extra. Spara egna vyer och se lokala förhandsbilder, jobbstatus och historik.

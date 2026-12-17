@@ -110,3 +110,18 @@ a.stat-card { color:inherit; text-decoration:none; min-width:0; position:relativ
   :root[data-layout="modernt"] :is(.nav a,.stat-card,.theme-card,.status-chip) { transition:background-color .15s,border-color .15s,transform .15s; }
   :root[data-layout="modernt"] .stat-card:hover { transform:translateY(-2px); }
 }
+
+.art-settings{scroll-margin:20px;overflow-wrap:anywhere}
+.art-settings form {display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:10px 0}
+.art-settings .art-check {display:flex;align-items:center;gap:8px;font-weight:500;cursor:pointer}
+.art-settings .art-check input {width:18px;height:18px;margin:0}
+.art-settings .art-provider {border-top:1px solid var(--bd);padding:10px 0}
+.art-settings .art-order {display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.art-settings .art-order form {margin:0 0 0 auto;gap:6px}
+.art-settings .art-order button {font-size:13px;padding:7px 12px}
+.art-settings details {margin:10px 0}
+.art-settings summary {cursor:pointer;color:var(--ac)}
+.art-settings details label {display:grid;gap:5px;width:100%}
+.art-settings details :is(input:not([type=checkbox]),select) {width:100%;max-width:560px;box-sizing:border-box}
+.art-settings details form {max-width:560px}
+.art-settings [role=status] {padding:10px 14px;background:var(--hi);border-radius:10px}

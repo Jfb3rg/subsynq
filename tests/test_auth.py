@@ -148,6 +148,26 @@ class LoginFlowTests(unittest.TestCase):
         self.assertEqual((status, headers["Location"]), (303, "/"))
         self.assertIn("Inloggning är AV", self.request("GET", "/settings/security")[2])
 
+    def test_artwork_credentials_need_authentication_are_write_only_and_bound_to_address(self):
+        path='/settings/artwork'
+        fields=dict(action='save',enabled='1',provider='emby',key='test-key-no-secret',url='https://media.example',
+                    revision='initial',**{'root/movies':'/films'})
+        self.assertIn('invalid',self.post(path,fields)[1]['Location'])
+        self.turn_on()
+        self.assertEqual(self.request('GET','/api/art',cookie='')[0],401)
+        self.assertEqual(self.request('POST',path,fields)[0],403)
+        self.assertEqual(self.post('/api/art/refresh',{},cookie='')[0],403)
+        self.assertIn('saved',self.post(path,fields)[1]['Location'])
+        html=self.request('GET','/settings/media')[2]
+        self.assertNotIn(fields['key'],html)
+        self.assertIn('https://media.example',html)
+        cfg=server.artwork_settings.load(server.CONFIG)
+        self.assertEqual((server.CONFIG/'artwork.json').stat().st_mode & 0o777,0o600)
+        fields.update(key='',url='https://other.example',revision=cfg['version'])
+        self.assertIn('invalid',self.post(path,fields)[1]['Location'])
+        self.assertIn('saved',self.post(path,dict(fields,action='disconnect'))[1]['Location'])
+        self.assertFalse(server.artwork_settings.load(server.CONFIG)['providers'])
+
     def test_with_a_password_every_page_and_api_needs_the_login_but_health_and_webhooks_do_not(self):
         self.turn_on()
         anonymous = {"cookie": ""}
