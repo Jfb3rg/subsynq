@@ -7,8 +7,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app', '/ai']
-import dev1_gap_words
-from dev1_readers import READERS
+import gap_words
+from language_readers import READERS
 from doubtful_report import gap_words_for_report, job_message, load_report, render_report_content
 import worker
 
@@ -71,12 +71,12 @@ class GapWordReportTests(unittest.TestCase):
                 left = {'start': 8., 'end': 10., 'owner_start': 8., 'owner_end': 10.,
                         'language': language, 'reader': reader}
                 right = {**left, 'start': 11., 'end': 14., 'owner_start': 11., 'owner_end': 14.}
-                only, = dev1_gap_words.gap_windows([gap], [left, right])
+                only, = gap_words.gap_windows([gap], [left, right])
                 self.assertEqual([window['reader'] for window in only[1]], [reader, reader])
                 self.assertEqual((only[1][0]['owner_end'], only[1][1]['owner_start']), (10., 11.))
         shared = {**left, 'language': 'zh', 'reader': READERS['zh']}
         cantonese = {**right, 'language': 'yue', 'reader': READERS['yue']}
-        self.assertEqual(list(dev1_gap_words.gap_windows([gap], [shared, cantonese])), [])
+        self.assertEqual(list(gap_words.gap_windows([gap], [shared, cantonese])), [])
 
     def test_tamil_word_times_use_the_existing_aligner_on_the_jobs_device(self):
         gap = {'start': 10., 'end': 11., 'status': 'unconfirmed_gap'}
@@ -90,10 +90,10 @@ class GapWordReportTests(unittest.TestCase):
         timed = {'text': 'வணக்கம்', 'items': [{'text': 'வணக்கம்', 'start': 2.2, 'end': 2.6}]}
         with (
             tempfile.TemporaryDirectory() as folder,
-            patch.object(dev1_gap_words, 'require') as require,
-            patch.object(dev1_gap_words, 'align_result', return_value=timed) as align,
+            patch.object(gap_words, 'require') as require,
+            patch.object(gap_words, 'align_result', return_value=timed) as align,
         ):
-            dev1_gap_words.check_gap_words(facade, {'id': 42}, Path('m'), models, 'cloud-vast',
+            gap_words.check_gap_words(facade, {'id': 42}, Path('m'), models, 'cloud-vast',
                                            Path('audio'), [gap], plan, folder)
         self.assertEqual([w['text'] for w in plan['gap_word_checks'][0]['words']], ['வணக்கம்'])
         self.assertEqual([call.args[3] for call in align.call_args_list], ['cloud-vast', 'cloud-vast'])
@@ -109,7 +109,7 @@ class GapWordReportTests(unittest.TestCase):
             with self.subTest(code=code):
                 reading = {**aligned, 'items': [{'text': '你', 'start': 2.2, 'end': 2.5, 'language': code}]}
                 expected = ['你'] if code == 'zh' else []
-                self.assertEqual([w['text'] for w in dev1_gap_words.gap_words(reading, window, gap)], expected)
+                self.assertEqual([w['text'] for w in gap_words.gap_words(reading, window, gap)], expected)
 
     def test_only_agreeing_in_gap_words_are_reported_with_qwen_and_no_subtitle_rows(self):
         gap = {'start': 10., 'end': 11., 'status': 'unconfirmed_gap'}
@@ -131,11 +131,11 @@ class GapWordReportTests(unittest.TestCase):
         facade.read_language_region.side_effect = [first, second]
         with (
             tempfile.TemporaryDirectory() as folder,
-            patch.object(dev1_gap_words, 'require'),
-            patch.object(dev1_gap_words, 'pcm_clip', return_value=(8., 13.)),
+            patch.object(gap_words, 'require'),
+            patch.object(gap_words, 'pcm_clip', return_value=(8., 13.)),
             patch.object(worker, 'DOUBTFUL_REPORTS', Path(folder) / 'doubtful-lines'),
         ):
-            dev1_gap_words.check_gap_words(facade, job, Path('m'), models, 'cloud-vast',
+            gap_words.check_gap_words(facade, job, Path('m'), models, 'cloud-vast',
                                            Path('audio'), [gap], plan, folder)
             worker.save_doubtful_report(job, 'm', [])
             result = load_report(folder, 42)
@@ -148,6 +148,6 @@ class GapWordReportTests(unittest.TestCase):
         self.assertNotIn('Earlier.', page)
 
     def test_identical_words_with_nonoverlapping_times_give_no_candidate(self):
-        self.assertEqual(dev1_gap_words.matching_words(
+        self.assertEqual(gap_words.matching_words(
             [{'text': 'Now.', 'start': 10., 'end': 10.1}],
             [{'text': 'now', 'start': 10.2, 'end': 10.3}]), [])

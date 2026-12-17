@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 
-import dev1_music_check as music
+import music_check as music
 from language_regions import UNVERIFIED_DIALOGUE
 
 
@@ -74,7 +74,7 @@ class CheckTests(unittest.TestCase):
 class MusicRoutingTests(unittest.TestCase):
     def test_speech_gap_checks_still_run_after_music_on_both_devices(self):
         from types import SimpleNamespace
-        import dev1_region_routing as routing
+        import region_routing as routing
         from language_inventory import METHOD
 
         for device in ('cpu', 'cloud-vast'):
@@ -91,7 +91,7 @@ class MusicRoutingTests(unittest.TestCase):
                 uncertain = undecided(0., 20., context_start=0., context_end=20.)
                 known = {**undecided(22., 26., context_start=22., context_end=26.),
                          'status': 'candidate', 'language': 'en'}
-                worker = Mock(DEV1_EXPERIMENT=False, GENERALIST_FALLBACK_ENABLED=True,
+                worker = Mock(STANDARD_PIPELINE=False, GENERALIST_FALLBACK_ENABLED=True,
                               LANGUAGE_UNIT_CACHE_DIR=None, native_whisper=SimpleNamespace(DEVICE_ID='local-gpu'))
                 models = Mock(remote=None if device == 'cpu' else Mock())
                 models.qwen.side_effect = lambda method, paths, *a: [{'language': 'en'} for _ in paths]
@@ -111,7 +111,7 @@ class MusicRoutingTests(unittest.TestCase):
                 with patch.object(routing, 'units', return_value=[uncertain, known]), \
                         patch.object(routing, 'decide', side_effect=decide), \
                         patch.object(routing, 'decide_third', side_effect=lambda item, answer: item), \
-                        patch('dev1_language_evidence.resolve', side_effect=evidence), \
+                        patch('reader_language_evidence.resolve', side_effect=evidence), \
                         patch.object(music, 'check', side_effect=reviewed) as music_check, \
                         patch.object(routing, 'gap_units', return_value=[clip]), \
                         patch('language_packs.load', return_value={}):

@@ -58,7 +58,7 @@ class MeaningRenderTests(unittest.TestCase):
         model.assert_not_called()
 
     def test_a_render_that_only_repeats_the_flagged_line_keeps_the_repairs_own_edit(self):
-        """regression case(dev, RTX 5090): "Meine nicht." -> the repair proposed "Inte min." but the renderer answered
+        """regression case(pipeline, RTX 5090): "Meine nicht." -> the repair proposed "Inte min." but the renderer answered
         "Inte jag." again, so nothing changed and the same finding stopped the file twice."""
         rows = [{'id': 10, 'source': 'Meine nicht.', 'sv': 'Inte jag.'}]
         flags = [{'id': 10, 'category': 'meaning', 'source_quote': 'Meine nicht.', 'target_quote': 'Inte jag.'}]

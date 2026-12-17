@@ -14,7 +14,7 @@ import cloud_cpu_service as gateway
 import cloud_runtime
 import parakeet_process
 import worker
-import dev1_language_evidence
+import reader_language_evidence
 
 
 class ClipTests(unittest.TestCase):
@@ -38,7 +38,7 @@ class ClipTests(unittest.TestCase):
         saved={'readings':{'fr':{'specialist':'Bonjour','qwen':'Bonjour','error':'network'}},
                'witness':{'qwen':'Bonjour','error':"no_speech_threshold is not allowed"}}
         cache=Mock();cache.get.return_value=saved
-        got=dev1_language_evidence.cached(cache,{})
+        got=reader_language_evidence.cached(cache,{})
         self.assertEqual(got['readings']['fr'],{'specialist':'Bonjour','qwen':'Bonjour'})
         self.assertEqual(got['witness'],{'qwen':'Bonjour'})
         self.assertIn('error',saved['witness'])
@@ -150,7 +150,7 @@ class ClipTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(audio.read_bytes()).hexdigest(),sha)
 
     def test_all_native_cloud_models_use_remote_runtime_not_local_constructor(self):
-        with patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'DEV1_LANGUAGE_READERS',True), \
+        with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'LANGUAGE_READERS',True), \
                 patch.object(worker,'WhisperModel') as local,patch('cloud_runtime.install'), \
                 patch('cloud_runtime.transcribe',return_value={'segments':[]}) as remote:
             for name in clip.CLIP_MODELS:

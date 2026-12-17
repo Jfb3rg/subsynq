@@ -28,7 +28,7 @@ import psutil
 import native_whisper
 import cpu_recovery
 import cpu_performance as performance
-import dev_speed
+import inference_speed
 from faster_whisper import WhisperModel
 from faster_whisper.audio import decode_audio
 from faster_whisper.vad import VadOptions, get_speech_timestamps as local_speech_timestamps
@@ -118,7 +118,7 @@ from translation_qa import repair_swedish_passive, source_grammar_notes
 from subtitle_paths import subtitle_candidates, isolated as isolated_outputs
 from code_switch import plan_checks as plan_code_switch_checks, apply_checks as apply_code_switch_checks
 from speech_timing import pad_reading_time
-import dev1_word_check
+import word_check
 from asr_windows import remove_adjacent_phrase_overlap
 from verified_source import apply_verified_source_edits
 
@@ -130,28 +130,28 @@ QUALITY_REPORTS = Path('/config/translation-quality')
 DOUBTFUL_REPORTS = Path('/config/doubtful-lines')
 TRANSLATE_URL = os.environ.get('SUBSYNQ_TRANSLATE_URL', 'http://translate-engine:11434/api/generate')
 # The Gemma model names come from models.json (an environment variable still overrides).
-MODEL_NAME = os.environ.get('SUBSYNQ_TRANSLATION_MODEL') or model_manager.configured_name('translation', 'gemma3:12b')
+MODEL_NAME = os.environ.get('SUBSYNQ_TRANSLATION_MODEL') or model_manager.configured_name('translation', 'gemma4:12b')
 REVIEW_MODEL_NAME = os.environ.get('SUBSYNQ_REVIEW_MODEL') or model_manager.configured_name('review', MODEL_NAME)
-DEV1_EXPERIMENT = os.environ.get('SUBSYNQ_EXPERIMENT', '') == 'dev1'
+STANDARD_PIPELINE = os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard'
 
 
 def configured_cpu_context(value):
     if value == '12288':
         return 12288
     if value not in (None, '', '0'):
-        print('Ogiltigt SUBSYNQ_DEV_CPU_GEMMA_CTX. Behåller modellernas ordinarie kontext.', flush=True)
+        print('Ogiltigt SUBSYNQ_CPU_GEMMA_CTX. Behåller modellernas ordinarie kontext.', flush=True)
     return 0
 
 
-SV_GUARD = DEV1_EXPERIMENT and os.getenv('SUBSYNQ_DEV_SV_GUARD') == '1'
-REDIVIDE = DEV1_EXPERIMENT and os.getenv('SUBSYNQ_DEV_REDIVIDE') == '1'
-BATCH_TRIAL = os.getenv('SUBSYNQ_DEV_BATCH','0') if DEV1_EXPERIMENT else '0'
-FINAL_CONTEXT = DEV1_EXPERIMENT and os.getenv('SUBSYNQ_DEV_FINAL_CONTEXT') == '8192'
-CPU_GEMMA_CTX = configured_cpu_context(os.getenv('SUBSYNQ_DEV_CPU_GEMMA_CTX')) if DEV1_EXPERIMENT else 0
+SV_GUARD = STANDARD_PIPELINE and os.getenv('SUBSYNQ_SV_GUARD') == '1'
+REDIVIDE = STANDARD_PIPELINE and os.getenv('SUBSYNQ_REDIVIDE') == '1'
+BATCH_TRIAL = os.getenv('SUBSYNQ_BATCH','0') if STANDARD_PIPELINE else '0'
+FINAL_CONTEXT = STANDARD_PIPELINE and os.getenv('SUBSYNQ_FINAL_CONTEXT') == '8192'
+CPU_GEMMA_CTX = configured_cpu_context(os.getenv('SUBSYNQ_CPU_GEMMA_CTX')) if STANDARD_PIPELINE else 0
 LANGUAGE_MAP_DIR = '/config/language-maps'
-LANGUAGE_UNIT_CACHE_DIR = os.environ.get('SUBSYNQ_LANGUAGE_UNIT_CACHE', '/config/language-units') if DEV1_EXPERIMENT else None
-DEV1_LANGUAGE_READERS = os.environ.get('SUBSYNQ_DEV1_LANGUAGE_READERS', '1') == '1'
-SPECIALIST_TRANSLATION_MODEL = os.environ.get('SUBSYNQ_SPECIALIST_TRANSLATION_MODEL', 'translategemma:12b')
+LANGUAGE_UNIT_CACHE_DIR = os.environ.get('SUBSYNQ_LANGUAGE_UNIT_CACHE', '/config/language-units') if STANDARD_PIPELINE else None
+LANGUAGE_READERS = os.environ.get('SUBSYNQ_LANGUAGE_READERS', '1') == '1'
+SPECIALIST_TRANSLATION_MODEL = os.environ.get('SUBSYNQ_SPECIALIST_TRANSLATION_MODEL') or (MODEL_NAME if STANDARD_PIPELINE else 'translategemma:12b')
 ALTERNATIVE_MODEL_NAME = os.environ.get('SUBSYNQ_ALTERNATIVE_MODEL') or model_manager.configured_name('alternative', '')
 
 
@@ -163,11 +163,11 @@ def cpu_threads_from(value):
     return count if 1 <= count <= 64 else None
 
 
-CPU_THREADS = cpu_threads_from(os.environ.get('SUBSYNQ_CPU_THREADS')) if DEV1_EXPERIMENT else None
+CPU_THREADS = cpu_threads_from(os.environ.get('SUBSYNQ_CPU_THREADS')) if STANDARD_PIPELINE else None
 # Optional larger Gemma models for rented NVIDIA servers ONLY: the home server never downloads them, and the
 # worker keeps asking for its usual names (the rented server answers with these). Empty = same models as at home.
 CLOUD_TRANSLATION_MODEL = os.environ.get('SUBSYNQ_CLOUD_TRANSLATION_MODEL', '').strip()
-CLOUD_REVIEW_MODEL = os.environ.get('SUBSYNQ_CLOUD_REVIEW_MODEL', '').strip()
+CLOUD_REVIEW_MODEL = (os.environ.get('SUBSYNQ_CLOUD_REVIEW_MODEL') or ('auto' if STANDARD_PIPELINE else '')).strip()
 CLOUD_LARGE_MODEL_MIN_VRAM_GIB = 22      # a 24 GB card; the rented server refuses to start on less
 CLOUD_HUGE_MODEL_MIN_VRAM_GIB = 30       # a 32 GB card, for models of 30B and up
 
@@ -176,9 +176,9 @@ def cloud_model_plan(mode, vram_gb=None):
     """(models the rented server pulls, {worker's name: server's name}, lowest VRAM in GiB or None)."""
     large = mode == 'cuda'
     auto = cloud_auto_models(vram_gb) if large else None
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         if mode != 'cuda':
-            raise RuntimeError('Dev.1 kräver moln-GPU; CPU-reserv är inte tillåten.')
+            raise RuntimeError('SubSynq kräver moln-GPU; CPU-reserv är inte tillåten.')
         review = (auto[1] if auto else REVIEW_MODEL_NAME) if CLOUD_REVIEW_MODEL.lower() == 'auto' \
             else CLOUD_REVIEW_MODEL or REVIEW_MODEL_NAME
         aliases = {local: review for local in (MODEL_NAME, REVIEW_MODEL_NAME) if local != review}
@@ -205,7 +205,7 @@ def cloud_model_plan(mode, vram_gb=None):
 
 def cloud_optional_models():
     names = [CANDIDATE_MODEL_NAME] if CANDIDATE_ENABLED else []
-    if DEV1_EXPERIMENT and ALTERNATIVE_MODEL_NAME and ALTERNATIVE_MODEL_NAME not in names:
+    if STANDARD_PIPELINE and ALTERNATIVE_MODEL_NAME and ALTERNATIVE_MODEL_NAME not in names:
         names.append(ALTERNATIVE_MODEL_NAME)
     return names
 
@@ -220,7 +220,7 @@ def shown_model_name(name):
     """The model a request really reaches: on a rented server the home names are aliases of its larger models (gemma3:12b runs as gemma3:27b),
     so reports and logs name what ran, not the alias (regression casesaid 12b while the server's VRAM showed 27b/26b)."""
     translation, review = active_gemma_models()
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         if name in (MODEL_NAME, REVIEW_MODEL_NAME):
             return review
         if name == SPECIALIST_TRANSLATION_MODEL:
@@ -229,7 +229,7 @@ def shown_model_name(name):
 
 
 def translation_model_name():
-    return SPECIALIST_TRANSLATION_MODEL if DEV1_EXPERIMENT else MODEL_NAME
+    return SPECIALIST_TRANSLATION_MODEL if STANDARD_PIPELINE else MODEL_NAME
 
 
 def cloud_min_vram_gib(models):
@@ -250,7 +250,7 @@ SOURCE_VOTE_ENABLED = os.environ.get('SUBSYNQ_SOURCE_VOTE', '1').strip().lower()
 WORD_EVIDENCE_ENABLED = os.environ.get('SUBSYNQ_WORD_EVIDENCE', '1').strip().lower() not in ('0', 'off', 'false', 'no')
 UNREAD_SPEECH_ENABLED = os.environ.get('SUBSYNQ_READ_UNREAD_SPEECH', '1').strip().lower() not in ('0', 'off', 'false', 'no')
 # ONE repair, nothing is reviewed again and no second attempt re-reviews the file (on, the default), or it is paused and the translation is written as it is (off).
-DEV1_LIGHT_REVIEW = True
+LIGHT_REVIEW = True
 ENGINE_SLOW_SHARE = .6
 
 
@@ -259,7 +259,7 @@ def translation_review_mode():
 
 
 def review_paused():
-    return DEV1_EXPERIMENT and translation_review_mode() == 'off'
+    return STANDARD_PIPELINE and translation_review_mode() == 'off'
 
 
 def paused_note():
@@ -404,14 +404,14 @@ SWEDISH_UNITS_RULE = ('Convert only physical measures, never counts of body part
 def output_rules(target_key):
     """Rules about the form of every translation: Latin letters only, and metric units in a Swedish text."""
     rules = LATIN_ONLY_RULE + (SWEDISH_MEANING_RULE + SWEDISH_UNITS_RULE if target_key == 'sv' else '')
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         from translation_review_prompt import REGISTER_RULE      # swearing and sensitive words keep their strength in a repair too
         rules += REGISTER_RULE
     return rules
 
 
 def translation_context_metadata(row, target_key):
-    if not DEV1_EXPERIMENT:
+    if not STANDARD_PIPELINE:
         return {}
     result = {'source_unclear':True} if row.get('source_unclear') else {}
     notes = target_grammar_notes(row.get(target_key,'')) if target_key == 'sv' else None
@@ -421,7 +421,7 @@ def translation_context_metadata(row, target_key):
 
 
 def translation_uncertainty_rule():
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         from translation_review_prompt import UNCERTAIN_SOURCE_RULE
         return ' ' + UNCERTAIN_SOURCE_RULE
     return ''
@@ -503,7 +503,7 @@ class JobCancelled(RuntimeError):
 
 
 def require_active_model(*, model_id=None, name=None):
-    if not DEV1_EXPERIMENT:
+    if not STANDARD_PIPELINE:
         return
     from model_pause import require, ModelPaused
     try:
@@ -654,7 +654,7 @@ def claim_job(only_deletes=False):
         db.row_factory = sqlite3.Row
         db.execute('BEGIN IMMEDIATE')
         waiting_modes = []
-        if DEV1_EXPERIMENT and not only_deletes:
+        if STANDARD_PIPELINE and not only_deletes:
             from job_execution import read_mode
             default_mode = read_mode(db)
             session = cloud_session.read_state(db)
@@ -698,15 +698,15 @@ def claim_job(only_deletes=False):
         if changed.rowcount != 1:
             return None
         job = dict(row)
-        if DEV1_EXPERIMENT:
+        if STANDARD_PIPELINE:
             job['_claimed_at'] = stamp()
-        if DEV1_EXPERIMENT and claimed_status == 'transcribing' and cpu_recovery.marked(db, job['id']):
+        if STANDARD_PIPELINE and claimed_status == 'transcribing' and cpu_recovery.marked(db, job['id']):
             job['execution_mode'] = 'cpu'
         return job
 
 
 def check_cancelled(job_id):
-    if DEV1_EXPERIMENT and getattr(MODEL_JOB, "model_pause_error", None):
+    if STANDARD_PIPELINE and getattr(MODEL_JOB, "model_pause_error", None):
         raise JobCancelled(MODEL_JOB.model_pause_error)
     if job_id == cloud_session.JOB_ID:
         if cloud_session.pending(DATABASE) == 'stop':
@@ -721,14 +721,14 @@ def check_cancelled(job_id):
 def recover_interrupted_jobs():
     with sqlite3.connect(DATABASE, timeout=10) as db:
         db.execute('BEGIN IMMEDIATE')
-        if DEV1_EXPERIMENT:
+        if STANDARD_PIPELINE:
             interrupted = {row[0] for row in db.execute(
                 "SELECT id FROM subtitle_jobs WHERE status IN ('cancel_requested','transcribing','translating','verifying','writing')")}
         db.execute("""UPDATE subtitle_jobs
                       SET status='cancelled', progress=0,
                           message='Avbruten av användaren · ingen undertext skapades', updated_at=?
                       WHERE status='cancel_requested'""", (stamp(),))
-        if DEV1_EXPERIMENT:
+        if STANDARD_PIPELINE:
             cpu_recovery.recover(db, stamp())
         db.execute("""UPDATE subtitle_jobs
                       SET status='queued', progress=0,
@@ -744,7 +744,7 @@ def recover_interrupted_jobs():
                       WHERE status='restarting'""", (stamp(),))
 
 
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         performance.reconcile(CONFIG, DATABASE, interrupted)
 
 
@@ -766,14 +766,14 @@ def hardware_preference():
         raise RuntimeError('Hårdvaruvalet kunde inte läsas; inget jobb startas.') from error
 
 
-def require_dev1_device(device):
+def require_standard_device(device):
     if device not in ('cpu', native_whisper.DEVICE_ID) and (not isinstance(device, str) or not device.startswith('cloud-')
                             or is_cloud_cpu(device)):
-        raise RuntimeError('Dev.1 kräver lokal CPU, lokal NVIDIA CUDA eller manuellt startad moln-GPU.')
+        raise RuntimeError('SubSynq kräver lokal CPU, lokal NVIDIA CUDA eller manuellt startad moln-GPU.')
 
 
 def job_hardware_preference(preference, job=None):
-    if not DEV1_EXPERIMENT:
+    if not STANDARD_PIPELINE:
         return preference
     from job_execution import load, validate
     mode = validate((job or {}).get('execution_mode') or load(DATABASE))
@@ -781,7 +781,7 @@ def job_hardware_preference(preference, job=None):
         return 'cpu'
     if mode == 'local-gpu':
         if not NATIVE_CUDA_ENABLED:
-            raise RuntimeError('Ingen lokal GPU med stöd för Dev.1 är ansluten. Välj CPU eller automatiskt.')
+            raise RuntimeError('Ingen lokal GPU med stöd för SubSynq är ansluten. Välj CPU eller automatiskt.')
         return native_whisper.DEVICE_ID
     session = cloud_session.load(DATABASE)
     if session.get('state') == 'ready' and not session.get('stop_requested'):
@@ -799,9 +799,9 @@ def job_hardware_preference(preference, job=None):
 
 def defer_primary_model(use_gpu):
     # inventory. On a miss scan_full_language_map constructs its own reader.
-    return (DEV1_EXPERIMENT and DEV1_LANGUAGE_READERS
+    return (STANDARD_PIPELINE and LANGUAGE_READERS
             and (not use_gpu or NATIVE_CUDA_ENABLED)
-            and os.getenv('SUBSYNQ_DEV_DEFER_PRIMARY') == '1')
+            and os.getenv('SUBSYNQ_DEFER_PRIMARY') == '1')
 
 
 def start_measurement(job, preference, use_gpu):
@@ -817,15 +817,15 @@ def start_measurement(job, preference, use_gpu):
             check_cancelled(job['id'])
             raise RuntimeError('CPU-jobbet är inte längre aktivt.')
     MODEL_JOB.attempt = number
-    MODEL_JOB.speed_tracker = (dev_speed.SpeedTracker(exclude_cold=True, shared_engine=device != 'cpu' or LLM_PARALLEL > 1)
-                               if dev_speed.mode() != '0' else None)
-    performance.begin(CONFIG, DATABASE, job, number, '0.8.545', device)
+    MODEL_JOB.speed_tracker = (inference_speed.SpeedTracker(exclude_cold=True, shared_engine=device != 'cpu' or LLM_PARALLEL > 1)
+                               if inference_speed.mode() != '0' else None)
+    performance.begin(CONFIG, DATABASE, job, number, '0.8.546', device)
 
 
 def select_job_hardware(job, preference):
     """An explicit CPU/cloud choice must never select the local GPU."""
-    if DEV1_EXPERIMENT and preference != 'auto':
-        require_dev1_device(preference)
+    if STANDARD_PIPELINE and preference != 'auto':
+        require_standard_device(preference)
     if preference == 'cpu' or preference.startswith('cloud-'):
         return None, False
     if NATIVE_CUDA_ENABLED:
@@ -890,7 +890,7 @@ TAIL_WORD_ENABLED = os.environ.get('SUBSYNQ_TAIL_WORD', '1').strip().lower() not
 # A line the final review names again after the repair has looked at it and left it as it was gets one more wording from a translation model
 # (TranslateGemma, role 'candidate' in models.json), which goes through the same review as any repair. A missing model gives no candidate, never a
 # failed job. SUBSYNQ_CANDIDATE_TRANSLATION=0 turns the step off.
-CANDIDATE_ENABLED = os.environ.get('SUBSYNQ_CANDIDATE_TRANSLATION', '1').strip().lower() not in ('0', 'off', 'false', 'nej')
+CANDIDATE_ENABLED = os.environ.get('SUBSYNQ_CANDIDATE_TRANSLATION', '0' if STANDARD_PIPELINE else '1').strip().lower() not in ('0', 'off', 'false', 'nej')
 CANDIDATE_MODEL_NAME = os.environ.get('SUBSYNQ_CANDIDATE_MODEL') or model_manager.configured_name('candidate', 'translategemma:12b')
 CANDIDATE_LANGUAGES = {'en': 'English', 'de': 'German', 'fr': 'French', 'es': 'Spanish', 'it': 'Italian', 'pt': 'Portuguese', 'nl': 'Dutch', 'da': 'Danish',
                        'no': 'Norwegian', 'nb': 'Norwegian', 'fi': 'Finnish', 'pl': 'Polish', 'cs': 'Czech', 'ru': 'Russian', 'uk': 'Ukrainian',
@@ -1329,9 +1329,9 @@ class RemoteCloudWhisperModel:
 
 
     def transcribe(self, audio_path, **options):
-        if DEV1_EXPERIMENT and DEV1_LANGUAGE_READERS:
+        if STANDARD_PIPELINE and LANGUAGE_READERS:
             self.ensure_runtime()
-            from dev1_readers import READERS
+            from language_readers import READERS
             special = next((r for r in READERS.values() if r['name'] == self.whisper_model and r.get('cloud_reader')), None)
             if special:
                 import cloud_runtime
@@ -1362,7 +1362,7 @@ class RemoteCloudWhisperModel:
             raise RuntimeError(f'{self.label} lämnade ett ogiltigt svar.') from error
         if result.get('status') != 'ok':
             raise RuntimeError(f'{self.label} lämnade ett ogiltigt svar.')
-        if DEV1_EXPERIMENT and DEV1_LANGUAGE_READERS and result.get('device') != 'cuda':
+        if STANDARD_PIPELINE and LANGUAGE_READERS and result.get('device') != 'cuda':
             raise RuntimeError('Molnets Whisper svarade utan verifierad CUDA-enhet.')
         segments = []
         for item in result.get('segments', []):
@@ -1794,7 +1794,7 @@ def rent_cloud_chain(job, provider, mode):
             whisper_constraints=sources['constraints-worker.txt'],
             model_aliases=aliases or None, min_vram_gib=min_vram,
             optional_models=cloud_optional_models(),
-            specialist_runtime=DEV1_EXPERIMENT and DEV1_LANGUAGE_READERS)
+            specialist_runtime=STANDARD_PIPELINE and LANGUAGE_READERS)
         return script, models
     # Stock is thin (Runpod often shows `Low` for every cheap card) and offers disappear between
     # listing and ordering, so try the cheapest few in turn. A refused order creates nothing and
@@ -2089,7 +2089,7 @@ def cloud_server_is_ready(base_url, context):
         with urllib.request.urlopen(f'{base_url}/health', timeout=10) as response:
             health = json.load(response)
         ready = isinstance(health, dict) and health.get('status') == 'ready'
-        if ready and DEV1_EXPERIMENT and DEV1_LANGUAGE_READERS:
+        if ready and STANDARD_PIPELINE and LANGUAGE_READERS:
             import cloud_runtime
             with urllib.request.urlopen(f'{base_url}/runtime', timeout=10) as response:
                 runtime = json.load(response)
@@ -2143,7 +2143,7 @@ def acquire_cloud_chain(job, provider, mode):
     """The server kept from the previous job when it still fits (same provider, mode and card, still ready,
     models already installed), otherwise a new rental. Same return value as rent_cloud_chain."""
     global _KEPT_CLOUD, _SESSION_IN_USE
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         session = cloud_session.load(DATABASE)
         kept = _KEPT_CLOUD
         if (session.get('state') != 'ready' or session.get('stop_requested') or not kept
@@ -2172,7 +2172,7 @@ def acquire_cloud_chain(job, provider, mode):
             _SESSION_IN_USE = False
             save_cloud_session({'state': 'off', 'message': 'Molnsessionens server passade inte jobbets hårdvaruval eller svarade inte; '
                                                                     'starta en ny molnsession manuellt.'})
-        if DEV1_EXPERIMENT:
+        if STANDARD_PIPELINE:
             raise RuntimeError('Molnservern svarade inte eller passade inte jobbet. Ingen ny server hyrs; ingen lokal CPU-reserv används.')
     return rent_cloud_chain(job, provider, mode)
 
@@ -2205,7 +2205,7 @@ def finish_cloud_chain(job, provider, mode, instance_id, base_url, tls_context, 
     session, _SESSION_IN_USE = _SESSION_IN_USE, False
     if session:
         if (reusable and unload_cloud_models(base_url, tls_context, getattr(MODEL_JOB, 'cloud_models', None))
-                and (not DEV1_EXPERIMENT or cloud_server_is_ready(base_url, tls_context))):
+                and (not STANDARD_PIPELINE or cloud_server_is_ready(base_url, tls_context))):
             _KEPT_CLOUD = {'provider': provider, 'mode': mode, 'gpu': cloud_wanted_gpu(provider, mode), 'instance_id': instance_id,
                            'base_url': base_url, 'tls_context': tls_context, 'cloud_models': getattr(MODEL_JOB, 'cloud_models', None),
                            'since': time.monotonic(), 'session': True}
@@ -2268,7 +2268,7 @@ def expire_kept_cloud_server():
 
 
 def save_cloud_session(state):
-    return cloud_session.save(DATABASE, state, reset_cloud_default=DEV1_EXPERIMENT)
+    return cloud_session.save(DATABASE, state, reset_cloud_default=STANDARD_PIPELINE)
 
 
 def reset_cloud_session_after_restart():
@@ -2276,7 +2276,7 @@ def reset_cloud_session_after_restart():
     cleanup_orphaned_cloud_instances has destroyed the server); a Start pressed before the restart is dropped too."""
     if cloud_session.load(DATABASE).get('state') in cloud_session.ACTIVE:
         save_cloud_session({'state': 'off', 'message': 'Arbetaren startades om; molnsessionens server stängdes. Tryck Start för en ny.'})
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         from job_execution import restore_local_default
         with sqlite3.connect(DATABASE, timeout=5) as db:
             db.execute('BEGIN IMMEDIATE')
@@ -2474,7 +2474,7 @@ def _run_cloud_session():
             save_cloud_session({'state': 'failed', 'message': 'Välj Vast eller Runpod i kostnadsplanen under Moln-GPU och tryck Start igen.'})
             return
         preference = f'cloud-{provider}'
-        if not DEV1_EXPERIMENT:
+        if not STANDARD_PIPELINE:
             import job_execution
             with sqlite3.connect(DATABASE, timeout=5) as db:
                 job_execution.save_preference(db, preference)
@@ -2587,7 +2587,7 @@ def set_hardware(running, error=None, device='cpu', health=None, fallback_reason
                           else 'Whisper large-v3 · CPU int8' if running
                           else f'Whisper large-v3 · CPU-worker redo · {idle_gpu_status}'),
         })
-        if DEV1_EXPERIMENT:
+        if STANDARD_PIPELINE:
             data['recommended'] = native_whisper.DEVICE_ID if NATIVE_CUDA_ENABLED and gpu_ready else 'cpu'
             data['available'] = [dict(item, available=True, verified=True, backend='CPU')
                                  if item.get('id') == 'cpu' else item for item in data.get('available', [])]
@@ -2664,13 +2664,13 @@ def select_audio_track(job, media, model, total, folder):
     a single dialogue track is never listened to. Without any usable probe the pipeline keeps reading the
     first track, as it always did."""
     previous = job.get('audio_choice')
-    if previous and not DEV1_EXPERIMENT:
+    if previous and not STANDARD_PIPELINE:
         return previous
     tracks = probe_media(media).get('audio', [])
     if not tracks:
         return None
-    if DEV1_EXPERIMENT:
-        from dev1_readers import choose_full_audio_track
+    if STANDARD_PIPELINE:
+        from language_readers import choose_full_audio_track
         manual = job.get('audio_track')
         if 'audio_track' not in job and previous and previous.get('method') == 'manual':
             manual = previous['index']
@@ -2853,7 +2853,7 @@ def transcribe(job, media, model, device='cpu', *, focus_intervals=None):
         if models.active is not None:
             with performance.stage('load', 'large-v3', 'reloads'):
                 models.active.model.load_model()
-        deferred = model is None and DEV1_EXPERIMENT and DEV1_LANGUAGE_READERS and focus_intervals is None
+        deferred = model is None and STANDARD_PIPELINE and LANGUAGE_READERS and focus_intervals is None
         rows = _transcribe(job, media, None if deferred else models.wrap(model), device,
                            focus_intervals=focus_intervals, models=models)
     except BaseException:
@@ -3063,19 +3063,19 @@ def read_cues_with_plan(job, media, merged, models, total):
 @performance.timed('language_map')
 def scan_full_language_map(job, media, models, device, total, folder, *, inventory_only=False):
     require_active_model(model_id='whisper-large-v3')
-    inventory_only = inventory_only or DEV1_EXPERIMENT
+    inventory_only = inventory_only or STANDARD_PIPELINE
     import language_map
     from selected_audio import TIMELINE_PROFILE, pcm_timeline
     from full_track_whisper import capture_segment_languages, aligned_prompt_history, FULL_TRACK_OPTIONS, DECODER_PROFILE, language_interval
     from language_inventory import METHOD as INVENTORY_METHOD
-    require_dev1_device(device)
+    require_standard_device(device)
     local = device in ('cpu', native_whisper.DEVICE_ID)
     if (local and models.remote is not None) or (not local and models.remote is None):
         raise RuntimeError('Helfilskartans ASR-anslutning stämmer inte med valt CPU-/moln-GPU-läge.')
     fingerprint = {'media_path': str(media), 'size_bytes': media.stat().st_size,
                    'mtime_ns': media.stat().st_mtime_ns, 'audio_track': (job.get('audio_choice') or {}).get('index'),
                    'duration_seconds': total}
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         fingerprint['pause_map_profile'] = 'whole-track-then-silero-v1'
     previous = job.get('language_map') or {}
     if (previous.get('status') == 'complete' and previous.get('source') == fingerprint
@@ -3085,7 +3085,7 @@ def scan_full_language_map(job, media, models, device, total, folder, *, invento
             and (previous.get('audio_timeline') or {}).get('profile') == TIMELINE_PROFILE):
         performance.add('map_hits')
         return previous
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         from language_unit_cache import find_saved_inventory
         saved = find_saved_inventory(LANGUAGE_MAP_DIR, fingerprint, method=INVENTORY_METHOD if inventory_only else language_map.METHOD,
                                      device=device, decoder_profile=DECODER_PROFILE, timeline_profile=TIMELINE_PROFILE)
@@ -3190,7 +3190,7 @@ def scan_full_language_map(job, media, models, device, total, folder, *, invento
                       if 'native_decoder_options' in payload else {})}
         payload['stage_seconds'] = {'audio_preparation': round(preparation_seconds, 2),
                                     'whole_track_read': round(time.monotonic()-whisper_started, 2)}
-        if DEV1_EXPERIMENT:
+        if STANDARD_PIPELINE:
             payload['status'] = 'awaiting_vad'
             save()
             vad_started = time.monotonic()
@@ -3221,7 +3221,7 @@ def scan_full_language_map(job, media, models, device, total, folder, *, invento
 
 def _transcribe(job, media, model, device='cpu', *, focus_intervals=None, models):
     total = duration(media)
-    if DEV1_EXPERIMENT and DEV1_LANGUAGE_READERS and focus_intervals is None:
+    if STANDARD_PIPELINE and LANGUAGE_READERS and focus_intervals is None:
         return transcribe_language_regions(job, media, model, models, device, total)
     nb_profile = []                 # NB-Whisper's reading of Norwegian speech (an optional extra reader)
     original_filename_hint = filename_language_hint(media.name)
@@ -3331,7 +3331,7 @@ def _transcribe(job, media, model, device='cpu', *, focus_intervals=None, models
 
     with tempfile.TemporaryDirectory(prefix='subsynq-asr-') as folder:
         select_audio_track(job, media, model, total, folder)
-        if DEV1_EXPERIMENT and focus_intervals is None:
+        if STANDARD_PIPELINE and focus_intervals is None:
             scan_full_language_map(job, media, models, device, total, folder)
         policy = probe_filename_language(job, media, model, total, folder, models=models)
         job['language_policy'] = policy
@@ -4201,7 +4201,7 @@ def _transcribe(job, media, model, device='cpu', *, focus_intervals=None, models
 
 
 def check_language_pack(region, device):
-    if not DEV1_EXPERIMENT:
+    if not STANDARD_PIPELINE:
         return
     import language_packs
     reader = region.get('reader') or {}
@@ -4211,15 +4211,15 @@ def check_language_pack(region, device):
 
 
 def read_language_region(job, media, models, device, region, clip, *, pcm_source=None):
-    require_dev1_device(device)
+    require_standard_device(device)
     check_language_pack(region, device)
     performance.window(region, job.get('audio_track'))
     reader = region['reader']
     require_active_model(name=reader['name'])
-    from dev1_readers import validate_reader
+    from language_readers import validate_reader
     validate_reader(region)
     if pcm_source is not None:
-        from dev1_region_routing import pcm_clip
+        from region_routing import pcm_clip
         a,b=pcm_clip(pcm_source,clip,region['start'],region['end'])
         if abs(a-region['start'])>1e-8 or abs(b-region['end'])>1e-8:
             raise ValueError('Specialistens klippgräns ligger inte på ljudets sampletidslinje.')
@@ -4257,11 +4257,11 @@ def read_language_region(job, media, models, device, region, clip, *, pcm_source
         if result.get('device') != expected or result.get('reader') != reader['id']:
             raise RuntimeError('Specialistens modell eller hårdvara stämmer inte med läsarplanen.')
     elif reader['kind'] == 'sensevoice':
-        from dev1_chinese import read
+        from chinese_reader import read
         with performance.service_window(reader['name'], region):
             return read(sys.modules[__name__],job,models,device,region,clip)
     elif reader['kind'] == 'generalist':
-        from dev1_generalist import read as generalist_read
+        from generalist_reader import read as generalist_read
         return generalist_read(sys.modules[__name__], job, media, models, device, region, clip, pcm_source)
     elif reader['kind'] == 'ctc':
         with performance.service_window(reader['name'], region):
@@ -4388,7 +4388,7 @@ def qwen_forced_align(clip, text, device, language='ja'):
 
 
 def collect_language_boundary_probes(job, media, models, device, total, folder, record):
-    from dev1_readers import boundary_windows, boundary_evidence, boundary_comparison
+    from language_readers import boundary_windows, boundary_evidence, boundary_comparison
     if device != 'cpu':
         raise RuntimeError('Gränsinsamlingen är ett uttryckligt CPU-prov; ingen CPU-reserv i molnjobb.')
     probes = record['boundary_probes'] = []
@@ -4482,8 +4482,8 @@ def resolve_language_routing(job, media, models, device, total, folder, mapped):
 
 
 def _transcribe_language_regions(job, media, model, models, device, total, *, collect_unresolved=False):
-    from dev1_readers import plan, timed_rows, reading_windows, IncompleteLanguageEvidence
-    require_dev1_device(device)
+    from language_readers import plan, timed_rows, reading_windows, IncompleteLanguageEvidence
+    require_standard_device(device)
     if collect_unresolved and device != 'cpu':
         raise RuntimeError('Insamling av ofullständigt språkunderlag är tills vidare ett uttryckligt CPU-prov.')
     rows, readings, pending = [], [], []
@@ -4494,7 +4494,7 @@ def _transcribe_language_regions(job, media, model, models, device, total, *, co
         total = mapped['duration_seconds']
         from language_inventory import METHOD as INVENTORY_METHOD
         if mapped.get('method') == INVENTORY_METHOD:
-            from dev1_inventory import read_inventory
+            from speech_inventory import read_inventory
             try:
                 return read_inventory(sys.modules[__name__], job, media, models, device, mapped, folder)
             except ValueError as error:
@@ -4648,7 +4648,7 @@ def record_speed(tracker, event, request, result, job_id, legacy_slow, record):
             identity = None
         decision = tracker.observe(request, result, job_id=job_id, attempt=MODEL_JOB.attempt, revision=identity,
                                    device=MODEL_JOB.device, legacy_slow=legacy_slow,
-                                   computed=dev_speed.measured_prompt(result))
+                                   computed=inference_speed.measured_prompt(result))
         record['speed_check'] = decision.as_record()
         performance.add('speed_' + decision.outcome)
         if (identity and decision.applies and decision.sample.usable and decision.sample.basis == 'computed'
@@ -4732,8 +4732,8 @@ _CALL_CACHE = {}
 _CALL_CACHE_LOCK = threading.Lock()
 
 
-def cpu_context_request(request, *, target, dev, device, job_id, cloud):
-    if (target not in (8192, 12288) or not dev or device != 'cpu' or cloud
+def cpu_context_request(request, *, target, pipeline, device, job_id, cloud):
+    if (target not in (8192, 12288) or not pipeline or device != 'cpu' or cloud
             or type(job_id) is not int or job_id <= 0 or request.get('model') != 'gemma4:12b'
             or request.get('keep_alive') in (0, '0', '0s')):
         return request
@@ -4745,7 +4745,7 @@ def cpu_context_request(request, *, target, dev, device, job_id, cloud):
 
 
 def call_cache_key(request):
-    if not DEV1_EXPERIMENT or getattr(MODEL_JOB, 'job_id', None) is None or request.get('keep_alive') == 0:
+    if not STANDARD_PIPELINE or getattr(MODEL_JOB, 'job_id', None) is None or request.get('keep_alive') == 0:
         return None
     options = request.get('options') or {}
     if options.get('temperature') != 0 or 'seed' not in options:
@@ -4763,17 +4763,17 @@ def call_ollama(request):
     original = request
     job_id = getattr(MODEL_JOB, 'job_id', None)
     if CPU_GEMMA_CTX:
-        request = cpu_context_request(original, target=CPU_GEMMA_CTX, dev=DEV1_EXPERIMENT,
+        request = cpu_context_request(original, target=CPU_GEMMA_CTX, pipeline=STANDARD_PIPELINE,
                                       job_id=job_id, device=getattr(MODEL_JOB, 'device', None),
                                       cloud=bool(cloud_base_url()))
     if (FINAL_CONTEXT and not CPU_GEMMA_CTX
             and getattr(MODEL_JOB, 'phase', None) in ('final_review', 'english_final_review')):
         # Use the same eligibility checks as the existing isolated CPU trial.
-        request = cpu_context_request(original, target=8192, dev=DEV1_EXPERIMENT,
+        request = cpu_context_request(original, target=8192, pipeline=STANDARD_PIPELINE,
                                       job_id=job_id, device=getattr(MODEL_JOB, 'device', None),
                                       cloud=bool(cloud_base_url()))
     if BATCH_TRIAL != '0':
-        request = dev_speed.batch_trial(request, dev=DEV1_EXPERIMENT, job_id=job_id,
+        request = inference_speed.batch_trial(request, pipeline=STANDARD_PIPELINE, job_id=job_id,
                                         device=getattr(MODEL_JOB,'device',None),
                                         cloud=bool(cloud_base_url()), value=BATCH_TRIAL)
     key = call_cache_key(request)
@@ -4806,9 +4806,9 @@ def call_ollama(request):
 def send_ollama(request):
     if request.get('keep_alive') != 0:
         require_active_model(name=request.get('model', MODEL_NAME))
-    if DEV1_EXPERIMENT and request.get('keep_alive') != 0:
+    if STANDARD_PIPELINE and request.get('keep_alive') != 0:
         device = getattr(MODEL_JOB, 'device', None) or ''
-        require_dev1_device(device)
+        require_standard_device(device)
         if device == 'cpu' and cloud_base_url():
             raise RuntimeError('CPU-jobbet har en molnanslutning; lokal modellinferens krävs.')
     if 'think' not in request and request.get('keep_alive') != 0:
@@ -4933,13 +4933,13 @@ def prompt_media_name(media_name):
 
 def source_audit_language_context(job, rows):
     """Language evidence for the exact current text/times, never word approval."""
-    if DEV1_EXPERIMENT:
-        from dev1_readers import reader_for
+    if STANDARD_PIPELINE:
+        from language_readers import reader_for
         local = {str(row['id']): row['source_language'] for row in rows
                  if row.get('source_reader') is not None and (
                      reader_for(row.get('source_language'), row.get('source_reader')) is not None
                      or (row.get('source_reader') == 'whisper-large-v2' and row.get('word_evidence')
-                         and dev1_word_check.MODE == 'apply'))
+                         and word_check.MODE == 'apply'))
                  and row.get('asr_source_sha256') == hashlib.sha256(row['source'].encode()).hexdigest()}
         return ({'base_language': None, 'verified_local_languages': local,
                  'source_words_approved': False, 'kind': 'specialist_routing'} if local else None)
@@ -5073,7 +5073,7 @@ _HINT_SCRIPTS = {'ta': 'Tamil', 'ko': 'Hangul'}
 def credible_language_mismatch(rows, hinted_language, acoustic_language):
     """May a source reviewer's `language_mismatch` verdict stop the job?
 
-    regression case(dev 0.8.246): a perfectly good German transcript was rejected because the reviewer set
+    regression case(pipeline 0.8.246): a perfectly good German transcript was rejected because the reviewer set
     language_mismatch to true while its own reason said the text was German and consistent with the file name.
     When speech recognition itself heard the file name's language (the probe windows detected it: status
     'confirmed'), a text reader's contrary guess is not evidence. Only a script that cannot belong to that
@@ -5172,7 +5172,7 @@ def source_unclear_reason(job, row_id, *, source=None):
     if source and any(check.get('id') == row_id and check.get('before') == source and check.get('unclear')
                       for check in job.get('cue_tail_checks') or []):
         return 'Läsarna är oense om ett kort ord vid replikens slut. Det sparade ordet behöver kontrolleras mot ljudet.'
-    if DEV1_EXPERIMENT and source is not None and any(
+    if STANDARD_PIPELINE and source is not None and any(
         reading.get('id') == row_id and reading.get('current') == source
         and (reading.get('vote') or {}).get('negation_conflict')
         for reading in [*(record.get('readings') or []), *(job.get('reread_rows') or [])]
@@ -5204,8 +5204,8 @@ def assess_source_with_reread(job, rows, media_name='', **options):
         return []
     job.pop('source_review_paused', None)
     tail_disputes = {}
-    if DEV1_EXPERIMENT:
-        from dev1_cue_tails import verify
+    if STANDARD_PIPELINE:
+        from cue_tails import verify
         job['cue_tail_checks'] = verify(sys.modules[__name__], job, rows, getattr(MODEL_JOB, 'device', None))
         tail_disputes = {check['id']: check['before'] for check in job['cue_tail_checks'] if check.get('unclear')}
         if any(check.get('after') for check in job['cue_tail_checks']):
@@ -5222,12 +5222,12 @@ def assess_source_with_reread(job, rows, media_name='', **options):
         flagged.extend(error.ids)
         first_reason = str(error)
     flagged = sorted(set(flagged))
-    extra_words = DEV1_EXPERIMENT and dev1_word_check.pending(job)
+    extra_words = STANDARD_PIPELINE and word_check.pending(job)
     if not flagged and not extra_words:
         return []
     update_job(job['id'], 'verifying', 60, ('Kontrollerar ordval mot originalljudet' if not flagged else
                f'Källkontrollen tvivlar på {len(flagged)} repliker - läser om originalljudet'),
-               model=('Omläsning med vald språkspecialist' if DEV1_EXPERIMENT else
+               model=('Omläsning med vald språkspecialist' if STANDARD_PIPELINE else
                       'Omläsning med Whisper large-v3, large-v2 och Qwen3-ASR'))
     changed = reread_flagged_rows(job, rows, flagged)
     if extra_words and not flagged and not changed:
@@ -5264,17 +5264,17 @@ def assess_source_with_reread(job, rows, media_name='', **options):
         job['unsettled_readings'] = [item for item in job.get('unsettled_readings') or [] if item['id'] not in settled]
     job['source_reread']['settled_one_word_readings'] = sorted(settled)
     specialist_unclear = set()
-    if DEV1_EXPERIMENT:
-        from dev1_reread import unresolved_specialist_rows
+    if STANDARD_PIPELINE:
+        from specialist_reread import unresolved_specialist_rows
         specialist_unclear = unresolved_specialist_rows(rows, job['source_reread']['readings'], flagged)
     still = sorted(set(still) | {item['id'] for item in conflicts} | choice_unclear | specialist_unclear)
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         agreed = rows_confirmed_by_three_readers(rows, job['source_reread']['readings'])
         job['source_reread']['confirmed_by_three_readers'] = sorted(agreed & set(still))
         still = sorted(set(still) - agreed)
         still = sorted(set(still) | {row['id'] for row in rows
                                      if row['source'] == tail_disputes.get(row['id']) and row['id'] not in agreed})
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         job['source_reread']['withdrawn_text_findings'] = sorted(set(flagged) - set(still))
         job['source_reread']['unresolved_specialist_findings'] = sorted(specialist_unclear)
     job['source_reread']['source_choice_findings'] = choice_findings
@@ -5290,7 +5290,7 @@ def assess_source_with_reread(job, rows, media_name='', **options):
     if late and REREAD_ENABLED and SECOND_REREAD_ENABLED:
         first_records = list(job['source_reread']['readings'])
         update_job(job['id'], 'verifying', 60, f'Källkontrollen tvivlar på {len(late)} repliker till - läser om originalljudet',
-                   model=('Omläsning med vald språkspecialist' if DEV1_EXPERIMENT else
+                   model=('Omläsning med vald språkspecialist' if STANDARD_PIPELINE else
                       'Omläsning med Whisper large-v3, large-v2 och Qwen3-ASR'))
         late_changed = reread_flagged_rows(job, rows, late)
         job['reread_rows'] = first_records + list(job.get('reread_rows') or [])
@@ -5447,7 +5447,7 @@ def run_parallel(tasks, workers):
         for key, value in state.items():
             setattr(MODEL_JOB, key, value)
         if state.get('speed_tracker'):
-            MODEL_JOB.speed_tracker = dev_speed.SpeedTracker(exclude_cold=True, shared_engine=True)
+            MODEL_JOB.speed_tracker = inference_speed.SpeedTracker(exclude_cold=True, shared_engine=True)
         return task()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(run, task) for task in tasks]
@@ -5466,7 +5466,7 @@ def contiguous_parts(rows, parts, *, unit=1, overlap=0):
 
 
 def review_packet(packet):
-    compact = DEV1_EXPERIMENT and os.getenv('SUBSYNQ_DEV_COMPACT_REVIEW') == '1'
+    compact = STANDARD_PIPELINE and os.getenv('SUBSYNQ_COMPACT_REVIEW') == '1'
     return json.dumps(packet, ensure_ascii=False, separators=(',', ':') if compact else None)
 
 
@@ -5673,7 +5673,7 @@ def assess_translation_quality(rows, *, audit=None, target_key='sv', target_lang
     swedish_label = SWEDISH_LANGUAGE_LABEL[target_key]
     if FOCUSED_REVIEW:
         from translation_review_prompt import audit_system
-        request['system'] = audit_system(target_key, target_language, dev1=DEV1_EXPERIMENT)
+        request['system'] = audit_system(target_key, target_language, standard=STANDARD_PIPELINE)
         request['system'] += (
             ' First return comparisons for EVERY id, in order, before flags. '
             'In source_meaning and target_meaning briefly describe the actual meaning of each '
@@ -5682,7 +5682,7 @@ def assess_translation_quality(rows, *, audit=None, target_key='sv', target_lang
             'when the target does not express it. Then set meaning_preserved. '
             'If meaning_preserved is false, provide a concrete flag with exact quotes for that id. '
             'A missing repetition is a lost meaning even when the main action remains.')
-    check_swedish = DEV1_EXPERIMENT and target_key == 'sv' and dev1_word_check.SV_REVIEW
+    check_swedish = STANDARD_PIPELINE and target_key == 'sv' and word_check.SV_REVIEW
     if check_swedish:
         from translation_review_prompt import SWEDISH_AGREEMENT
         request['system'] += SWEDISH_AGREEMENT
@@ -5764,7 +5764,7 @@ def assess_translation_quality(rows, *, audit=None, target_key='sv', target_lang
                     'meaning_preserved': {'type': 'boolean'},
                 }, 'required': ['id', 'source_meaning', 'target_meaning', 'meaning_preserved'],
                 'additionalProperties': False}}
-            if DEV1_EXPERIMENT:
+            if STANDARD_PIPELINE:
                 comparisons_schema['items']['properties']['scope_preserved'] = {'type':'boolean'}
                 comparisons_schema['items']['required'].append('scope_preserved')
                 if check_swedish:
@@ -5794,7 +5794,7 @@ def assess_translation_quality(rows, *, audit=None, target_key='sv', target_lang
             for row in sample
         ]}, ensure_ascii=False)
         surrounding = []
-        if DEV1_EXPERIMENT:
+        if STANDARD_PIPELINE:
             # outside their editable ids. Neighbors are data, never new targets.
             positions = {i for i, row in enumerate(rows) if row['id'] in sample_ids}
             neighbors = sorted({j for i in positions for j in (i-1,i+1)
@@ -5837,7 +5837,7 @@ def assess_translation_quality(rows, *, audit=None, target_key='sv', target_lang
                 verdict = json.loads(call_ollama(review_request)['response'])
                 flags = validate_translation_flags(verdict, sample, target_key)
                 if FOCUSED_REVIEW:
-                    validate_translation_comparisons(verdict, sample, flags, require_scope=DEV1_EXPERIMENT)
+                    validate_translation_comparisons(verdict, sample, flags, require_scope=STANDARD_PIPELINE)
                 break
             except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
                 rejection = str(error)[:240]
@@ -5857,7 +5857,7 @@ def assess_translation_quality(rows, *, audit=None, target_key='sv', target_lang
                         break
                     message = (f'Den {swedish_label} slutkontrollen gav inget giltigt svar '
                                'med belägg från rätt textrad.')
-                    if DEV1_EXPERIMENT:
+                    if STANDARD_PIPELINE:
                         raise TranslationReviewResponseError(message, sample_ids) from error
                     raise RuntimeError(message) from error
         if split_block:
@@ -5894,10 +5894,10 @@ def assess_translation_quality(rows, *, audit=None, target_key='sv', target_lang
             performance.review(sample)
             audit.append({'ids': [row['id'] for row in sample], 'bad_ids': bad_ids,
                           'flags': flags,
-                          **({'surrounding_context': surrounding} if DEV1_EXPERIMENT else {}),
+                          **({'surrounding_context': surrounding} if STANDARD_PIPELINE else {}),
                           'reviewed_rows': [{**{key: row.get(key) for key in
                               ('id','source','start','end',target_key,'source_reader','source_language','asr_source_sha256')},
-                              **({'source_unclear':True} if DEV1_EXPERIMENT and row.get('source_unclear') else {})}
+                              **({'source_unclear':True} if STANDARD_PIPELINE and row.get('source_unclear') else {})}
                               for row in sample],
                           **({'names_kept': [
                               {'id': flag['id'], 'word': flag['source_quote'],
@@ -6033,7 +6033,7 @@ def repair_target_grammar(job, rows, ids, *, target_key='sv', target_language='S
               'rows': [{'id': row['id'], target_key: row[target_key],
                         **translation_context_metadata(row,target_key)} for row in targets],
               'source_context': [{'id': row['id'], 'source': row.get('source', ''),
-                                 **({'source_unclear':True} if DEV1_EXPERIMENT and row.get('source_unclear') else {})}
+                                 **({'source_unclear':True} if STANDARD_PIPELINE and row.get('source_unclear') else {})}
                                  for row in targets]}
     target_texts = {row['id']: row[target_key] for row in targets}
     # A meaning repair may have changed the target: do not reuse stale quotes.
@@ -6244,7 +6244,7 @@ def render_whole_cue_meanings(job, rows, flags, answer, target_key, target_langu
     def edits_for(item):
         current = original[item['id']][target_key]
         rendered_text = replacements[item['id']]
-        # regression case(dev, RTX 5090): the repair proposed "Inte jag." -> "Inte min." but the renderer, shown only the
+        # regression case(pipeline, RTX 5090): the repair proposed "Inte jag." -> "Inte min." but the renderer, shown only the
         # vague English meaning, handed back "Inte jag." and the repair changed nothing, so the same finding stopped the
         # file twice. A render that merely repeats the flagged line keeps the repair's own concrete edit.
         proposed = [edit for edit in item['edits']
@@ -6427,7 +6427,7 @@ def repair_flagged_translation(job, rows, flags, *, target_key='sv', target_lang
 
 
 def compare_repair_proposal(job, before, proposed, ids, *, target_key='sv', target_language='Swedish', record=None, refused=()):
-    if not DEV1_EXPERIMENT or before == proposed:
+    if not STANDARD_PIPELINE or before == proposed:
         return proposed
     if (len(before)!=len(proposed) or any(
             {k:v for k,v in a.items() if k!=target_key}!={k:v for k,v in b.items() if k!=target_key}
@@ -6435,10 +6435,10 @@ def compare_repair_proposal(job, before, proposed, ids, *, target_key='sv', targ
             for a,b in zip(before,proposed))):
         raise ValueError('Rättningsförslaget ändrade källa, metadata eller fel målrad.')
     if SV_GUARD and target_key == 'sv':
-        import dev_swedish
+        import swedish_grammar
         # A later repair may not undo a verified inflection or introduce a new agreement error.
         locked = {item['id'] for item in job.get('grammar_checks', ()) if item['status']=='applied'}
-        proposed = [a if a['id'] in locked or (a['sv'] != b['sv'] and ((dev_swedish.proposals([b]) and not dev_swedish.proposals([a])) or dev_swedish.preserve_short_reply(a['sv'], b['sv']))) else b
+        proposed = [a if a['id'] in locked or (a['sv'] != b['sv'] and ((swedish_grammar.proposals([b]) and not swedish_grammar.proposals([a])) or swedish_grammar.preserve_short_reply(a['sv'], b['sv']))) else b
                     for a,b in zip(before,proposed)]
         if before == proposed:
             return before
@@ -6672,7 +6672,7 @@ def generalist_clips(job):
 
 
 def read_prior_source_disputes(job, rows, media):
-    from dev1_source_disputes import prior_disputes
+    from source_disputes import prior_disputes
     try:
         return prior_disputes(job, rows, media, DATABASE, SOURCE_TRANSCRIPTS)
     except sqlite3.Error as error:
@@ -6691,7 +6691,7 @@ def generalist_note(job, rows):
 
 
 def generalist_doubtful_rows(job, rows, listed):
-    from dev1_readers import GENERALIST
+    from language_readers import GENERALIST
     clips = generalist_clips(job)
     found = []
     for row in rows:
@@ -6715,7 +6715,7 @@ def generalist_doubtful_rows(job, rows, listed):
 
 def collect_doubtful_rows(job, translated):
     doubtful = [dict(entry) for entry in job.get('doubtful_rows') or []]
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         by_id = {entry['id']: entry for entry in doubtful}
         for row in translated:
             fragment = row.get('source_retry_fragment')
@@ -6736,7 +6736,7 @@ def collect_doubtful_rows(job, translated):
                   'reason': source_unclear_reason(job, row['id'], source=row['source'])}
                  for row in translated if row.get('source_unclear') and row['id'] not in listed and row['id'] not in confirmed]
     doubtful += unsettled_reading_rows(job, translated, {item.get('id') for item in doubtful})
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         doubtful += generalist_doubtful_rows(job, translated, {item.get('id') for item in doubtful})
         previous = job.get('prior_source_disputes') or {}
         listed = {item['id']: item for item in doubtful}
@@ -6823,24 +6823,24 @@ def cluster_refused_targets(before, flagged_ids):
     return {row_id: [text] for row_id, text in before.items() if row_id in flagged_ids}
 
 
-def dev1_helper_language(job, row, fallback):
-    cached = (job.get('_dev1_translation_languages') or {}).get(row['id']) or {}
+def helper_language(job, row, fallback):
+    cached = (job.get('_standard_translation_languages') or {}).get(row['id']) or {}
     if cached.get('language') and cached.get('source_sha256') == hashlib.sha256(str(row['source']).encode()).hexdigest():
         return cached['language']
     return fallback
 
 
 def candidate_wordings(job, rows, ids, *, target_key='sv', target_language='Swedish', record=None, reasons=None):
-    if (not CANDIDATE_ENABLED and not DEV1_EXPERIMENT) or job.get('_candidate_unavailable') or target_key != 'sv':
+    if (not CANDIDATE_ENABLED and not STANDARD_PIPELINE) or job.get('_candidate_unavailable') or target_key != 'sv':
         return rows
     language = str((job.get('language_policy') or {}).get('effective_language') or (job.get('audio_choice') or {}).get('language') or '').lower()
     source_name = CANDIDATE_LANGUAGES.get(language)
     targets = [row for row in rows if row['id'] in ids and row.get(target_key) and row.get('source')]
     if not targets:
         return rows
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         from specialist_translation import language_code
-        row_language = {row['id']: language_code(dev1_helper_language(job, row, language)) for row in targets}
+        row_language = {row['id']: language_code(helper_language(job, row, language)) for row in targets}
         if not any(row_language.values()):
             if record is not None:
                 record({'stage': 'candidate_skipped', 'ids': sorted(row_language), 'reason': f'språket ({language or "okänt"}) finns inte i översättarnas lista'})
@@ -6858,7 +6858,7 @@ def candidate_wordings(job, rows, ids, *, target_key='sv', target_language='Swed
             seen.append(row[target_key])
         refused[row['id']] = seen
     wording, used = {}, {}
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         from specialist_translation import fresh_wording, FRESH_FIRST_SEED
         rounds = job.setdefault('_helper_rounds', {})
         main, other = (SPECIALIST_TRANSLATION_MODEL, call_ollama), alternative_translators(job)
@@ -6879,7 +6879,7 @@ def candidate_wordings(job, rows, ids, *, target_key='sv', target_language='Swed
             if record is not None:
                 record({'stage': 'candidate_failed', 'ids': sorted(refused), 'reason': str(error)[:200]})
             return rows
-    for row in ([] if DEV1_EXPERIMENT else targets):
+    for row in ([] if STANDARD_PIPELINE else targets):
         check_cancelled(job['id'])
         prompt = (f'You are a professional {source_name} ({language}) to {target_language} (sv) translator. Your goal is to accurately convey the meaning and '
                   f'nuances of the original {source_name} text while adhering to {target_language} grammar, vocabulary, and cultural sensitivities.\n'
@@ -6896,7 +6896,7 @@ def candidate_wordings(job, rows, ids, *, target_key='sv', target_language='Swed
         text = ' '.join(str(result.get('response', '')).split()).strip('"“”')
         if text:
             wording[row['id']] = text
-    if not wording and not DEV1_EXPERIMENT:
+    if not wording and not STANDARD_PIPELINE:
         return rows
     known = {(flag['id'], flag.get('reason')) for flag in deterministic_flags(rows, target_key)}
     result_rows, changes = [dict(row) for row in rows], []
@@ -6912,16 +6912,16 @@ def candidate_wordings(job, rows, ids, *, target_key='sv', target_language='Swed
         result_rows = [row if row['id'] not in introduced else next(dict(old) for old in rows if old['id'] == row['id']) for row in result_rows]
     if record is not None:
         record({'stage': 'candidate_wording',
-                'model': ', '.join(sorted(set(used.values()))) or SPECIALIST_TRANSLATION_MODEL if DEV1_EXPERIMENT else CANDIDATE_MODEL_NAME,
+                'model': ', '.join(sorted(set(used.values()))) or SPECIALIST_TRANSLATION_MODEL if STANDARD_PIPELINE else CANDIDATE_MODEL_NAME,
                 'ids': sorted(refused), 'changes': changes,
-                **({'models': used} if DEV1_EXPERIMENT else {}),
+                **({'models': used} if STANDARD_PIPELINE else {}),
                 **({'reverted': sorted(introduced)} if introduced else {})})
     return result_rows
 
 
 def display_times(job, rows, context, target_key):
     spans = context['spans']
-    if not (DEV1_EXPERIMENT and (dev1_word_check.READABLE or REDIVIDE) and target_key == 'sv'):
+    if not (STANDARD_PIPELINE and (word_check.READABLE or REDIVIDE) and target_key == 'sv'):
         return pad_reading_time(rows, spans, context['duration'], target_key=target_key)
     plan = job.get('language_reader_plan') or {}
     guards = [item for item in plan.get('weak_checks', []) if item.get('mode') == 'apply' and item.get('status') != 'applied']
@@ -6944,7 +6944,7 @@ def display_times(job, rows, context, target_key):
 
 
 def reading_coverage(job, context, payload, target_key):
-    if DEV1_EXPERIMENT and (dev1_word_check.READABLE or REDIVIDE) and target_key == 'sv':
+    if STANDARD_PIPELINE and (word_check.READABLE or REDIVIDE) and target_key == 'sv':
         job.pop('reading_time_skipped', None)
         if not context.get('spans') or not context.get('duration'):
             reason = 'missing_spans' if not context.get('spans') else 'missing_duration'
@@ -7002,15 +7002,15 @@ def display_checks(job):
 
 def guarded_swedish(job, rows, payload):
     # Preflight only. The full review still sees the exact adopted candidate.
-    import dev_swedish
+    import swedish_grammar
     spoken = set(job.get('spoken_swedish_ids') or ())
     job.pop('grammar_checks',None)
-    candidates = dev_swedish.proposals(rows)
+    candidates = swedish_grammar.proposals(rows)
     proposed, ids = [], set()
     for i, row in enumerate(rows):
         value = candidates.get(i)
         if (value and row['id'] not in spoken and not row.get('source_unclear')
-                and row.get('source_language') != 'sv' and dev_swedish.safe(row['sv'], value, row)):
+                and row.get('source_language') != 'sv' and swedish_grammar.safe(row['sv'], value, row)):
             ids.add(row['id'])
             row = dict(row, sv=value)
         proposed.append(row)
@@ -7082,8 +7082,8 @@ def review_light(job, rows, mode, *, target_key='sv', target_language='Swedish')
             payload['deterministic_flags'] = deterministic_flags(rows, target_key)
         except (KeyError, TypeError, ValueError):
             payload['deterministic_flags'] = []
-        if DEV1_EXPERIMENT and target_key == 'sv':
-            from dev1_quality_notes import check_rows
+        if STANDARD_PIPELINE and target_key == 'sv':
+            from quality_notes import check_rows
             check_rows(sys.modules[__name__], job, rows, payload)
         context = job.get('reading_context') or {}
         reading_coverage(job, context, payload, target_key)
@@ -7111,7 +7111,7 @@ def review_and_save_translation(job, rows, *, target_key='sv', target_language='
 
     `final` is the second and last attempt: a few remaining findings (fewer than `doubtful_limit(rows)`) are then kept in the subtitle and
     reported (`payload['doubtful']`, `job['doubtful_rows']`) instead of stopping it."""
-    if DEV1_EXPERIMENT and DEV1_LIGHT_REVIEW:
+    if STANDARD_PIPELINE and LIGHT_REVIEW:
         return review_light(job, rows, translation_review_mode(), target_key=target_key, target_language=target_language)
     QUALITY_REPORTS.mkdir(parents=True, exist_ok=True)
     suffix = '' if target_key == 'sv' else f'-{target_key}'
@@ -7344,8 +7344,8 @@ def review_and_save_translation(job, rows, *, target_key='sv', target_language='
         # A clean model verdict cannot waive source-anchored deterministic checks.
         # Also run the final check on the no-flags path, before marking it usable.
         settle([], rows)
-        if DEV1_EXPERIMENT and target_key == 'sv':
-            from dev1_quality_notes import check_rows
+        if STANDARD_PIPELINE and target_key == 'sv':
+            from quality_notes import check_rows
             check_rows(sys.modules[__name__], job, rows, payload)
         context = job.get('reading_context') or {}
         reading_coverage(job, context, payload, target_key)
@@ -7946,8 +7946,8 @@ def reread_flagged_rows(job, rows, ids, *, reader=None, context_reader=None, jud
     `job['reread_rows']` records every row that was read (the readings and why it was or was not replaced). The measured case: a source cut
     short or misheard by one pass ("き成立や" where three readers hear "取引成立や") translated to nonsense and failed the final review. An
     optional improvement: it never fails the job. `reader` is for tests."""
-    if DEV1_EXPERIMENT:
-        from dev1_reread import reread
+    if STANDARD_PIPELINE:
+        from specialist_reread import reread
         return reread(sys.modules[__name__], job, rows, ids)
     job['reread_rows'] = []
     if not REREAD_ENABLED or not ids:
@@ -8366,8 +8366,8 @@ def choose_between_readings(job, rows):
     unavailable or answers badly every row keeps the wording it had.
     """
     job['source_choices'] = []
-    if DEV1_EXPERIMENT and 'spanish_alternative_rows' in (job.get('language_reader_plan') or {}):
-        from dev1_spanish import choose
+    if STANDARD_PIPELINE and 'spanish_alternative_rows' in (job.get('language_reader_plan') or {}):
+        from spanish_reader import choose
         return choose(sys.modules[__name__],job,rows)
     doubtful = sum(1 for row in rows if row.get('alternatives'))
     # Rows where the rescue pass heard one other word (asr_windows._one_word_rescue). The judge only reads the first rows of a file; a row it
@@ -8492,16 +8492,16 @@ def translate_specialist(job, rows, *, target_key='sv', target_language='Swedish
             'prompt': json.dumps(prompt, ensure_ascii=False),
             'options': {'temperature': 0, 'num_ctx': 4096, 'num_predict': 80, 'seed': 211}})
         if response.get('done_reason') != 'stop':
-            raise RuntimeError('Dev.1 fick ingen avslutad språkbedömning.')
+            raise RuntimeError('SubSynq fick ingen avslutad språkbedömning.')
         return json.loads(response['response'])['language']
 
     # The selected specialist already supplies language evidence for its exact
     # source. Do not replace that with an ambiguous short-text language guess.
-    local = dict((source_audit_language_context(job, rows) or {}).get('verified_local_languages', {})) if DEV1_EXPERIMENT else {}
-    if DEV1_EXPERIMENT:
+    local = dict((source_audit_language_context(job, rows) or {}).get('verified_local_languages', {})) if STANDARD_PIPELINE else {}
+    if STANDARD_PIPELINE:
         # A row the generalist read (Whisper large-v3, for a clip no evidence could settle) has no specialist, but it was decoded in a language of its own and keeps it: that is its
         # in the report. Only while the text is the one that was read, and only a language the translator knows.
-        from dev1_readers import GENERALIST
+        from language_readers import GENERALIST
         from specialist_translation import language_code
         for row in rows:
             if (row.get('source_reader') == GENERALIST['id'] and language_code(row.get('source_language'))
@@ -8511,7 +8511,7 @@ def translate_specialist(job, rows, *, target_key='sv', target_language='Swedish
     # then one translation-model phase, rather than reloading per cue.
     languages = {row['id']: local.get(str(row['id'])) or identify(row) for row in rows}
     # hashes. Requested/retried cues need current specialist evidence or a new judgment.
-    cache = job.setdefault('_dev1_translation_languages', {})
+    cache = job.setdefault('_standard_translation_languages', {})
     for row in rows:
         cache[row['id']] = {'source_sha256': hashlib.sha256(row['source'].encode()).hexdigest(),
                             'language': languages[row['id']]}
@@ -8536,7 +8536,7 @@ def translate_specialist(job, rows, *, target_key='sv', target_language='Swedish
 
 
 def translate(job, rows, *, target_key='sv', target_language='Swedish', refused=None, context_rows=None, _progress=None):
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         return translate_specialist(job, rows, target_key=target_key, target_language=target_language,
                                     refused=refused, context_rows=context_rows)
     # target_key/target_language let this same pipeline drive an optional
@@ -8756,7 +8756,7 @@ def write_srt(job, media, rows, *, target_key='sv'):
     chunks = []
     # At most two lines of 42 characters (Example Series 4x03, regression case: one line per cue, up to 107 characters, edge to edge on a 65-inch TV).
     duration = (job.get('reading_context') or {}).get('duration')
-    if DEV1_EXPERIMENT and (dev1_word_check.READABLE or REDIVIDE) and target_key == 'sv' and duration:
+    if STANDARD_PIPELINE and (word_check.READABLE or REDIVIDE) and target_key == 'sv' and duration:
         from speech_timing import checked_layout
         visible = [r for r in rows if str(r.get(target_key, '')).strip()]
         cues, limits = checked_layout(visible, target_key, duration)
@@ -8781,7 +8781,7 @@ def write_srt(job, media, rows, *, target_key='sv'):
         if output.exists() and output.stat().st_size == 0:
             output.unlink()
         raise
-    if DEV1_EXPERIMENT and target_key == 'sv' and (REDIVIDE or SV_GUARD or dev1_word_check.GUARD or dev1_word_check.READABLE):
+    if STANDARD_PIPELINE and target_key == 'sv' and (REDIVIDE or SV_GUARD or word_check.GUARD or word_check.READABLE):
         from speech_timing import written_metrics
         metrics, times = written_metrics(output.read_text(encoding='utf-8'))
         job['_written_cue_times'] = times
@@ -8853,7 +8853,7 @@ class SequentialASRModels:
 
     def qwen(self, request, *args):
         self.release_whisper('qwen')
-        if self.remote is not None and DEV1_EXPERIMENT and DEV1_LANGUAGE_READERS:
+        if self.remote is not None and STANDARD_PIPELINE and LANGUAGE_READERS:
             # The server's Qwen service imports cloud_children (written by the runtime installation); a session's server has it only once something installed it. A saved language
             self.remote.ensure_runtime()
         # A failed request may still have loaded weights on the server.
@@ -8967,7 +8967,7 @@ def cloud_hardware_label(device, job):
 
 def work(job, model, device, health, *, asr_label='Whisper large-v3'):
     job.pop('_extra_checks', None)
-    if not DEV1_EXPERIMENT or dev1_word_check.MODE == 'off':
+    if not STANDARD_PIPELINE or word_check.MODE == 'off':
         return _work(job, model, device, health, asr_label=asr_label)
     with tempfile.TemporaryDirectory(prefix='subsynq-words-') as folder:
         job['_word_folder'] = folder
@@ -8979,8 +8979,8 @@ def work(job, model, device, health, *, asr_label='Whisper large-v3'):
 
 
 def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
-    if DEV1_EXPERIMENT:
-        require_dev1_device(device)
+    if STANDARD_PIPELINE:
+        require_standard_device(device)
     media = safe_media(job['media_path'])
     candidates = subtitle_candidates(media)
     if any(output.exists() for output in candidates):
@@ -8997,13 +8997,13 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
     else:
         hardware_name = f'{local_cpu_name()} (CPU)'
     asr_name = ('Whisper large-v3 (hela ljudspåret) → språkspecialister'
-                if DEV1_LANGUAGE_READERS else asr_model_description(device, asr_label))
+                if LANGUAGE_READERS else asr_model_description(device, asr_label))
     # Recorded once here so a later library scan can tell whether the media
     # file has since been replaced/re-encoded under the same filename --
     # size+mtime is the same cheap fingerprint scan_library() already reads.
     media_stat = media.stat()
     update_job(job['id'], 'transcribing', 2,
-               'Whisper large-v3 läser hela det valda ljudspåret' if DEV1_LANGUAGE_READERS else
+               'Whisper large-v3 läser hela det valda ljudspåret' if LANGUAGE_READERS else
                f'{asr_name} lyssnar i överlappande fönster',
                hardware=hardware_name, model=asr_name,
                media_size_bytes=media_stat.st_size, media_mtime_ns=media_stat.st_mtime_ns)
@@ -9032,7 +9032,7 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
     performance.change('source')
     raw_rows, source_choices = choose_between_readings(job, raw_rows)
     # After the choice between readings: it can put back an older reading of a row, with the old spelling of a name.
-    if not DEV1_EXPERIMENT and (job.get('swedish_reader') or {}).get('chosen'):
+    if not STANDARD_PIPELINE and (job.get('swedish_reader') or {}).get('chosen'):
         raw_rows = harmonize_names(job, media, raw_rows)
     rows, reviewed = apply_verified_source_edits(raw_rows, media, Path('/config'))
     if reviewed:
@@ -9057,9 +9057,9 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
     confirmed = policy.get('status') == 'confirmed'
     source_doubtful = assess_source_with_reread(job, rows, media.name, use_filename_hint=confirmed,
                                                 acoustic_language=policy.get('effective_language') if confirmed else None)
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         job['prior_source_disputes'] = read_prior_source_disputes(job, rows, media)
-        source_doubtful = set(source_doubtful) | job['prior_source_disputes'].keys() | dev1_word_check.unresolved(job, rows)
+        source_doubtful = set(source_doubtful) | job['prior_source_disputes'].keys() | word_check.unresolved(job, rows)
     for row in rows:
         if row['id'] in source_doubtful:
             row['source_unclear'] = True
@@ -9074,7 +9074,7 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
     def announce(stage):
         if stage == 'reread':
             update_job(job['id'], 'verifying', 89, 'Slutkontrollen underkände några repliker - läser om originalljudet',
-                       model=('Omläsning med vald språkspecialist' if DEV1_EXPERIMENT else
+                       model=('Omläsning med vald språkspecialist' if STANDARD_PIPELINE else
                       'Omläsning med Whisper large-v3, large-v2 och Qwen3-ASR'))
         elif stage == 'retry':
             MODEL_JOB.phase = 'translation'
@@ -9091,7 +9091,7 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
     performance.change('translate')
     translated = translate_and_review(job, rows, announce=announce)
     check_cancelled(job['id'])
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         job['prior_source_disputes'] = read_prior_source_disputes(job, translated, media)
     # Translation retry can reread the source again; persist the source actually
     # used by the final candidate, rather than the pre-audit snapshot.
@@ -9135,10 +9135,10 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
         note += f' · {len(corrected)} källrad{"" if len(corrected) == 1 else "er"} rättades efter omläsning av ljudet'
     doubtful = collect_doubtful_rows(job, translated)
     from language_evidence import no_speech_clips
-    no_speech = no_speech_clips((job.get('language_routing') or {}).get('units') or []) if DEV1_EXPERIMENT else []
+    no_speech = no_speech_clips((job.get('language_routing') or {}).get('units') or []) if STANDARD_PIPELINE else []
     from doubtful_report import (english_gap_note, english_gaps_with_speech, gap_word_note, gap_words_for_report,
                                  reviewed_dialogue_gaps, unverified_dialogue_note)
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         reread = (job.get('language_reader_plan') or {}).get('second_reading') or {}
         unread = [*(reread.get('english_unread') or []), *(reread.get('specialist_unread') or [])]
         no_speech.extend(english_gaps_with_speech(unread, job.get('language_routing') or {}))
@@ -9166,7 +9166,7 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
         note += ' · ' + english_gap_note(len(english_unread))
     if specialist_unread := sum(clip.get('kind') == 'specialist_unread' for clip in no_speech):
         note += f' · Specialistens omläsning gav ingen användbar replik i {specialist_unread} ljudpartier med möjligt tal (se rapporten)'
-    if DEV1_EXPERIMENT:
+    if STANDARD_PIPELINE:
         note += generalist_note(job, translated)
     note += paused_note()
     if include_english_subtitle():
@@ -9248,11 +9248,11 @@ def harmonize_names(job, media, rows, *, witness=None):
 def work_with_swedish_safety_net(job, model, device, health):
     """`work`, with a safety net for KB-Whisper: when a source that KB-Whisper read is refused by the quality checks (e.g. an invented name spelled
     three ways), the same file is read once more with Whisper large-v3 as before, so KB-Whisper can never leave a file without a subtitle that
-    large-v3 would have produced (dev 0.8.269). Only a job KB-Whisper actually read is retried, and only once."""
+    large-v3 would have produced (pipeline 0.8.269). Only a job KB-Whisper actually read is retried, and only once."""
     try:
         return work(job, model, device, health)
     except SourceQualityError as error:                   # includes TranslationQualityError
-        if DEV1_EXPERIMENT and DEV1_LANGUAGE_READERS:
+        if STANDARD_PIPELINE and LANGUAGE_READERS:
             raise
         first = dict(job.get('swedish_reader') or {})
         if not first.get('chosen') or job.get('swedish_reader_retry'):
@@ -9387,7 +9387,7 @@ def main():
     last_probe = time.monotonic()
     last_waiting_note = 0.0
     while True:
-        if DEV1_EXPERIMENT:
+        if STANDARD_PIPELINE:
             # Only explicit Start/Stop requests may rent or close a session.
             run_cloud_session()
             expire_kept_cloud_server()
@@ -9432,7 +9432,7 @@ def main():
             prepare_asr_job()
             health, use_gpu = select_job_hardware(job, preference)
             MODEL_JOB.device = 'cpu' if preference == 'cpu' else preference
-            if DEV1_EXPERIMENT:
+            if STANDARD_PIPELINE:
                 start_measurement(job, preference, use_gpu)
             if preference.startswith('cloud-'):
                 # Both cloud choices run the WHOLE chain on the rented server:
@@ -9453,7 +9453,7 @@ def main():
                             # Let the outer handler fail closed and the rental finally clean up.
                             raise
                         except SourceQualityError as error:
-                            if DEV1_EXPERIMENT and DEV1_LANGUAGE_READERS:
+                            if STANDARD_PIPELINE and LANGUAGE_READERS:
                                 raise
                             # Same second reading as the local CPU path, but run on
                             # the rented server -- never on this machine.
@@ -9476,7 +9476,7 @@ def main():
                 except Exception:
                     # may reuse this SAME manual rental only after unloading
                     # models and checking pinned health/runtime in finish_cloud_chain.
-                    reusable = DEV1_EXPERIMENT
+                    reusable = STANDARD_PIPELINE
                     raise
                 except BaseException:
                     reusable = False
@@ -9532,7 +9532,7 @@ def main():
             # rejected file. Retry the whole job with it once, on CPU only,
             # before accepting the rejection. Never on the remote GPU path,
             # whose model choice is outside this worker's control.
-            if device == 'cpu' and not (DEV1_EXPERIMENT and DEV1_LANGUAGE_READERS):
+            if device == 'cpu' and not (STANDARD_PIPELINE and LANGUAGE_READERS):
                 try:
                     release_language_model_before_asr()
                     job['fallback_reason'] = fallback_reason_text(error)
@@ -9569,7 +9569,7 @@ def main():
                 finish_model_job(job['id'])
             finally:
                 performance.finish(DATABASE)
-            if DEV1_EXPERIMENT:
+            if STANDARD_PIPELINE:
                 cpu_recovery.clear_finished(DATABASE, job['id'])
             emergency_subtitle(job)
 

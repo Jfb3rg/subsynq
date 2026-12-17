@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import tempfile
 import unittest
@@ -455,6 +456,7 @@ class ReviewerTierTests(unittest.TestCase):
     """2026-10-15, real German trailers on a rented A100: the 26B reviewer of the 24 GB class failed both films
     (it invented faults); the 31B reviewer of the 32 GB class passed both. The pages say so."""
 
+    @classic_pipeline
     def test_the_card_memory_decides_the_models(self):
         from cloud_market import cloud_auto_models, review_model_label
         self.assertEqual(cloud_auto_models(40.0), ('gemma3:27b', 'gemma4:31b'))
@@ -467,6 +469,7 @@ class ReviewerTierTests(unittest.TestCase):
         self.assertEqual(review_model_label(24.0), 'granskare 26B')
         self.assertEqual(review_model_label(16.0), '')
 
+    @classic_pipeline
     def test_the_worker_uses_the_same_table_as_the_pages(self):
         import sys
         sys.path.insert(0, '/ai')
@@ -475,6 +478,7 @@ class ReviewerTierTests(unittest.TestCase):
         with patch.object(worker, 'CLOUD_TRANSLATION_MODEL', 'auto'), patch.object(worker, 'CLOUD_REVIEW_MODEL', 'auto'):
             self.assertEqual(worker.cloud_model_plan('cuda', 40.0)[0], ['gemma3:27b', 'gemma4:31b'])
 
+    @classic_pipeline
     def test_the_offer_list_names_the_reviewer_of_each_card(self):
         offers = [{'id': '1', 'gpu': 'A100 PCIE', 'price': .57, 'detail': '40 GB VRAM', 'vram_gb': 40.0,
                    'location': 'Estonia, EE', 'country': 'EE', 'region': 'europe'},

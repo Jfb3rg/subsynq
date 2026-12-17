@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -46,6 +47,7 @@ class SpokenSwedishFlagTests(unittest.TestCase):
             saved = json.loads((Path(folder.name) / f"job-{job['id']}.json").read_text())
         return model, saved, error
 
+    @classic_pipeline
     def test_a_remark_on_a_line_kept_as_spoken_does_not_fail_the_job_and_is_not_repaired(self):
         job = {'id': 9, 'spoken_swedish_ids': [row['id'] for row in self.rows]}
         before = [dict(row) for row in self.rows]
@@ -57,6 +59,7 @@ class SpokenSwedishFlagTests(unittest.TestCase):
         self.assertEqual([(item['id'], item['category']) for item in saved['spoken_swedish_flags']], [(22, 'grammar')])
         self.assertIn('behålls som det sades', saved['spoken_swedish_flags'][0]['note'])
 
+    @classic_pipeline
     def test_the_same_remark_on_a_line_that_was_not_kept_as_spoken_still_goes_to_repair_and_still_fails_when_it_persists(self):
         """A line that is only equal to its source because the translator left it alone (untranslated) is not spoken Swedish."""
         job = {'id': 9, 'spoken_swedish_ids': [20, 21, 23, 24, 25, 26, 27]}
@@ -71,6 +74,7 @@ class SpokenSwedishFlagTests(unittest.TestCase):
         self.assertEqual(saved['status'], 'unusable')
         self.assertNotIn('spoken_swedish_flags', saved)
 
+    @classic_pipeline
     def test_without_any_record_of_spoken_lines_nothing_changes(self):
         responses = [{'response': json.dumps({'flags': [self.false_flag]})},
                      {'response': json.dumps({'rows': [{'id': 22, 'sv': 'Men vems stjärt?'}]})},
@@ -81,6 +85,7 @@ class SpokenSwedishFlagTests(unittest.TestCase):
         self.assertIsNotNone(error)
         self.assertEqual(saved['status'], 'unusable')
 
+    @classic_pipeline
     def test_a_translated_line_next_to_a_spoken_one_is_still_repaired_and_the_spoken_one_is_not_sent_to_the_repair(self):
         translated = {'id': 1, 'start': 1.0, 'end': 2.5, 'source': 'This is my story.', 'sv': 'Det här är mitt berättelse.'}
         self.rows.insert(0, translated)
@@ -99,6 +104,7 @@ class SpokenSwedishFlagTests(unittest.TestCase):
         self.assertEqual(repair_prompt['requested_ids'] if 'requested_ids' in repair_prompt else
                          [row['id'] for row in repair_prompt['rows']], [1])
 
+    @classic_pipeline
     def test_a_translated_line_that_still_fails_after_the_repair_fails_the_job_even_with_spoken_lines_around_it(self):
         translated = {'id': 1, 'start': 1.0, 'end': 2.5, 'source': 'This is my story.', 'sv': 'Det här är mitt berättelse.'}
         self.rows.insert(0, translated)
@@ -112,6 +118,7 @@ class SpokenSwedishFlagTests(unittest.TestCase):
         self.assertIsNotNone(error)
         self.assertEqual(saved['status'], 'unusable')
 
+    @classic_pipeline
     def test_as_many_bad_spoken_lines_as_the_files_limit_still_fail_the_file(self):
         """The protection against a garbled Swedish transcript stays: remarks on spoken lines count against the file's limit (max(2, 5 %))."""
         job = {'id': 9, 'spoken_swedish_ids': [row['id'] for row in self.rows]}
@@ -123,6 +130,7 @@ class SpokenSwedishFlagTests(unittest.TestCase):
         self.assertEqual(saved['status'], 'unusable')
         self.assertIn('tydligt trasiga', saved['reason'])
 
+    @classic_pipeline
     def test_an_english_target_never_exempts_anything(self):
         job = {'id': 9, 'spoken_swedish_ids': [row['id'] for row in self.rows]}
         english = [{'id': row['id'], 'start': row['start'], 'end': row['end'], 'source': row['source'], 'en': row['source']}
@@ -158,6 +166,7 @@ class RememberingSpokenLinesTests(unittest.TestCase):
             state.device = 'nvidia'
             return worker.translate(job, rows or self.rows())
 
+    @classic_pipeline
     def test_translate_remembers_the_rows_it_kept_as_spoken_across_calls(self):
         job = {'id': -1}
         self.translate(job, {0, 2})
@@ -165,11 +174,13 @@ class RememberingSpokenLinesTests(unittest.TestCase):
         self.translate(job, {1})
         self.assertEqual(job['spoken_swedish_ids'], [0, 1, 2], 'the retry adds to the list')
 
+    @classic_pipeline
     def test_nothing_is_recorded_when_no_row_is_kept(self):
         job = {'id': -1}
         self.translate(job, set())
         self.assertNotIn('spoken_swedish_ids', job)
 
+    @classic_pipeline
     def test_an_english_pass_records_nothing(self):
         job = {'id': -1}
         with patch.object(worker, 'identify_swedish_rows') as identify, patch.object(worker, 'MODEL_JOB') as state, \

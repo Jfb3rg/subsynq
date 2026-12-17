@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import wave
 
 sys.path[:0] = ['/app', '/ai']
-import dev1_readers
+import language_readers
 import language_map
 import language_routing as routing
 import worker
@@ -31,7 +31,7 @@ class RoutingTests(unittest.TestCase):
         data = mapped()
         units = routing.speech_units(data, [{'start': 4., 'end': 8.}])
         result = routing.routed_map(data, units, [{'start': 4., 'end': 8.}])
-        plan = dev1_readers.plan(result)
+        plan = language_readers.plan(result)
         self.assertEqual([(r['start'], r['end']) for r in plan], [(0., 4.), (4., 8.), (8., 40.)])
         self.assertTrue(plan[0]['skip_nonspeech'])
         self.assertEqual(plan[1]['reader']['id'], 'parakeet-en-v2')
@@ -39,7 +39,7 @@ class RoutingTests(unittest.TestCase):
         self.assertFalse(plan[1]['confirmed'])
         result['speech'].append({'start': 0., 'end': 1.})
         with self.assertRaisesRegex(ValueError, 'oberoende kontroll'):
-            dev1_readers.plan(result)
+            language_readers.plan(result)
         for field, value in [('generator_exhausted', False), ('transcribe_calls', 2),
                              ('input_scope', 'clips'), ('status', 'running')]:
             with self.subTest(field=field), self.assertRaises(ValueError):
@@ -51,7 +51,7 @@ class RoutingTests(unittest.TestCase):
         units = routing.speech_units(data, speech)
         self.assertIsNone(units[0]['language'])
         routing.apply_identification(units[0], {'language': 'French', 'text': 'Bonjour.'})
-        plan = dev1_readers.plan(routing.routed_map(data, units, speech))
+        plan = language_readers.plan(routing.routed_map(data, units, speech))
         self.assertEqual(plan[1]['reader']['id'], 'whisper-french')
         self.assertFalse(plan[1]['confirmed'])
         self.assertNotIn('language_probability', plan[1])
@@ -63,7 +63,7 @@ class RoutingTests(unittest.TestCase):
                 units = routing.speech_units(data, speech)
                 routing.apply_identification(units[0], answer)
                 with self.assertRaisesRegex(ValueError, 'Specialistval'):
-                    dev1_readers.plan(routing.routed_map(data, units, speech))
+                    language_readers.plan(routing.routed_map(data, units, speech))
 
     def test_faint_native_text_is_not_discarded_by_vad(self):
         data = mapped([native(probability=.6)])
@@ -71,7 +71,7 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual((units[0]['start'], units[0]['end']), (4., 8.))
         self.assertEqual(units[0]['basis'], 'needs_audio_identification')
         routing.apply_identification(units[0], {'language': 'English', 'text': 'Hello.'})
-        plan = dev1_readers.plan(routing.routed_map(data, units, []))
+        plan = language_readers.plan(routing.routed_map(data, units, []))
         self.assertEqual(plan[1]['language'], 'en')
         self.assertIsNone(data['readings'][0]['language'])
         self.assertEqual(data['readings'][0]['language_probability'], .6)
@@ -79,19 +79,19 @@ class RoutingTests(unittest.TestCase):
     def test_native_text_requires_two_independent_negatives_before_skipping(self):
         data = mapped(); units = routing.speech_units(data, [])
         with self.assertRaises(ValueError):
-            dev1_readers.plan(routing.routed_map(data, units, []))
+            language_readers.plan(routing.routed_map(data, units, []))
         routing.apply_identification(units[0], {'language': '', 'text': ''})
         result = routing.routed_map(data, units, [])
-        self.assertTrue(all(r.get('skip_nonspeech') for r in dev1_readers.plan(result)))
+        self.assertTrue(all(r.get('skip_nonspeech') for r in language_readers.plan(result)))
         result['regions'][1]['identification']['text'] = 'Possible speech'
-        with self.assertRaises(ValueError): dev1_readers.plan(result)
+        with self.assertRaises(ValueError): language_readers.plan(result)
 
     def test_native_language_conflicts_remain_unresolved_not_voted_away(self):
         data = mapped([native(4., 9.), native(5., 10., 'fr')])
         speech = [{'start': 4., 'end': 10.}]
         units = routing.speech_units(data, speech)
         routing.apply_identification(units[0], {'language': 'French', 'text': 'Bonjour.'})
-        with self.assertRaises(ValueError): dev1_readers.plan(routing.routed_map(data, units, speech))
+        with self.assertRaises(ValueError): language_readers.plan(routing.routed_map(data, units, speech))
 
     def test_language_switch_context_never_contains_neighbor_speech(self):
         data = mapped([native(4., 8.), native(10., 12., 'fr')])
@@ -99,8 +99,8 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(routing.boundary_indices(units), [0, 1])
         self.assertLessEqual(units[0]['context_end'], units[1]['start'])
         self.assertGreaterEqual(units[1]['context_start'], units[0]['end'])
-        plan = dev1_readers.plan(routing.routed_map(data, units, []))
-        windows = [r for r in dev1_readers.reading_windows(plan) if r.get('reader')]
+        plan = language_readers.plan(routing.routed_map(data, units, []))
+        windows = [r for r in language_readers.reading_windows(plan) if r.get('reader')]
         self.assertEqual((windows[0]['start'], windows[0]['end']), (2., 10.))
         self.assertEqual((windows[1]['start'], windows[1]['end']), (8., 14.))
         self.assertEqual([r['reader']['id'] for r in windows], ['parakeet-en-v2', 'whisper-french'])
@@ -115,7 +115,7 @@ class RoutingTests(unittest.TestCase):
         data = mapped([native(4., 8.), native(12., 15.)])
         speech = [{'start': 4., 'end': 8.}, {'start': 12., 'end': 15.}]
         result = routing.routed_map(data, routing.speech_units(data, speech), speech)
-        plan = dev1_readers.plan(result)
+        plan = language_readers.plan(result)
         readers = [r for r in plan if r.get('reader')]
         self.assertEqual(len(readers), 1)
         self.assertEqual(readers[0]['speech_spans'], speech)
@@ -126,13 +126,13 @@ class RoutingTests(unittest.TestCase):
         speech = [{'start': 4., 'end': 8.}, {'start': 30., 'end': 35.}]
         units = routing.speech_units(data, speech)
         routing.apply_identification(units[-1], {'language': 'Unknown', 'text': 'Unresolved.'})
-        with self.assertRaises(ValueError): dev1_readers.plan(routing.routed_map(data, units, speech))
+        with self.assertRaises(ValueError): language_readers.plan(routing.routed_map(data, units, speech))
 
     def test_invented_words_in_checked_gap_do_not_enter_source(self):
-        region = {'start': 0., 'end': 10., 'language': 'en', 'reader': dev1_readers.READERS['en'],
+        region = {'start': 0., 'end': 10., 'language': 'en', 'reader': language_readers.READERS['en'],
                   'speech_spans': [{'start': 0., 'end': 3.}, {'start': 7., 'end': 10.}]}
         with self.assertRaisesRegex(ValueError, 'negativt talkontrollerat'):
-            dev1_readers.timed_rows({'text': 'Invented.', 'items': [{'text': 'Invented.', 'start': 4., 'end': 5.}]}, region)
+            language_readers.timed_rows({'text': 'Invented.', 'items': [{'text': 'Invented.', 'start': 4., 'end': 5.}]}, region)
 
 
 class RuntimeRoutingTests(unittest.TestCase):
@@ -158,7 +158,7 @@ class RuntimeRoutingTests(unittest.TestCase):
     def test_checked_gaps_do_not_break_gui_worker_handoff_to_translation(self):
         job = {'id': -700, 'media_path': 'fixture'}
         rows = [{'id': 0, 'start': 4., 'end': 5., 'source': 'Primary English.', 'source_language': 'en'}]
-        job['language_reader_plan'] = {'regions': [{'reader': None}, {'reader': dev1_readers.READERS['en']}]}
+        job['language_reader_plan'] = {'regions': [{'reader': None}, {'reader': language_readers.READERS['en']}]}
         with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
             media = Path(folder)/'fixture'; media.write_bytes(b'synthetic fixture')
             stack.enter_context(patch.object(worker, 'safe_media', return_value=media))

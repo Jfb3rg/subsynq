@@ -56,22 +56,22 @@ class TranslatorInstructionTests(unittest.TestCase):
 
 
 class ReviewRuleTests(unittest.TestCase):
-    def test_dev1_review_flags_a_softened_word_and_never_a_faithful_one(self):
-        system = audit_system('sv', 'Swedish', dev1=True)
+    def test_standard_review_flags_a_softened_word_and_never_a_faithful_one(self):
+        system = audit_system('sv', 'Swedish', standard=True)
         self.assertIn(REGISTER_RULE, system)
         for needle in ('softens, omits', 'changes the meaning', 'never a defect', 'never flagged as inappropriate'):
             self.assertIn(needle, REGISTER_RULE)
 
-    def test_the_ordinary_dev_review_instruction_is_unchanged(self):
+    def test_the_ordinary_pipeline_review_instruction_is_unchanged(self):
         self.assertNotIn(REGISTER_RULE, audit_system('sv', 'Swedish'))
         self.assertNotIn('softens, omits', audit_system('en', 'English'))
 
-    def test_the_worker_adds_the_rule_to_its_repair_rules_only_in_dev1(self):
+    def test_the_worker_adds_the_rule_to_its_repair_rules_only_in_standard(self):
         from unittest.mock import patch
         import worker
-        with patch.object(worker, 'DEV1_EXPERIMENT', True):
+        with patch.object(worker, 'STANDARD_PIPELINE', True):
             self.assertIn(REGISTER_RULE, worker.output_rules('sv'))
-        with patch.object(worker, 'DEV1_EXPERIMENT', False):
+        with patch.object(worker, 'STANDARD_PIPELINE', False):
             self.assertNotIn(REGISTER_RULE, worker.output_rules('sv'))
 
 

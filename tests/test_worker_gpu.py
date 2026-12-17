@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import io
 import json
 import sqlite3
@@ -65,22 +66,26 @@ class WorkerGpuTests(unittest.TestCase):
                 worker.set_hardware(running, device=device, health=health)
             return json.loads(path.read_text())
 
+    @classic_pipeline
     def test_idle_asr_status_uses_generic_paused_gpu_text(self):
         data = self.hardware_status(gpu_enabled=False)
         self.assertIn('GPU pausad', data['asr_model'])
         self.assertNotIn('AMD', data['asr_model'])
 
+    @classic_pipeline
     def test_idle_asr_status_reports_missing_gpu_generically(self):
         data = self.hardware_status(gpu_enabled=True)
         self.assertIn('Ingen GPU hittad', data['asr_model'])
         self.assertNotIn('AMD', data['asr_model'])
         self.assertNotIn('NVIDIA', data['asr_model'])
 
+    @classic_pipeline
     def test_idle_asr_status_uses_detected_gpu_name(self):
         data = self.hardware_status(
             gpu_enabled=True, health={'status': 'ready', 'device': 'AMD Radeon RX 9070 XT'})
         self.assertIn('GPU: AMD Radeon RX 9070 XT', data['asr_model'])
 
+    @classic_pipeline
     def test_running_asr_status_uses_detected_gpu_name(self):
         data = self.hardware_status(
             gpu_enabled=True, health={'status': 'ready', 'device': 'Intel Arc Test'},

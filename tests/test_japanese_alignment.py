@@ -15,7 +15,7 @@ import wave
 
 sys.path[:0]=['/app','/ai']
 import aligned_source
-import dev1_readers
+import language_readers
 import forced_alignment
 import models_card
 import worker
@@ -33,7 +33,7 @@ def body(text='こんにちは、世界。',**edits):
 
 
 def region():
-    return {'start':0.,'end':20.,'language':'ja','reader':dict(dev1_readers.READERS['ja'])}
+    return {'start':0.,'end':20.,'language':'ja','reader':dict(language_readers.READERS['ja'])}
 
 
 def native_items():
@@ -46,7 +46,7 @@ class JapaneseTextTests(unittest.TestCase):
                 'alignment':'qwen3-forced-aligner','preserve_word_boundaries':True}
 
     def test_punctuation_and_native_word_times_survive_without_inserted_japanese_spaces(self):
-        rows=dev1_readers.timed_rows(self.reading(),region())
+        rows=language_readers.timed_rows(self.reading(),region())
         self.assertEqual(rows[0]['source'],'こんにちは、世界。')
         self.assertEqual([(w['start'],w['end']) for w in rows[0]['asr_words']],[(.1,.5),(.5,.9)])
         self.assertEqual(rows[0]['source_reader'],'kotoba-japanese')
@@ -57,7 +57,7 @@ class JapaneseTextTests(unittest.TestCase):
         text='「こんにちは、 CPU 世界！」'
         items=[{'text':'こんにちは','start':.1,'end':.3},{'text':'CPU','start':.3,'end':.6},
                {'text':'世界','start':.6,'end':.9}]
-        rows=dev1_readers.timed_rows(self.reading(text,items),region())
+        rows=language_readers.timed_rows(self.reading(text,items),region())
         self.assertEqual(rows[0]['source'],text)
 
     def test_missing_changed_extra_or_empty_alignment_tokens_are_rejected(self):
@@ -69,25 +69,25 @@ class JapaneseTextTests(unittest.TestCase):
     def test_zero_overlapping_and_out_of_bounds_native_times_are_not_repaired(self):
         for edit in [{'start':.5,'end':.5},{'start':.2,'end':.9},{'start':.5,'end':21.}]:
             with self.subTest(edit=edit),self.assertRaises(ValueError):
-                dev1_readers.timed_rows(self.reading(items=[native_items()[0],{**native_items()[1],**edit}]),region())
+                language_readers.timed_rows(self.reading(items=[native_items()[0],{**native_items()[1],**edit}]),region())
 
     def test_japanese_native_boundaries_allow_multiple_cues_instead_of_one_long_merged_word(self):
         text='こんにちは。'*5
         items=[{'text':'こんにちは','start':n*3.,'end':n*3.+2.} for n in range(5)]
-        rows=dev1_readers.timed_rows(self.reading(text,items),region())
+        rows=language_readers.timed_rows(self.reading(text,items),region())
         self.assertEqual(len(rows),5)
         self.assertEqual(''.join(r['source'] for r in rows),text)
         self.assertTrue(all(r['end']-r['start']==2. for r in rows))
 
     def test_english_japanese_plan_chooses_distinct_readers_and_existing_aligner(self):
-        plan=dev1_readers.plan({'status':'complete','duration_seconds':20.,'regions':[
+        plan=language_readers.plan({'status':'complete','duration_seconds':20.,'regions':[
             {'start':0.,'end':10.,'status':'candidate','language':'en'},
             {'start':10.,'end':20.,'status':'candidate','language':'ja'}]})
         self.assertEqual([r['reader']['id'] for r in plan],['parakeet-en-v2','kotoba-japanese'])
         self.assertEqual(plan[1]['reader']['timing'],'qwen3-forced-aligner')
 
     def test_japanese_model_is_in_gui_language_group_without_optional_toggle(self):
-        with patch.dict(os.environ,{'SUBSYNQ_EXPERIMENT':'dev1'}):
+        with patch.dict(os.environ,{'SUBSYNQ_PIPELINE':'standard'}):
             html=models_card.render_models_page({'models':[{'id':'kotoba-japanese','name':'kotoba-tech/kotoba-whisper-v2.0-faster',
                  'state':'present','enabled':True}]},'test-token')
         self.assertIn('Avskrift per språk',html);self.assertIn('Qwen tidsätter orden',html)
@@ -229,7 +229,7 @@ class JapaneseWorkerTests(unittest.TestCase):
                 models.qwen.side_effect=align
                 with patch.object(worker.subprocess,'run'),patch.object(worker,'release_cloud_gpu_memory'):
                     result=worker.read_language_region(job,Path('original'),models,device,region(),Path(folder)/'clip.wav')
-                    self.assertEqual(dev1_readers.timed_rows(result,region())[0]['source'],'こんにちは、世界。')
+                    self.assertEqual(language_readers.timed_rows(result,region())[0]['source'],'こんにちは、世界。')
                     self.assertFalse(models.create_whisper.return_value.transcribe.call_args.kwargs['word_timestamps'])
                     if device=='cloud-vast':models.create_whisper.assert_called_once_with('kotoba-tech/kotoba-whisper-v2.0-faster')
                     models.qwen.side_effect=RuntimeError('alignment unavailable')

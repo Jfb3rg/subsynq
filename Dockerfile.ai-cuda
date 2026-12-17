@@ -7,6 +7,7 @@ RUN pip install --no-cache-dir -c /tmp/constraints-worker.txt \
     && pip install --no-cache-dir nvidia-cublas-cu12==12.8.4.1 \
         nvidia-cudnn-cu12==9.10.2.21 nvidia-cuda-runtime-cu12==12.8.90 \
     && pip check
+RUN echo 'onnx-asr==0.13.0 --hash=sha256:086b6b8caf6986e23d80a992dec4066e4427df315345a0bb0f342002861141cd' | python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r /dev/stdin
 COPY app/ /app/
 COPY ai/ /ai/
 # The image never depends on the file modes of the source tree (a source file whose mode lacked read for everyone once made

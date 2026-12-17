@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import unittest
@@ -114,15 +115,18 @@ class EndToEndTests(unittest.TestCase):
             state.device = 'nvidia'
             return worker.translate({'id': -1}, rows())
 
+    @classic_pipeline
     def test_swedish_rows_come_out_exactly_as_spoken_and_the_others_are_translated(self):
         result = self.run_translate(LANGUAGES)
         self.assertEqual([row['sv'] for row in result],
                          ['God dag, min Späkel!', 'Vad fan?', 'är jävlar!', 'Vart ska du?', 'Hahaha!', 'Titta inte ner!'])
 
+    @classic_pipeline
     def test_when_the_language_step_gives_nothing_the_translation_is_unchanged(self):
         result = self.run_translate({i: 'none' for i in range(6)})
         self.assertEqual(result[1]['sv'], 'Vad i helvete?')
 
+    @classic_pipeline
     def test_an_english_target_never_runs_the_language_step(self):
         with patch.object(worker, 'identify_swedish_rows') as identify, patch.object(worker, 'MODEL_JOB') as state, \
                 patch.object(worker, 'call_ollama', side_effect=lambda request: {'response': json.dumps({'rows': [

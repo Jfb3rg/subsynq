@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -162,6 +163,7 @@ class TranslationEvidenceTests(unittest.TestCase):
         self.assertIn('NEVER evidence of untranslated target', request['system'])
         self.assertEqual(json.loads(request['prompt'])['rows'], self.rows)
 
+    @classic_pipeline
     def test_configured_reviewer_and_focused_prompt_do_not_replace_translation_model(self):
         verdict = {'flags': [], 'comparisons': [
             {'id': row['id'], 'source_meaning': row['source'], 'target_meaning': row['sv'],
@@ -278,6 +280,7 @@ class TranslationEvidenceTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         return folder.name, responses
 
+    @classic_pipeline
     def test_single_bad_row_is_repaired_then_full_candidate_is_reviewed_again(self):
         folder, responses = self.run_saved_review([flag(self.rows[1])], [])
         before = [dict(row) for row in self.rows]
@@ -292,6 +295,7 @@ class TranslationEvidenceTests(unittest.TestCase):
         self.assertEqual(self.rows[1]['sv'], 'Det här är min berättelse.')
         self.assertEqual(saved['repair_attempts'], 1)
 
+    @classic_pipeline
     def test_persisting_flag_after_repair_does_not_pass_even_for_one_row(self):
         final_row = {**self.rows[1], 'sv': 'Det här är min berättelse.'}
         folder, responses = self.run_saved_review([flag(self.rows[1])], [flag(final_row)])
@@ -304,6 +308,7 @@ class TranslationEvidenceTests(unittest.TestCase):
         self.assertEqual(saved['status'], 'unusable')
         self.assertEqual(self.rows[1]['sv'], 'Det här är mitt berättelse.')
 
+    @classic_pipeline
     def test_meaning_repair_still_requires_review_without_grammar_rewrite(self):
         responses = [
             {'response': json.dumps({'flags': [flag(self.rows[1], category='meaning')]})},
@@ -325,6 +330,7 @@ class TranslationEvidenceTests(unittest.TestCase):
         self.assertEqual(saved['rows'][1]['sv'], 'Det här är min berättelse.')
         self.assertEqual(self.rows[1]['sv'], 'Det här är mitt berättelse.')
 
+    @classic_pipeline
     def test_malformed_grammar_response_is_saved_before_parsing(self):
         responses = [
             {'response': json.dumps({'flags': [flag(self.rows[1])]})},
@@ -354,6 +360,7 @@ class TranslationEvidenceTests(unittest.TestCase):
         self.assertEqual(events[-1]['proposed'], 'Jag går.')
         self.assertEqual(events[-1]['status'], 'rejected')
 
+    @classic_pipeline
     def test_discarded_proposal_only_passes_after_new_clean_full_review(self):
         responses = [
             {'response': json.dumps({'flags': [flag(self.rows[0])]})},

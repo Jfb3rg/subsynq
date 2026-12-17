@@ -25,8 +25,8 @@ def _packet(before, after, indices, key, swapped):
             for label, row in [('a',left[i]),('b',right[i])]:
                 notes = target_grammar_notes(row[key])
                 if notes:entry['grammar_'+label] = notes
-                if os.getenv('SUBSYNQ_EXPERIMENT')=='dev1' and os.getenv('SUBSYNQ_DEV_SV_GUARD')=='1':
-                    from dev_swedish import agreement_facts
+                if os.getenv('SUBSYNQ_PIPELINE', 'standard')=='standard' and os.getenv('SUBSYNQ_SV_GUARD')=='1':
+                    from swedish_grammar import agreement_facts
                     facts = agreement_facts(row[key])
                     if facts:
                         entry['noun_indefinite_definite_plural_'+label] = facts

@@ -1,7 +1,7 @@
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
-from dev1_inventory import check_pause_words
+from speech_inventory import check_pause_words
 
 
 def cue(text, a, b):
@@ -18,7 +18,7 @@ class PauseWords(unittest.TestCase):
             spans.append({'start':1,'end':1.4})
         worker=Mock()
         plan={}
-        with patch('dev1_inventory.timed_rows', side_effect=[early_read,late_read]):
+        with patch('speech_inventory.timed_rows', side_effect=[early_read,late_read]):
             check_pause_words(worker,{},None,Mock(),device,None,[],{},rows,plan,Path('.'))
             check_pause_words(worker,{'id':1},None,Mock(),device,None,[record],{'speech':spans,'strict_speech':spans},rows,plan,Path('.'))
         for index, call in enumerate(worker.read_language_region.call_args_list):

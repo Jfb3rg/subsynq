@@ -23,7 +23,7 @@ def load_status(config):
         return None
     from language_packs import with_switches
     data = with_switches(data, config)
-    if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1':
+    if os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard':
         from model_pause import overlay
         return overlay(data,config)
     return data
@@ -110,7 +110,7 @@ def _version_text(model, lang):
     return f"<span class='muted'>{escape(t('models_version_unknown', lang))}</span>"
 
 
-_DEV1_FUNCTIONS = {
+_PIPELINE_FUNCTIONS = {
     'whisper-large-v3': (0, 0, 'models_function_map'),
     'silero-vad': (0, 1, 'models_function_specialist_vad'),
     'parakeet-english-v2': (1, 0, 'models_function_english'),
@@ -133,20 +133,21 @@ _DEV1_FUNCTIONS = {
     'qwen3-asr': (0, 2, 'models_function_language_check'),
     'voxlingua107-lid': (0, 3, 'models_function_third_language_check'),
     'mrx-dialogue-check': (0, 4, 'models_function_music_check'),
+    'translategemma-candidate': (6, 1, 'models_function_inactive'),
     'translategemma-translation': (6, 1, 'models_function_inactive'),
     'gemma-review': (3, 0, 'models_function_judge'),
 }
-_DEV1_GROUPS = ('audio', 'asr', 'timing', 'translation', 'review', 'other', 'inactive')
-_DEV1_GROUP_HEADINGS = {'translation': 'models_group_translation_review'}
+_PIPELINE_GROUPS = ('audio', 'asr', 'timing', 'translation', 'review', 'other', 'inactive')
+_PIPELINE_GROUP_HEADINGS = {'translation': 'models_group_translation_review'}
 
 
-def _dev1_group_heading(name):
-    return _DEV1_GROUP_HEADINGS.get(name, 'models_group_' + name)
+def _standard_group_heading(name):
+    return _PIPELINE_GROUP_HEADINGS.get(name, 'models_group_' + name)
 
 
-def _dev1_function(model):
-    if model.get('id') in _DEV1_FUNCTIONS:
-        return _DEV1_FUNCTIONS[model['id']]
+def _standard_function(model):
+    if model.get('id') in _PIPELINE_FUNCTIONS:
+        return _PIPELINE_FUNCTIONS[model['id']]
     return {'translation': (3, 0, 'models_function_translate'),
             'review': (4, 0, 'models_function_judge'),
             'candidate': (4, 3, 'models_function_candidate'),
@@ -155,6 +156,8 @@ def _dev1_function(model):
 
 
 def _pause_button(model, token, lang):
+    if not model.get("id"):
+        return ""
     value = "0" if model.get("paused") else "1"
     label = t("models_resume" if model.get("paused") else "models_pause", lang)
     return ("<form action='/models/pause' method='post' style='display:inline'>"
@@ -192,22 +195,24 @@ def _actions(model, token, lang):
 
 
 def _row_state(model, lang):
+    if model.get("paused"):
+        return _state_text(model, lang)
     if model.get("optional") and not model.get("enabled"):
         return t("models_pack_off_disk", lang) if model.get("state") == "present" else t("models_pack_off", lang)
     return _state_text(model, lang)
 
 
-def _model_table_body(models, lang, dev1, token=""):
-    ordered = sorted(models, key=lambda model: _dev1_function(model)[:2]) if dev1 else models
+def _model_table_body(models, lang, standard, token=""):
+    ordered = sorted(models, key=lambda model: _standard_function(model)[:2]) if standard else models
     rows, previous_group = [], None
     for model in ordered:
-        if dev1:
-            group, _, function = _dev1_function(model)
+        if standard:
+            group, _, function = _standard_function(model)
             if group != previous_group:
                 if previous_group is not None:
                     rows.append('</tbody>')
                 rows.append("<tbody><tr><th scope='rowgroup' colspan='5'>" +
-                            escape(t(_dev1_group_heading(_DEV1_GROUPS[group]), lang)) + '</th></tr>')
+                            escape(t(_standard_group_heading(_PIPELINE_GROUPS[group]), lang)) + '</th></tr>')
                 previous_group = group
             purpose = t(function, lang)
         else:
@@ -216,9 +221,9 @@ def _model_table_body(models, lang, dev1, token=""):
             f"<tr><td>{escape(str(model.get('label', '')))}<br><small class='muted'>{escape(str(model.get('name', '')))}</small></td>"
             f"<td class='muted'>{escape(purpose)}</td>"
             f"<td>{escape(str(model.get('size_gb', '')))} GB</td><td>{escape(_row_state(model, lang))}</td>"
-            f"<td>{_version_text(model, lang)}{_actions(model, token, lang) if dev1 else ''}</td></tr>")
+            f"<td>{_version_text(model, lang)}{_actions(model, token, lang) if standard else ''}</td></tr>")
     body = ''.join(rows)
-    return body + '</tbody>' if dev1 and models else '<tbody>' + body + '</tbody>'
+    return body + '</tbody>' if standard and models else '<tbody>' + body + '</tbody>'
 
 
 def model_group(model):
@@ -233,13 +238,13 @@ def model_group(model):
     return "other"
 
 
-def render_model_groups(models, lang="sv", dev1=None, token=""):
-    if dev1 is None:
-        dev1 = os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1'
-    if dev1:
-        order = tuple((_dev1_group_heading(name), name) for name in _DEV1_GROUPS)
-        key_of = lambda model: _DEV1_GROUPS[_dev1_function(model)[0]]
-        members = sorted(models, key=lambda model: _dev1_function(model)[:2])
+def render_model_groups(models, lang="sv", standard=None, token=""):
+    if standard is None:
+        standard = os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard'
+    if standard:
+        order = tuple((_standard_group_heading(name), name) for name in _PIPELINE_GROUPS)
+        key_of = lambda model: _PIPELINE_GROUPS[_standard_function(model)[0]]
+        members = sorted(models, key=lambda model: _standard_function(model)[:2])
     else:
         order = tuple(('models_group_' + name, name) for name in ("audio", "translation", "review", "other"))
         key_of = model_group
@@ -255,7 +260,7 @@ def render_model_groups(models, lang="sv", dev1=None, token=""):
             "<div class='mcard'>"
             f"<div class='mname'>{escape(str(m.get('label', '')))}<br><small class='muted'>{escape(str(m.get('name', '')))}</small></div>"
             f"<div class='mmeta'><span>{escape(str(m.get('size_gb', '')))} GB</span><span>{escape(_row_state(m, lang))}</span><span>{_version_text(m, lang)}</span></div>"
-            + (_actions(m, token, lang) if dev1 else "") + "</div>"
+            + (_actions(m, token, lang) if standard else "") + "</div>"
             for m in groups[name])
         blocks.append(f"<div class='mgroup'><h3>{escape(t(label_key, lang))}</h3><div class='mgrid'>{cards}</div></div>")
     return f"<div class='model-groups'>{''.join(blocks)}</div>" if blocks else ""
@@ -287,10 +292,10 @@ def render_models_page(status, token, lang="sv", requested=""):
                f"<h2>{escape(t('models_page_heading', lang))}</h2>"+render_storage_summary(lang)+"</div>")
     if not status:
         return (f"<div class='card'>{heading}<p class='muted'>{escape(t('models_page_no_status', lang))}</p></div>")
-    dev1 = os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1'
-    models = list(status.get("models", [])) if dev1 else [m for m in status.get("models", []) if not m.get("optional")]
-    rows = _model_table_body(models, lang, dev1, token)
-    groups_html = render_model_groups(models, lang, dev1, token)
+    standard = os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard'
+    models = list(status.get("models", [])) if standard else [m for m in status.get("models", []) if not m.get("optional")]
+    rows = _model_table_body(models, lang, standard, token)
+    groups_html = render_model_groups(models, lang, standard, token)
     errors = "".join(f"<p class='error'>{escape(t('models_catalogue_error', lang).format(error=e))}</p>"
                      for e in status.get("catalogue_errors", []))
     notices = ""
@@ -300,11 +305,11 @@ def render_models_page(status, token, lang="sv", requested=""):
         notices += f"<p class='success' role='status'>{escape(str(status['notice']))}</p>"
     listed = (
         f"<div class='card'>{heading}"
-        f"<p class='muted'>{escape(t('models_dev1_intro' if dev1 else 'models_page_intro', lang))}</p>"
+        f"<p class='muted'>{escape(t('models_standard_intro' if standard else 'models_page_intro', lang))}</p>"
         f"<p class='muted'>{escape(t('models_page_source', lang).format(path=status.get('source') or '–'))}</p>"
         f"{errors}{notices}"
         f"{groups_html}"
-        f"<table class='models-table'><thead><tr><th>{escape(t('models_col_model', lang))}</th><th>{escape(t('models_col_function' if dev1 else 'models_col_used_by', lang))}"
+        f"<table class='models-table'><thead><tr><th>{escape(t('models_col_model', lang))}</th><th>{escape(t('models_col_function' if standard else 'models_col_used_by', lang))}"
         f"</th><th>{escape(t('models_col_size', lang))}</th><th>{escape(t('models_col_state', lang))}</th>"
         f"<th>{escape(t('models_col_version', lang))}</th></tr></thead>"
         f"{rows}</table></div>")
@@ -356,7 +361,7 @@ def render_models_page(status, token, lang="sv", requested=""):
                + f"<table><tbody>{boxes}</tbody></table>"
                f"<p><button type='submit' class='danger small-button' onclick=\"return confirm('{confirm}')\">"
                f"{escape(t('models_remove_button', lang))}</button></p></form></div>")
-    return listed + ('' if dev1 else render_language_packs(status, token, lang)) + update + old
+    return listed + ('' if standard else render_language_packs(status, token, lang)) + update + old
 
 
 _LANGUAGE_NAMES = {

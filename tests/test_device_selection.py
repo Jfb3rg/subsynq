@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import io
 import json
 import sqlite3
@@ -22,6 +23,7 @@ class DeviceSelectionTests(unittest.TestCase):
                 self.assertEqual(worker.select_job_hardware({'id': 1}, choice), (None, False))
         probe.assert_not_called()
 
+    @classic_pipeline
     def test_auto_and_explicit_gpu_use_available_gpu(self):
         with patch.object(worker, 'gpu_health', return_value={'ready': True}):
             for choice in ('auto', 'amd-rx-9070-xt'):
@@ -67,6 +69,7 @@ class DeviceSelectionTests(unittest.TestCase):
             worker.call_ollama(request)
         return json.loads(opening.call_args.args[0].data)
 
+    @classic_pipeline
     def test_memory_mapped_weights_are_used_only_for_local_cpu_runs(self):
         base = {'model': 'reviewer', 'options': {'num_ctx': 8192}}
         for device in ('cloud-vast', 'cloud-cpu-vast', 'cloud-runpod', 'cloud-cpu-runpod',

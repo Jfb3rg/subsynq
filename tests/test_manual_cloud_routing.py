@@ -22,7 +22,7 @@ class ManualCloudRoutingTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.database = make_database(self.root)
-        for name, value in [('DATABASE', self.database), ('DEV1_EXPERIMENT', True),
+        for name, value in [('DATABASE', self.database), ('STANDARD_PIPELINE', True),
                             ('_KEPT_CLOUD', None), ('_SESSION_IN_USE', False), ('MODEL_JOB', SimpleNamespace())]:
             context = patch.object(worker, name, value)
             context.start()
@@ -62,12 +62,12 @@ class ManualCloudRoutingTests(unittest.TestCase):
         initialize_jobs(database)
         with sqlite3.connect(database) as db:
             db.execute('CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)')
-        with patch.dict(worker.os.environ, {'SUBSYNQ_EXPERIMENT': 'dev1'}):
+        with patch.dict(worker.os.environ, {'SUBSYNQ_PIPELINE': 'standard'}):
             initialize_jobs(database)
             job_execution.save(database, 'cpu')
             queued = enqueue_job(database, '/tv/new.mkv', 'new')
             job_execution.save(database, 'cloud-gpu')
-            restarted = enqueue_restart(database, '/tv/another.mkv', 'another', '/tv/another.ai.dev1.sv.srt')
+            restarted = enqueue_restart(database, '/tv/another.mkv', 'another', '/tv/another.ai.preview.sv.srt')
         with sqlite3.connect(database) as db:
             modes = dict(db.execute('SELECT id, execution_mode FROM subtitle_jobs'))
         self.assertEqual(modes[queued], 'cpu')
@@ -80,7 +80,7 @@ class ManualCloudRoutingTests(unittest.TestCase):
                 patch.object(worker, 'gpu_health', return_value=health):
             preference = worker.job_hardware_preference('cloud-vast')
             self.assertEqual(worker.select_job_hardware({}, preference), (health, True))
-            worker.require_dev1_device('nvidia-cuda')
+            worker.require_standard_device('nvidia-cuda')
         self.assertEqual(worker.job_hardware_preference('cpu', {'execution_mode': 'cpu'}), 'cpu')
 
     def test_ready_manual_session_is_used_even_when_saved_local_preference_differs(self):

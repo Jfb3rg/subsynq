@@ -7,7 +7,7 @@ APP_IMAGES = {'Dockerfile': '/app', 'Dockerfile.ai': '/app /ai', 'Dockerfile.ai-
 
 class ImageModesTests(unittest.TestCase):
     """The worker runs as another user than the one that owns the source tree. A source file whose mode lacked read for everyone made
-    the dev worker fail to import it and restart 449 times in a row (2026-10-16), so an image must not depend on those modes."""
+    the pipeline worker fail to import it and restart 449 times in a row (2026-10-16), so an image must not depend on those modes."""
 
     def test_images_make_the_copied_sources_readable_after_copying_them(self):
         present = [name for name in APP_IMAGES if (ROOT / name).exists()]

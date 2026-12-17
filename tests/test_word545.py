@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = ['/app', '/ai', str(ROOT/'app'), str(ROOT/'ai')]
-import dev1_word_check as c
+import word_check as c
 
 
 def words(text, start=1., end=2.):
@@ -26,15 +26,15 @@ WORKER = NS(QWEN_TO_WHISPER={'english': 'en', 'swedish': 'sv'})
 
 
 def piano(result):
-    module = ModuleType('dev_piano')
+    module = ModuleType('pianissimo_reader')
     module.witness = Mock(return_value=result)
-    return patch.dict(sys.modules, dev_piano=module)
+    return patch.dict(sys.modules, pianissimo_reader=module)
 
 
 class Setting(unittest.TestCase):
     def reload(self, env):
         with patch.dict(os.environ, env, clear=False):
-            for key in ('SUBSYNQ_DEV_WORD_CHECK', 'SUBSYNQ_DEV_WORD_GUARD'):
+            for key in ('SUBSYNQ_WORD_CHECK', 'SUBSYNQ_WORD_GUARD'):
                 if key not in env:
                     os.environ.pop(key, None)
             importlib.reload(c)
@@ -42,19 +42,19 @@ class Setting(unittest.TestCase):
 
     def tearDown(self):
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop('SUBSYNQ_DEV_WORD_GUARD', None)
-            os.environ.pop('SUBSYNQ_DEV_WORD_CHECK', None)
+            os.environ.pop('SUBSYNQ_WORD_GUARD', None)
+            os.environ.pop('SUBSYNQ_WORD_CHECK', None)
             importlib.reload(c)
 
     def test_guard_off_keeps_old_modes(self):
         self.assertEqual(self.reload({}), ('off', False))
-        self.assertEqual(self.reload({'SUBSYNQ_DEV_WORD_CHECK': 'report'}), ('report', False))
+        self.assertEqual(self.reload({'SUBSYNQ_WORD_CHECK': 'report'}), ('report', False))
 
     def test_guard_gives_apply(self):
-        self.assertEqual(self.reload({'SUBSYNQ_DEV_WORD_GUARD': '1'}), ('apply', True))
-        self.assertEqual(self.reload({'SUBSYNQ_DEV_WORD_GUARD': '1', 'SUBSYNQ_DEV_WORD_CHECK': 'report'}),
+        self.assertEqual(self.reload({'SUBSYNQ_WORD_GUARD': '1'}), ('apply', True))
+        self.assertEqual(self.reload({'SUBSYNQ_WORD_GUARD': '1', 'SUBSYNQ_WORD_CHECK': 'report'}),
                          ('report', True))
-        self.assertEqual(self.reload({'SUBSYNQ_DEV_WORD_GUARD': 'yes'}), ('off', False))
+        self.assertEqual(self.reload({'SUBSYNQ_WORD_GUARD': 'yes'}), ('off', False))
 
 
 class Witness(unittest.TestCase):
@@ -68,7 +68,7 @@ class Witness(unittest.TestCase):
         with piano({}):
             for lang in ('no', 'nn', 'nb'):
                 self.assertEqual(c.choose_witness(WORKER, lang), ('pianissimo', 'parakeet'))
-        with patch.dict(sys.modules, dev_piano=None):
+        with patch.dict(sys.modules, pianissimo_reader=None):
             self.assertEqual(c.choose_witness(WORKER, 'no'), (None, 'witness_missing'))
 
     def test_other_languages(self):
@@ -88,7 +88,7 @@ class Witness(unittest.TestCase):
         with piano({'text': 'han kom heim', 'language': 'nn','device':c.LOCAL_GPU}) as _:
             out = c.read_witness(WORKER, {'id': 1}, models, c.LOCAL_GPU, 'pianissimo', 'clip.wav')
             self.assertEqual(out['language'], 'no')
-            sys.modules['dev_piano'].witness.assert_called_once_with(WORKER, {'id': 1}, c.LOCAL_GPU, 'clip.wav')
+            sys.modules['pianissimo_reader'].witness.assert_called_once_with(WORKER, {'id': 1}, c.LOCAL_GPU, 'clip.wav')
         models.qwen.assert_not_called()
 
 

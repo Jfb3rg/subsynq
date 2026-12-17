@@ -9,8 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app', '/ai']
-import dev1_readers
-import dev1_reread
+import language_readers
+import specialist_reread
 import source_vote
 import worker
 
@@ -103,7 +103,7 @@ def row(source='Most filmots, they lead the city, but not you.', **extra):
 class FlowTests(unittest.TestCase):
     def job(self, media):
         return {'id': -750, 'media_path': str(media), 'language_reader_plan': {'status': 'complete', 'windows': [
-            {'start': 0., 'end': 60., 'language': 'en', 'reader': dict(dev1_readers.READERS['en'])}]}}
+            {'start': 0., 'end': 60., 'language': 'en', 'reader': dict(language_readers.READERS['en'])}]}}
 
     def run_reread(self, *, device='cpu', v2='Most flameouts, they leave the city, but not you.', qwen='Most flameouts, they leave the city, but not you.', rows=None,
                    vote=True, qwen_paused=False, cloud_gpu=False, qwen_healthy=True):
@@ -112,10 +112,10 @@ class FlowTests(unittest.TestCase):
             media.touch()
             job, rows = self.job(media), rows or [row()]
             before = deepcopy(rows)
-            for name, value in (('DEV1_EXPERIMENT', True), ('REREAD_ENABLED', True), ('SECOND_READER_ENABLED', True), ('SOURCE_VOTE_ENABLED', vote)):
+            for name, value in (('STANDARD_PIPELINE', True), ('REREAD_ENABLED', True), ('SECOND_READER_ENABLED', True), ('SOURCE_VOTE_ENABLED', vote)):
                 stack.enter_context(patch.object(worker, name, value, create=True))
             stack.enter_context(patch.object(worker.MODEL_JOB, 'device', device, create=True))
-            for name in ('release_language_model_before_asr', 'release_cloud_gpu_memory', 'check_cancelled', 'update_job', 'trim_cpu_allocator', 'require_dev1_device', 'qwen_unload'):
+            for name in ('release_language_model_before_asr', 'release_cloud_gpu_memory', 'check_cancelled', 'update_job', 'trim_cpu_allocator', 'require_standard_device', 'qwen_unload'):
                 stack.enter_context(patch.object(worker, name))
             stack.enter_context(patch.object(worker, 'audio_map', return_value='0:a:0'))
             stack.enter_context(patch.object(worker, 'is_cloud_cpu', return_value=False))
@@ -153,11 +153,11 @@ class FlowTests(unittest.TestCase):
 
     def test_the_corrected_row_is_resolved_for_the_source_check_and_a_row_nobody_confirmed_is_not(self):
         job, rows, *_ = self.run_reread()
-        self.assertEqual(dev1_reread.unresolved_specialist_rows(rows, job['reread_rows'], [1]), set())
+        self.assertEqual(specialist_reread.unresolved_specialist_rows(rows, job['reread_rows'], [1]), set())
         record = {'id': 1, 'current': 'old words', 'readings': [], 'vote': {'before': 'something else', 'after': rows[0]['source']}}
-        self.assertEqual(dev1_reread.unresolved_specialist_rows(rows, [record], [1]), {1})
+        self.assertEqual(specialist_reread.unresolved_specialist_rows(rows, [record], [1]), {1})
         record['vote'] = {'before': 'old words', 'after': 'not this row'}
-        self.assertEqual(dev1_reread.unresolved_specialist_rows(rows, [record], [1]), {1})
+        self.assertEqual(specialist_reread.unresolved_specialist_rows(rows, [record], [1]), {1})
 
     def test_one_reader_alone_or_two_that_disagree_change_nothing(self):
         for options in ({'qwen': ''}, {'v2': ''}, {'qwen': 'Most film moths, they live in the city, but not you.'}, {'qwen_healthy': False}, {'qwen_paused': True}):
@@ -201,8 +201,8 @@ class FlowTests(unittest.TestCase):
         job, rows, before, changed, *_ = self.run_reread(rows=[cue], v2=candidate, qwen=candidate)
         self.assertEqual(changed, [])
         self.assertEqual(rows, [{**before[0], 'source_unclear': True}])
-        self.assertEqual(dev1_reread.unresolved_specialist_rows(rows, job['reread_rows'], [1]), {1})
-        with patch.object(worker, 'DEV1_EXPERIMENT', True):
+        self.assertEqual(specialist_reread.unresolved_specialist_rows(rows, job['reread_rows'], [1]), {1})
+        with patch.object(worker, 'STANDARD_PIPELINE', True):
             entries = worker.collect_doubtful_rows(job, rows)
         self.assertEqual(len(entries), 1)
         self.assertIn('negation', entries[0]['reason'])

@@ -2,7 +2,7 @@ import copy
 import unittest
 from unittest.mock import Mock, patch
 
-import dev1_timing_comparison as comparison
+import timing_comparison as comparison
 
 
 class TimingComparisonTests(unittest.TestCase):

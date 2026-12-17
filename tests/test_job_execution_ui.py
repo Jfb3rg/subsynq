@@ -34,7 +34,7 @@ class JobExecutionRouteTests(unittest.TestCase):
             context = patch.object(server, name, value)
             context.start()
             self.addCleanup(context.stop)
-        context = patch.dict(os.environ, {'SUBSYNQ_EXPERIMENT': 'dev1'})
+        context = patch.dict(os.environ, {'SUBSYNQ_PIPELINE': 'standard'})
         context.start()
         self.addCleanup(context.stop)
         initialize_jobs(self.database)
@@ -112,7 +112,7 @@ class JobExecutionRouteTests(unittest.TestCase):
             db.row_factory = sqlite3.Row
             job = dict(db.execute('SELECT * FROM subtitle_jobs').fetchone())
         self.assertEqual(job['execution_mode'], 'auto')
-        with patch.object(worker, 'DATABASE', self.database), patch.object(worker, 'DEV1_EXPERIMENT', True), \
+        with patch.object(worker, 'DATABASE', self.database), patch.object(worker, 'STANDARD_PIPELINE', True), \
                 patch.object(worker, 'NATIVE_CUDA_ENABLED', False), \
                 patch.object(worker, 'gpu_health', return_value=None), \
                 patch.object(worker, 'verified_amd_configured', return_value=False), \

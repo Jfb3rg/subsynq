@@ -4,11 +4,11 @@ from pathlib import Path
 
 MEDIA_ROOTS = (Path('/movies'), Path('/tv'), Path('/extra'))
 VIDEO_SUFFIXES = {'.mkv', '.mp4', '.avi', '.m4v', '.mov', '.ts', '.webm'}
-DEV1_SUFFIX = re.compile(r'\.dev1\.(?:ai\.(?:sv|en)|(?:sv|en)\.ai)\.srt$')
+PREVIEW_SUFFIX = re.compile(r'\.preview\.(?:ai\.(?:sv|en)|(?:sv|en)\.ai)\.srt$')
 
 
 def isolated():
-    return os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1'
+    return os.environ.get('SUBSYNQ_OUTPUT_MODE') == 'preview'
 
 
 def subtitle_candidates(media, language='sv'):
@@ -23,19 +23,19 @@ def subtitle_candidates(media, language='sv'):
     if base is None:
         raise ValueError('Videon ligger utanför de anslutna biblioteken.')
     # Keep the full filename including extension so MKV/MP4 with the same
-    paths = (media.with_name(media.name+f'.dev1.ai.{language}.srt'),
-             media.with_name(media.name+f'.dev1.{language}.ai.srt'))
+    paths = (media.with_name(media.name+f'.preview.ai.{language}.srt'),
+             media.with_name(media.name+f'.preview.{language}.ai.srt'))
     for path in paths:
         if path.is_symlink() or not path.resolve().is_relative_to(base.resolve()):
             raise ValueError('Undertextens resultatväg är en otillåten länk.')
     return paths
 
 
-def dev1_media_for_subtitle(path):
+def preview_media_for_subtitle(path):
     path = Path(path)
-    if path.is_symlink() or not DEV1_SUFFIX.search(path.name):
+    if path.is_symlink() or not PREVIEW_SUFFIX.search(path.name):
         return None
-    media = path.with_name(DEV1_SUFFIX.sub('', path.name))
+    media = path.with_name(PREVIEW_SUFFIX.sub('', path.name))
     if media.suffix.lower() not in VIDEO_SUFFIXES or media.is_symlink() or not media.is_file():
         return None
     return media

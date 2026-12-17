@@ -14,17 +14,17 @@ from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app', '/ai']
 import cpu_performance
-import dev1_gap_words
-import dev1_inventory
-import dev1_region_routing
-import dev1_reuse as nb_reuse
-import dev1_short_gaps
-import dev1_timing
+import gap_words
+import speech_inventory
+import region_routing
+import reader_reuse as nb_reuse
+import short_gaps
+import reader_timing
 import language_inventory
 import worker
-from dev1_readers import reader_for
-from dev1_region_routing import DIRECT_METHOD
-from dev1_specialist_retry import review
+from language_readers import reader_for
+from region_routing import DIRECT_METHOD
+from specialist_retry import review
 from model_pause import ModelPaused
 
 RETRY = frozenset({'retry'})
@@ -154,16 +154,16 @@ class SwitchTests(unittest.TestCase):
             output = io.StringIO()
             with contextlib.redirect_stderr(output):
                 self.assertEqual(nb_reuse.parse(value), OFF)
-            self.assertIn('SUBSYNQ_DEV_REUSE_NB', output.getvalue())
+            self.assertIn('SUBSYNQ_REUSE_NB', output.getvalue())
 
     def test_the_switch_is_read_once_at_import(self):
         for value, expected in (('gap', "['gap']"), ('both', "['gap', 'retry']"), ('nej', '[]'), (None, '[]')):
-            env = {key: item for key, item in os.environ.items() if key != 'SUBSYNQ_DEV_REUSE_NB'}
+            env = {key: item for key, item in os.environ.items() if key != 'SUBSYNQ_REUSE_NB'}
             env['PYTHONPATH'] = os.pathsep.join(['/app', '/ai'])
             if value is not None:
-                env['SUBSYNQ_DEV_REUSE_NB'] = value
-            result = subprocess.run([sys.executable, '-B', '-c', 'import os, dev1_reuse;'
-                                     'os.environ["SUBSYNQ_DEV_REUSE_NB"]="both";print(sorted(dev1_reuse.MODE))'],
+                env['SUBSYNQ_REUSE_NB'] = value
+            result = subprocess.run([sys.executable, '-B', '-c', 'import os, reader_reuse;'
+                                     'os.environ["SUBSYNQ_REUSE_NB"]="both";print(sorted(reader_reuse.MODE))'],
                                     env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(result.stdout.strip(), expected, result.stderr)
 
@@ -177,7 +177,7 @@ class SwitchTests(unittest.TestCase):
                 self.assertTrue(job_performance.CODE.fullmatch(f'nb_reuse_{transition}_{key}'), key)
 
     def test_every_model_call_between_retry_and_read_batch_releases_held_weights_first(self):
-        lines = inspect.getsource(dev1_region_routing.route).splitlines()
+        lines = inspect.getsource(region_routing.route).splitlines()
         calls = [i for i, line in enumerate(lines)
                  if re.search(r'=models\.qwen\(|=worker\.whisper_language_batch\(', line)]
         self.assertEqual(len(calls), 3)
@@ -216,15 +216,15 @@ class RetryTransitionTests(Base):
         inventory = {'method': language_inventory.METHOD, 'status': 'complete', 'generator_exhausted': True,
                      'transcribe_calls': 1, 'input_scope': 'entire_selected_audio_track', 'duration_seconds': 38.,
                      'languages': ['no'], 'audio_sha256': '0' * 64}
-        with patch.object(nb_reuse, 'MODE', mode), patch.object(dev1_inventory, 'route', route), \
-                patch.object(dev1_inventory, 'recover_routing', recover), \
+        with patch.object(nb_reuse, 'MODE', mode), patch.object(speech_inventory, 'route', route), \
+                patch.object(speech_inventory, 'recover_routing', recover), \
                 patch.object(worker, 'UNREAD_SPEECH_ENABLED', True), \
                 patch.object(worker, 'check_cancelled', cancelled), patch.object(worker, 'update_job'), \
                 patch.object(worker, 'save_asr_trace'), patch.object(worker, 'release_cloud_gpu_memory'), \
                 patch.object(worker, 'read_language_region', read), \
-                patch.object(dev1_timing, 'align_result', side_effect=lambda *args: args[-1]), \
+                patch.object(reader_timing, 'align_result', side_effect=lambda *args: args[-1]), \
                 patch('language_packs.load', return_value={}), patch('language_packs.reader_ready', return_value=True):
-            rows = dev1_inventory.read_inventory(worker, job, Path('original'), self.models, 'cpu', inventory,
+            rows = speech_inventory.read_inventory(worker, job, Path('original'), self.models, 'cpu', inventory,
                                                  self.folder)
         return rows, job['language_reader_plan'], read.windows
 
@@ -330,7 +330,7 @@ class RetryTransitionTests(Base):
             with self.subTest(error=error.__name__, reason=reason):
                 self.weights.events.clear()
                 job_plan = {}
-                original = dev1_inventory.read_inventory
+                original = speech_inventory.read_inventory
 
                 def keep_plan(worker_, job, *args):
                     try:
@@ -338,7 +338,7 @@ class RetryTransitionTests(Base):
                     finally:
                         job_plan.update(job.get('language_reader_plan') or {})
 
-                with patch.object(dev1_inventory, 'read_inventory', keep_plan), self.assertRaises(error):
+                with patch.object(speech_inventory, 'read_inventory', keep_plan), self.assertRaises(error):
                     self.run_inventory(RETRY, **options)
                 record = self.outcome(job_plan)
                 self.assertEqual((record['outcome'], record.get('reason')), (outcome, reason))
@@ -402,11 +402,11 @@ class GapTransitionTests(Base):
         gap_units = [{'status': 'unconfirmed_gap', 'start': 30., 'end': 31.}] if gaps else []
         with patch.object(nb_reuse, 'MODE', mode):
             with nb_reuse.window(self.models, 'gap', {'id': job_id}, device, plan):
-                dev1_short_gaps.recover_unread_language(fw, job, Path('media'), self.models, device, audio,
+                short_gaps.recover_unread_language(fw, job, Path('media'), self.models, device, audio,
                                                         routing, rows, plan, self.folder)
                 self.after_unread = self.models.active
                 state['gap'] = True
-                dev1_gap_words.check_gap_words(fw, job, Path('media'), self.models, device, audio, gap_units,
+                gap_words.check_gap_words(fw, job, Path('media'), self.models, device, audio, gap_units,
                                                plan, self.folder)
         return rows, plan, read.windows
 
@@ -516,14 +516,14 @@ class GapTransitionTests(Base):
                      'languages': ['no'], 'audio_sha256': '0' * 64}
         job = {'id': 5}
         with patch.object(nb_reuse, 'MODE', GAP), \
-                patch.object(dev1_inventory, 'route', return_value=([region('no', 0., 18.)], audio)), \
-                patch.object(dev1_short_gaps, 'recover_unread_language', unread), \
+                patch.object(speech_inventory, 'route', return_value=([region('no', 0., 18.)], audio)), \
+                patch.object(short_gaps, 'recover_unread_language', unread), \
                 patch.object(worker, 'UNREAD_SPEECH_ENABLED', True), patch.object(worker, 'check_cancelled'), \
                 patch.object(worker, 'update_job'), patch.object(worker, 'save_asr_trace'), \
                 patch.object(worker, 'release_cloud_gpu_memory'), patch.object(worker, 'read_language_region', read), \
-                patch.object(dev1_timing, 'align_result', side_effect=lambda *args: args[-1]), \
+                patch.object(reader_timing, 'align_result', side_effect=lambda *args: args[-1]), \
                 self.assertRaisesRegex(ValueError, 'ingen tidsatt avskrift'):
-            dev1_inventory.read_inventory(worker, job, Path('original'), self.models, 'cpu', inventory, self.folder)
+            speech_inventory.read_inventory(worker, job, Path('original'), self.models, 'cpu', inventory, self.folder)
         record, = job['language_reader_plan']['nb_reuse']['transitions']
         self.assertEqual((record['transition'], record['outcome'], record['reason']), ('gap', 'not_offered', 'error'))
         self.clean()

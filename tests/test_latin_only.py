@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -61,6 +62,7 @@ class GateTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    @classic_pipeline
     def test_a_clean_reviewer_still_gets_the_leftover_flagged_in_the_audit(self):
         audit = []
         worker.assess_translation_quality([dict(row) for row in GUARDIANS], audit=audit, whole_file=True)
@@ -84,11 +86,13 @@ class GateTests(unittest.TestCase):
             worker.review_and_save_translation({'id': 9, 'spoken_swedish_ids': []}, rows, final=final)
             return rows
 
+    @classic_pipeline
     def test_a_repair_that_writes_latin_letters_passes(self):
         fixes = {0: 'Jag måste resa genom hela det forna Sovjetunionen på två veckor.', 6: 'Vi är precis som du, Ler.', 7: 'Jag heter Nikolaj, förresten.'}
         rows = self.run_gate(lambda row: fixes.get(row['id'], row['sv']), final=False)
         self.assertEqual([row['sv'] for row in rows if row['id'] in fixes], list(fixes.values()))
 
+    @classic_pipeline
     def test_a_repair_that_leaves_cyrillic_refuses_the_file_even_on_the_last_attempt(self):
         for final in (False, True):
             with self.assertRaisesRegex(worker.SourceQualityError, 'ett annat skrivsystem'):

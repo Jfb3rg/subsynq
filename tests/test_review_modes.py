@@ -41,7 +41,7 @@ class LightReviewTests(unittest.TestCase):
             calls['repair'].append(sorted(f['id'] for f in found))
             return [{**r, target_key: (repaired or {}).get(r['id'], r[target_key])} for r in candidate]
         job = {'id': -780, 'spoken_swedish_ids': list(spoken)}
-        with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': mode}), patch.object(worker, 'DEV1_EXPERIMENT', True), \
+        with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': mode}), patch.object(worker, 'STANDARD_PIPELINE', True), \
                 patch.object(worker, 'QUALITY_REPORTS', Path(folder)), patch.object(worker, 'assess_translation_quality', side_effect=assess), \
                 patch.object(worker, 'checked_translation_repair', side_effect=repair), patch.object(worker, 'call_ollama', side_effect=lambda r: calls.__setitem__('ollama', calls['ollama'] + 1)), \
                 patch.object(worker, 'check_cancelled'):
@@ -85,7 +85,7 @@ class LightReviewTests(unittest.TestCase):
     def test_a_review_that_cannot_answer_does_not_stop_the_job_in_these_modes(self):
         items = rows()
         job = {'id': -781, 'spoken_swedish_ids': []}
-        with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': 'once'}), patch.object(worker, 'DEV1_EXPERIMENT', True), \
+        with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': 'once'}), patch.object(worker, 'STANDARD_PIPELINE', True), \
                 patch.object(worker, 'QUALITY_REPORTS', Path(folder)), patch.object(worker, 'check_cancelled'), \
                 patch.object(worker, 'assess_translation_quality', side_effect=worker.SourceQualityError('Granskaren gav inget giltigt svar.')):
             worker.review_and_save_translation(job, items)
@@ -95,7 +95,7 @@ class LightReviewTests(unittest.TestCase):
 
     def test_a_translate_and_review_in_these_modes_never_starts_a_second_attempt(self):
         for mode in ('off', 'once'):
-            with self.subTest(mode=mode), patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': mode}), patch.object(worker, 'DEV1_EXPERIMENT', True), \
+            with self.subTest(mode=mode), patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': mode}), patch.object(worker, 'STANDARD_PIPELINE', True), \
                     patch.object(worker, 'translate', side_effect=lambda job, items, **k: [dict(r, sv=f'Sv {r["id"]}') for r in items]), \
                     patch.object(worker, 'restore_source_punctuation'), patch.object(worker, 'check_cancelled'), \
                     patch.object(worker, 'review_and_save_translation') as review, patch.object(worker, 'retry_translation') as retry:
@@ -137,7 +137,7 @@ class UncertainRowsStayVisibleTests(unittest.TestCase):
                 {'id': 24, 'start': 57.1, 'end': 57.2, 'source': 'Det', 'sv': 'Det', 'source_reader': 'whisper-large-v3-generalist'}]
 
     def test_the_generalist_rows_are_listed_with_the_review_paused(self):
-        with patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': 'off'}), patch.object(worker, 'DEV1_EXPERIMENT', True):
+        with patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': 'off'}), patch.object(worker, 'STANDARD_PIPELINE', True):
             listed = worker.collect_doubtful_rows(self.job(), self.translated())
         self.assertEqual([row['id'] for row in listed], [23, 24])
         self.assertEqual(listed[0]['sv'], 'Vad är det som har hänt dig?')
@@ -147,7 +147,7 @@ class UncertainRowsStayVisibleTests(unittest.TestCase):
     def test_a_row_the_review_already_listed_is_not_listed_twice(self):
         job = self.job()
         job['doubtful_rows'] = [{'id': 23, 'start': 56.0, 'end': 57.0, 'source': 'x', 'sv': 'y', 'reason': 'Granskaren tvivlar.'}]
-        with patch.object(worker, 'DEV1_EXPERIMENT', True):
+        with patch.object(worker, 'STANDARD_PIPELINE', True):
             listed = worker.collect_doubtful_rows(job, self.translated())
         self.assertEqual(sorted(row['id'] for row in listed), [23, 24])
         self.assertEqual([row['reason'] for row in listed if row['id'] == 23], ['Granskaren tvivlar.'])
@@ -156,7 +156,7 @@ class UncertainRowsStayVisibleTests(unittest.TestCase):
     def test_rows_the_source_audit_marked_unclear_are_still_listed(self):
         rows_ = self.translated()
         rows_[0]['source_unclear'] = True
-        with patch.object(worker, 'DEV1_EXPERIMENT', True):
+        with patch.object(worker, 'STANDARD_PIPELINE', True):
             listed = worker.collect_doubtful_rows(self.job(), rows_)
         self.assertEqual(sorted(row['id'] for row in listed), [22, 23, 24])
 
@@ -212,7 +212,7 @@ class ReleaseTests(unittest.TestCase):
 
 class PausedSourceCheckTests(unittest.TestCase):
     def quiet(self):
-        return [patch.object(worker, 'DEV1_EXPERIMENT', True), patch.object(worker, 'unresolved_source_choice_ids', return_value=[]),
+        return [patch.object(worker, 'STANDARD_PIPELINE', True), patch.object(worker, 'unresolved_source_choice_ids', return_value=[]),
                 patch.object(worker, 'kana_review_ids', return_value=[]), patch.object(worker, 'one_word_review_ids', return_value=[]),
                 patch.object(worker, 'source_audit_language_context', return_value=None)]
 
@@ -244,13 +244,13 @@ class PausedSourceCheckTests(unittest.TestCase):
         audit.assert_called_once()
         self.assertNotIn('source_review_paused', job)
 
-    def test_the_review_is_paused_only_in_dev1_and_only_when_asked(self):
+    def test_the_review_is_paused_only_in_standard_and_only_when_asked(self):
         with patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': 'off'}):
-            with patch.object(worker, 'DEV1_EXPERIMENT', True):
+            with patch.object(worker, 'STANDARD_PIPELINE', True):
                 self.assertTrue(worker.review_paused())
-            with patch.object(worker, 'DEV1_EXPERIMENT', False):
+            with patch.object(worker, 'STANDARD_PIPELINE', False):
                 self.assertFalse(worker.review_paused())
-        with patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': ''}), patch.object(worker, 'DEV1_EXPERIMENT', True):
+        with patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': ''}), patch.object(worker, 'STANDARD_PIPELINE', True):
             self.assertFalse(worker.review_paused())
 
     def test_the_paused_steps_are_not_shown_to_the_queue_as_a_quality_check(self):
@@ -260,10 +260,10 @@ class PausedSourceCheckTests(unittest.TestCase):
         self.assertIn("'translating' if review_paused() else 'verifying', 97", source)
 
     def test_the_job_note_and_the_status_never_claim_a_review_that_does_not_run(self):
-        with patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': 'off'}), patch.object(worker, 'DEV1_EXPERIMENT', True):
+        with patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': 'off'}), patch.object(worker, 'STANDARD_PIPELINE', True):
             self.assertIn('pausad', worker.paused_note())
             self.assertEqual(worker.final_review_status(), ('Granskningen är pausad - skriver undertexten', 'Granskning pausad'))
-        with patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': ''}), patch.object(worker, 'DEV1_EXPERIMENT', True):
+        with patch.dict('os.environ', {'SUBSYNQ_TRANSLATION_REVIEW': ''}), patch.object(worker, 'STANDARD_PIPELINE', True):
             self.assertEqual(worker.paused_note(), '')
             text, model = worker.final_review_status()
             self.assertEqual(text, 'Slutkontrollerar den svenska undertexten')

@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import base64
 import http.client
 import io
@@ -281,6 +282,7 @@ class PreparedCloudTests(unittest.TestCase):
                 cloud_gpu.require_prepared_image()
             create.assert_not_called()
 
+    @classic_pipeline
     def test_normal_rental_does_not_require_prepared_image_or_registry(self):
         with patch.dict(cloud_gpu.os.environ, {'SUBSYNQ_CLOUD_IMAGE': ''}), \
                 patch.object(cloud_gpu, 'require_prepared_image', side_effect=AssertionError('spärr anropad')):
@@ -611,6 +613,7 @@ class RemoteCpuWhisperTests(unittest.TestCase):
 
         return Response()
 
+    @classic_pipeline
     def test_options_and_model_are_sent_and_all_fields_come_back(self):
         model = worker.RemoteCloudWhisperModel('http://cloud:1/tok', 'moln-CPU').with_model('large-v2')
         payload = {'status': 'ok', 'language': 'sv', 'segments': [{
@@ -665,6 +668,7 @@ class RemoteCpuWhisperTests(unittest.TestCase):
                 raise RuntimeError('x')
         self.assertEqual((worker.TRANSLATE_URL, worker.QWEN_ASR_URL), before)
 
+    @classic_pipeline
     def test_cloud_cpu_never_selects_the_local_gpu(self):
         self.assertEqual(worker.select_job_hardware({'id': 1}, 'cloud-cpu-vast'), (None, False))
         self.assertTrue(worker.is_cloud_cpu('cloud-cpu-vast'))
@@ -757,6 +761,7 @@ class RentCloudCpuTests(unittest.TestCase):
         self.assertRegex(str(error), 'Inga lediga')
         create.assert_not_called()
 
+    @classic_pipeline
     def test_ready_server_returns_a_token_protected_remote_model(self):
         result, error, create, destroy, _ = self.run_rent([
             worker.urllib.error.URLError('connection refused'), {'status': 'loading', 'whisper': 'ready', 'qwen': False,
@@ -774,6 +779,7 @@ class RentCloudCpuTests(unittest.TestCase):
         self.assertIn(base_url.rsplit('/', 1)[1], bootstrap_of(create.call_args[0][2]))
         destroy.assert_not_called()
 
+    @classic_pipeline
     def test_too_little_memory_destroys_the_instance_and_stops(self):
         result, error, _, destroy, remaining = self.run_rent([
             {'status': 'insufficient_memory', 'ram_bytes': 8 * 1024 ** 3,
@@ -783,12 +789,14 @@ class RentCloudCpuTests(unittest.TestCase):
         destroy.assert_called_once_with('secret', 555)
         self.assertIsNone(remaining)
 
+    @classic_pipeline
     def test_a_broken_whisper_load_destroys_the_instance_and_stops(self):
         _, error, _, destroy, remaining = self.run_rent([{'status': 'error', 'error': 'boom'}])
         self.assertRegex(str(error), 'boom')
         destroy.assert_called_once()
         self.assertIsNone(remaining)
 
+    @classic_pipeline
     def test_never_ready_destroys_the_instance_without_a_local_fallback(self):
         with patch.object(worker, 'CLOUD_CHAIN_SPINUP_SECONDS', 0), \
                 patch.object(worker, 'fetch_vast_container_log', return_value=None):
@@ -1035,6 +1043,7 @@ class TlsTests(unittest.TestCase):
         with self.assertRaises(worker.urllib.error.URLError):
             worker.urllib.request.urlopen(f'https://127.0.0.1:{self.port}/nope', timeout=10)
 
+    @classic_pipeline
     def test_a_certificate_mismatch_stops_the_rental_and_destroys_the_instance(self):
         error = worker.urllib.error.URLError(worker.ssl.SSLCertVerificationError('bad'))
         _, caught, _, destroy, remaining = RentCloudCpuTests().run_rent([error])
@@ -1207,6 +1216,7 @@ class RefusedOrderTests(unittest.TestCase):
 
 
 class RunpodRentTests(unittest.TestCase):
+    @classic_pipeline
     def test_runpod_gpu_and_cpu_rentals_run_the_whole_chain_and_store_a_prefixed_id(self):
         for mode in ('cuda', 'cpu'):
             suite = RentCloudCpuTests()
@@ -1230,6 +1240,7 @@ class RunpodRentTests(unittest.TestCase):
         destroy.assert_called_once_with('secret', 'abc123')
         self.assertIsNone(remaining)
 
+    @classic_pipeline
     def test_a_price_above_the_hourly_limit_destroys_the_server_at_once(self):
         suite = RentCloudCpuTests()
         suite.runpod_cost = 5.0
@@ -1523,6 +1534,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         destroy.assert_called_once()
         self.assertIsNone(remaining)
 
+    @classic_pipeline
     def test_a_timeout_names_the_last_step_and_includes_the_log(self):
         import itertools
         loading = {'status': 'loading', 'whisper': 'loading', 'qwen': False, 'ollama': False,
@@ -1539,6 +1551,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         self.assertIn('Serverns logg: gateway.log: Whisper laddas', str(error))
         destroy.assert_called_once()
 
+    @classic_pipeline
     def test_a_server_that_never_answers_is_dropped_early_with_the_providers_log(self):
         silent = worker.urllib.error.URLError('connection refused')
         suite = RentCloudCpuTests()

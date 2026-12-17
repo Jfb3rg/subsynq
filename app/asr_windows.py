@@ -893,7 +893,7 @@ def reconcile_qwen_segments(primary, qwen_windows, speech_intervals,
 def trim_small_overlaps(segments, *, tolerance=.25):
     """Let a row that runs a few hundredths of a second into the next one end where the next begins.
 
-    regression case(dev 0.8.246, Tamil): the passes agreed on `...விட்ட` (ends 28.42) and `என்ன?` (starts 28.40), and the
+    regression case(pipeline 0.8.246, Tamil): the passes agreed on `...விட்ட` (ends 28.42) and `என்ன?` (starts 28.40), and the
     whole job failed for 20 ms of overlap. A pass that swaps in a reading takes its own timing, so rows can overlap
     by a hair. Only the earlier row's end moves (the next row's start is anchored by its own words) and only up to
     `tolerance` seconds; anything larger, or a trim that would leave the earlier row empty, is left for the
@@ -1263,7 +1263,7 @@ def prefer_precision_for_unpunctuated_runs(merged, precision, v2=(), corroborati
             if ((lead_extra and before[len(before) - len(lead_extra):] == lead_extra)
                     or (trail_extra and after[:len(trail_extra)] == trail_extra)):
                 continue
-            # A small overlap with a neighbour is the passes' timing, not other speech: the edge is cut at the neighbour (SAMPLE EPSILON, dev
+            # A small overlap with a neighbour is the passes' timing, not other speech: the edge is cut at the neighbour (SAMPLE EPSILON, pipeline
             # the test case: "Move away and keep walking, sir." ends 0.31 s into the long pass's "Do you hear me?" and the split "Move away and keep" /
             # "walking." stayed). A larger overlap still refuses the replacement.
             if result and replacement[0]['start'] < result[-1]['end'] - .05:

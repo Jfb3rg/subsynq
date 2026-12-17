@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import unittest
@@ -11,6 +12,7 @@ import worker
 
 
 class FragmentContextTests(unittest.TestCase):
+    @classic_pipeline
     def test_empty_regular_after_review_cannot_override_unresolved_context(self):
         rows = [{'id': 0, 'source': 'source', 'sv': 'Jag väntar och', 'start': 1, 'end': 2}]
         flag = {'id': 0, 'category': 'fragment'}

@@ -1,9 +1,9 @@
 import sqlite3
 from contextlib import closing, suppress
 
-PREFIX = 'dev_cpu_recovery.'
+PREFIX = 'cpu_recovery_state.'
 UNMARKED = """NOT EXISTS (SELECT 1 FROM metadata
-              WHERE key='dev_cpu_recovery.' || subtitle_jobs.id)"""
+              WHERE key='cpu_recovery_state.' || subtitle_jobs.id)"""
 
 
 def marked(db, job_id):
@@ -25,15 +25,15 @@ def start(database, job_id):
 
 
 def prune(db):
-    db.execute("""DELETE FROM metadata WHERE key GLOB 'dev_cpu_recovery.[0-9]*'
+    db.execute("""DELETE FROM metadata WHERE key GLOB 'cpu_recovery_state.[0-9]*'
                   AND NOT EXISTS (SELECT 1 FROM subtitle_jobs j
-                  WHERE 'dev_cpu_recovery.' || j.id=metadata.key
+                  WHERE 'cpu_recovery_state.' || j.id=metadata.key
                   AND j.status IN ('queued','transcribing','translating','verifying','writing','cancel_requested'))""")
 
 
 def recover(db, now):
     rows = db.execute("""SELECT j.id,j.status,m.value FROM subtitle_jobs j JOIN metadata m
-                         ON m.key='dev_cpu_recovery.' || j.id WHERE j.cloud_instance_id IS NULL
+                         ON m.key='cpu_recovery_state.' || j.id WHERE j.cloud_instance_id IS NULL
                          AND j.status IN ('transcribing','translating','verifying','writing')""").fetchall()
     for job_id, status, marker in rows:
         result = 'failed'

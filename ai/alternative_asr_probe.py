@@ -39,24 +39,123 @@ OWSM_FILES = {
     'exp/s2t_stats_raw_bpe50000/train/feats_stats.npz': (
         1786, '00c22dba27594df8f1d8f74a491b20c6e6e8c17e92159f81dfd634f98c098654'),
 }
+OWSM_AR_REVISION = 'b7a7db74f9c96115fed608eadf671f94fdbedb16'
+OWSM_AR_DIRECTORY = 'exp/s2t_train_conv2d8_size1024_e18_d18_mel128_raw_bpe50000'
+OWSM_AR_FILES = {
+    f'{OWSM_AR_DIRECTORY}/valid.total_count.ave_5best.pth': (
+        4_089_134_806, 'b02d79f29a4daa31dd49ce145d9bb4cda0a1b68cdad91ae0af170ec3a4e92e09'),
+    'data/token_list/bpe_unigram50000/bpe.model': (
+        1_044_580, '7ddb01f03dab493c18ab69391e98744c090f897890d8b529b30cae52a8d9eef4'),
+    'exp/s2t_stats_raw_bpe50000/train/feats_stats.npz': (
+        1786, '00c22dba27594df8f1d8f74a491b20c6e6e8c17e92159f81dfd634f98c098654'),
+}
+NEMOTRON_REPO = 'nvidia/nemotron-3.5-asr-streaming-0.6b'
+NEMOTRON_REVISION = 'ea30d66debe3740a08b573244286791d423d6b3e'
+NEMOTRON_WEIGHT_BYTES = 2_552_062_944
+NEMOTRON_WEIGHT_SHA = '9eebdd6590289cb3030f310858f3df93256600a800a3e8200c5993d5f967e174'
+# Only languages in this bounded experiment, verified against the trained-language card.
+# The processor also has reserved prompts (including Tamil); those are NOT ASR support.
+NEMOTRON_LANGUAGES = {'en': 'en-US', 'de': 'de-DE', 'no': 'nb-NO'}
 
 
-def owsm_local_config(config, location, languages):
+def strict_loading_info(info):
+    """Normalize library set/list diagnostics without hiding any failed weight load."""
+    result = {key: [str(value) for value in info.get(key, [])]
+              for key in ('missing_keys', 'unexpected_keys', 'mismatched_keys', 'error_msgs')}
+    if any(result.values()):
+        raise ValueError('Checkpoint did not load exactly')
+    return result
+
+
+def nemotron_reading(model, processor, audio, language):
+    if audio.ndim != 1 or not 0 < len(audio) <= 15 * 16000:
+        raise ValueError('Nemotron diagnostic requires a bounded mono waveform')
+    locale = NEMOTRON_LANGUAGES[language]
+    inputs = processor(audio.copy(), sampling_rate=16000, language=locale, return_tensors='pt')
+    prompt_ids = inputs['prompt_ids'].tolist()
+    if prompt_ids != [processor.prompt_dictionary[locale]]:
+        raise ValueError('Native processor did not use the explicit source-language prompt')
+    if inputs.get('num_lookahead_tokens') != 3:
+        raise ValueError('Native processor must retain its pinned lookahead setting')
+    inputs = inputs.to('cpu', dtype=model.dtype)
+    generated = model.generate(**inputs, return_dict_in_generate=True)
+    text, timestamps = processor.decode(generated.sequences, durations=generated.durations,
+                                        skip_special_tokens=True)
+    raw = processor.decode(generated.sequences, skip_special_tokens=False)
+    return [text] if isinstance(text, str) else text, {
+        'method': 'native_RNNT_greedy', 'source_locale': locale, 'prompt_ids': prompt_ids,
+        'input_samples': len(audio), 'num_lookahead_tokens': 3, 'max_symbols_per_step': 10,
+        'text_candidates': False, 'raw_text': raw, 'token_ids': generated.sequences.tolist(),
+        'native_durations': generated.durations.tolist(), 'native_token_timestamps': timestamps,
+        'timestamps_are_word_confidence_proof': False}
+
+
+def owsm_local_config(config, location, languages, encoder_decoder=False):
     """Retain the native model, replacing only its two training-machine data paths."""
     import copy
     result = copy.deepcopy(config)
-    if result.get('model') != 'espnet_ctc' or result.get('frontend_conf', {}).get('fs') != '16k':
+    files = OWSM_AR_FILES if encoder_decoder else OWSM_FILES
+    if (result.get('model') != ('espnet' if encoder_decoder else 'espnet_ctc')
+            or result.get('frontend_conf', {}).get('fs') != '16k'):
         raise ValueError('Unexpected OWSM checkpoint architecture/sample rate')
+    if encoder_decoder and (result.get('encoder') != 'e_branchformer'
+                           or result.get('decoder') != 'transformer'):
+        raise ValueError('Expected native OWSM encoder and autoregressive decoder')
     for symbol in ('<asr>', '<na>', *[f'<{OWSM_LANGUAGES[lang]}>' for lang in languages]):
         if symbol not in result['token_list']:
             raise ValueError(f'OWSM checkpoint does not support {symbol}')
     for source in (result, result['normalize_conf']):
         key = 'bpemodel' if source is result else 'stats_file'
         relative = source[key]
-        if relative not in OWSM_FILES:
+        if relative not in files:
             raise ValueError('Unexpected OWSM auxiliary file path')
         source[key] = str(location / relative)
     return result
+
+
+def owsm_ar_reading(model, audio, language):
+    """Native attention beam search; no previous text, timestamps or word hints."""
+    if audio.ndim != 1 or not 0 < len(audio) <= 30 * 16000:
+        raise ValueError('OWSM diagnostic must fit its native 30-second input window')
+    symbol = f'<{OWSM_LANGUAGES[language]}>'
+    hypotheses = model(audio.copy(), text_prev=None, lang_sym=symbol,
+                       task_sym='<asr>', predict_time=False)
+    if len(hypotheses) != 1 or len(hypotheses[0]) != 5 or not isinstance(hypotheses[0][3], str):
+        raise ValueError('Unexpected native OWSM encoder-decoder hypothesis')
+    text, tokens, ids, plain, hyp = hypotheses[0]
+    return [plain], {'method': 'native_attention_beam', 'beam_size': 5, 'ctc_weight': 0.0,
+        'language_symbol': symbol, 'task_symbol': '<asr>', 'predict_time': False,
+        'input_samples': len(audio), 'native_window_samples': 30 * 16000,
+        'previous_text': None, 'text_candidates': False, 'maxlenratio': 1.0,
+        'raw_text': text, 'tokens': tokens, 'token_ids': ids,
+        'hypothesis_score': float(hyp.score)}
+
+
+def checked_frozen_waveform(case, inputs):
+    """Verify the frozen PCM snapshot before handing any samples to the model."""
+    import hashlib
+    import wave
+    entry = inputs[case['label']]
+    path = Path(entry['path'])
+    if path.parent != Path('/diagnostic') or path.suffix != '.wav':
+        raise ValueError('Frozen audio must be a direct read-only diagnostic WAV')
+    if hashlib.sha256(path.read_bytes()).hexdigest() != entry['sha256']:
+        raise ValueError('Frozen waveform checksum mismatch')
+    with wave.open(str(path), 'rb') as wav:
+        if (wav.getframerate() != 16000 or wav.getnchannels() != 1 or wav.getsampwidth() != 2
+                or len(wav.readframes(entry['samples'] + 1)) != entry['samples'] * 2
+                or abs(entry['samples'] - round((case['end'] - case['start']) * 16000)) > 1):
+            raise ValueError('Unexpected frozen waveform coverage')
+    return path, entry['source_audio_map']
+
+
+def frozen_waveform(case, inputs):
+    import soundfile as sf
+    path, audio_map = checked_frozen_waveform(case, inputs)
+    audio, rate = sf.read(path, dtype='float32')
+    if rate != 16000 or audio.ndim != 1 or len(audio) != inputs[case['label']]['samples']:
+        raise ValueError('Native audio reader disagrees with frozen PCM coverage')
+    return path, audio, audio_map
 
 
 def owsm_reading(model, audio, language):
@@ -111,7 +210,7 @@ def available_memory():
     return available
 
 
-def monitored_cpu(command, environment, timeout=2400):
+def monitored_cpu(command, environment, timeout=2400, model_deadline=None):
     """Bound our child, never stop another service to make a model fit."""
     import signal
     child = subprocess.Popen(command, env=environment, start_new_session=True)
@@ -120,8 +219,11 @@ def monitored_cpu(command, environment, timeout=2400):
         while child.poll() is None:
             if time.monotonic() - began > timeout:
                 raise TimeoutError('Bounded diagnostic exceeded its time budget')
-            if available_memory() < 2 * 1024**3:
-                raise MemoryError('Stopping diagnostic to retain 2 GiB available system memory')
+            if model_deadline is not None and model_deadline.exists() and time.monotonic() > float(model_deadline.read_text()):
+                raise TimeoutError('Bounded diagnostic exceeded its model runtime budget')
+            free = available_memory()
+            if free < 2 * 1024**3:
+                raise MemoryError(f'Stopping diagnostic to retain 2 GiB available system memory; available_bytes={free}')
             time.sleep(2)
         if child.returncode:
             raise subprocess.CalledProcessError(child.returncode, command)
@@ -249,7 +351,7 @@ def local_model_test():
     import venv
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--local-model-test', action='store_true')
-    parser.add_argument('--family', choices=('omni', 'voxtral', 'glm', 'canary', 'moss', 'tamil', 'granite', 'parakeet', 'seamless', 'owsm'), required=True)
+    parser.add_argument('--family', choices=('omni', 'voxtral', 'glm', 'canary', 'moss', 'tamil', 'granite', 'parakeet', 'seamless', 'owsm', 'owsm-ar', 'nemotron'), required=True)
     parser.add_argument('--sizes', default='1b,3b,7b')
     parser.add_argument('--copy-weights', action='store_true', help='Reference: original fairseq2 parameter copy loader')
     parser.add_argument('--cpu-int8', action='store_true', help='Voxtral: dynamic INT8 linear layers, FP32 other layers')
@@ -258,9 +360,13 @@ def local_model_test():
     parser.add_argument('--service-decoding', action='store_true', help='Tamil: keep the checkpoint decoding used by the Qwen service')
     parser.add_argument('--input-check-only', action='store_true', help='Omni: test native audio input/cache without downloading model weights')
     parser.add_argument('--cases-json', required=True)
+    parser.add_argument('--frozen-inputs', help='Fixed read-only PCM manifest for OWSM encoder-decoder or Nemotron')
+    parser.add_argument('--model-seconds', type=int, default=900, help='Nemotron model runtime cap, at most 900 seconds')
     parser.add_argument('--prepared-env', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     cases = checked_local_cases(args.cases_json)
+    if not 1 <= args.model_seconds <= 900:
+        raise ValueError('Model runtime must stay within the 900-second cap')
     if args.input_check_only and args.family != 'omni':
         raise ValueError('The native audio input check applies only to Omnilingual')
     if args.service_decoding and args.family != 'tamil':
@@ -288,8 +394,18 @@ def local_model_test():
         raise ValueError('This bounded Parakeet diagnostic currently covers only English and German')
     if args.family == 'seamless' and any(case.get('language') not in SEAMLESS_LANGUAGES for case in cases):
         raise ValueError('Seamless ASR needs an explicitly supported source/target language, not implicit translation')
-    if args.family == 'owsm' and any(case.get('language') not in OWSM_LANGUAGES or case['end']-case['start'] > 30 for case in cases):
+    if args.family in ('owsm', 'owsm-ar') and any(case.get('language') not in OWSM_LANGUAGES or case['end']-case['start'] > 30 for case in cases):
         raise ValueError('OWSM diagnostic needs a supported source language and at most 30 seconds')
+    if args.family == 'nemotron' and any(case.get('language') not in NEMOTRON_LANGUAGES for case in cases):
+        raise ValueError('Nemotron experiment requires a verified trained source language, not a reserved tokenizer prompt')
+    if (args.family in ('owsm-ar', 'nemotron')) != bool(args.frozen_inputs):
+        raise ValueError('This bounded experiment requires frozen inputs; other families retain their original input route')
+    if args.frozen_inputs:
+        frozen = json.loads(Path(args.frozen_inputs).read_text())
+        if len({case['label'] for case in cases}) != len(cases) or set(frozen) != {case['label'] for case in cases}:
+            raise ValueError('Frozen inputs must cover the exact distinct cases')
+        for case in cases:
+            checked_frozen_waveform(case, frozen)
     sizes = args.sizes.split(',')
     if not sizes or any(s not in ('1b', '3b', '7b') for s in sizes) or len(set(sizes)) != len(sizes):
         raise ValueError('Choose distinct Omnilingual sizes: 1b,3b,7b')
@@ -304,11 +420,11 @@ def local_model_test():
             'UV_CACHE_DIR': str(scratch / 'uv-cache'), 'HF_HUB_DISABLE_TELEMETRY': '1',
             'UV_PYTHON_BIN_DIR': str(scratch / 'python-bin'),
             'OMP_NUM_THREADS': '6', 'MKL_NUM_THREADS': '6', 'TOKENIZERS_PARALLELISM': 'false'}
-        if args.family == 'owsm':
+        if args.family in ('owsm', 'owsm-ar'):
             (scratch / 'tmp').mkdir()
             environment['TMPDIR'] = str(scratch / 'tmp')
         try:
-            if args.family in ('omni', 'moss', 'tamil', 'owsm'):
+            if args.family in ('omni', 'moss', 'tamil', 'owsm', 'owsm-ar', 'nemotron'):
                 # fairseq2n and OWSM's editdistance need compatible cp312 wheels.
                 # Keep this entire runtime under /results.
                 subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir',
@@ -323,12 +439,12 @@ def local_model_test():
             else:
                 venv.EnvBuilder(with_pip=True).create(scratch / 'venv')
             python = str(scratch / 'venv/bin/python')
-            torch_version = '2.8.0' if args.family == 'omni' else '2.11.0' if args.family == 'owsm' else '2.9.1'
+            torch_version = '2.8.0' if args.family == 'omni' else '2.11.0' if args.family in ('owsm', 'owsm-ar', 'nemotron') else '2.9.1'
             subprocess.run([python, '-m', 'pip', 'install', '--no-cache-dir',
                 f'torch=={torch_version}+cpu', f'torchaudio=={torch_version}+cpu',
                 *(['torchvision==0.24.1+cpu'] if args.family == 'moss' else []),
                 '--index-url', 'https://download.pytorch.org/whl/cpu'], check=True, env=environment, timeout=600)
-            if args.family == 'owsm':
+            if args.family in ('owsm', 'owsm-ar'):
                 subprocess.run([python, '-m', 'pip', 'install', '--no-cache-dir',
                     'espnet[s2t]==202610.post1', 'soundfile==0.13.1', 'numpy==2.3.5',
                     'numba==0.62.1', 'scipy==1.16.3', 'librosa==0.11.0', 'editdistance==0.8.1'],
@@ -359,7 +475,7 @@ def local_model_test():
                     check=True, env=environment, timeout=600)
             else:
                 extras = (['librosa==0.11.0', 'numpy==2.3.5', 'numba==0.62.1', 'scipy==1.16.3']
-                          if args.family in ('canary', 'granite', 'parakeet', 'seamless') else ['mistral-common[audio]'] if args.family == 'voxtral' else [])
+                          if args.family in ('canary', 'granite', 'parakeet', 'seamless', 'nemotron') else ['mistral-common[audio]'] if args.family == 'voxtral' else [])
                 if args.family == 'seamless':
                     extras += ['sentencepiece==0.2.1', 'protobuf==6.33.0']
                 subprocess.run([python, '-m', 'pip', 'install', '--no-cache-dir', 'transformers==5.22.0',
@@ -368,13 +484,16 @@ def local_model_test():
             print(json.dumps({'event': 'runtime_ready', 'family': args.family}), flush=True)
             monitored_cpu([python, '/test.py', '--local-model-test', '--prepared-env',
                 '--family', args.family, '--sizes', args.sizes, '--cases-json', args.cases_json,
+                '--model-seconds', str(args.model_seconds),
+                *(['--frozen-inputs', args.frozen_inputs] if args.frozen_inputs else []),
                 *(['--copy-weights'] if args.copy_weights else []),
                 *(['--cpu-int8'] if args.cpu_int8 else []),
                 *(['--cpu-fp32-mmap'] if args.cpu_fp32_mmap else []),
                 *(['--cpu-layerwise-fp32'] if args.cpu_layerwise_fp32 else []),
                 *(['--service-decoding'] if args.service_decoding else []),
                 *(['--input-check-only'] if args.input_check_only else [])], environment,
-                timeout=1800 if args.family in ('seamless', 'owsm') else 2400)
+                timeout=1800 if args.family in ('seamless', 'owsm', 'owsm-ar', 'nemotron') else 2400,
+                model_deadline=scratch / 'model-deadline' if args.family == 'nemotron' else None)
         except BaseException as error:
             report = json.loads(output.read_text()) if output.exists() else {'family': args.family, 'models': []}
             report.update(status='interrupted' if isinstance(error, KeyboardInterrupt) else 'error',
@@ -422,9 +541,9 @@ def run_local_models(args, cases, scratch, output):
     phases = [(s, copy) for s in (args.sizes.split(',') if args.family == 'omni' else
                                 ['nano'] if args.family == 'glm' else ['1b'] if args.family == 'canary' else
                                 ['55m'] if args.family == 'moss' else ['1.7b'] if args.family == 'tamil' else
-                                ['2b'] if args.family == 'granite' else ['0.6b'] if args.family == 'parakeet' else
+                                ['2b'] if args.family == 'granite' else ['0.6b'] if args.family in ('parakeet', 'nemotron') else
                                 ['2.3b-speech-to-text'] if args.family == 'seamless' else
-                                ['1b'] if args.family == 'owsm' else ['4b'])
+                                ['1b'] if args.family in ('owsm', 'owsm-ar') else ['4b'])
               for copy in ([True, False] if args.copy_weights else [False])]
     for size, copy_weights in phases:
         item = {'size': size, 'reference_copy_loader': copy_weights, 'status': 'loading', 'runs': []}
@@ -433,7 +552,7 @@ def run_local_models(args, cases, scratch, output):
         # Omni uses file-backed FP32 weights, so cold pages can be reclaimed by the OS.
         # This does not make 7B fast on CPU, but avoids anonymous allocations for all weights.
         needed = (({'1b': 12, '3b': 21, '7b': 36}[size] if copy_weights else 5)
-                  if args.family == 'omni' else (9 if args.family == 'seamless' else 8 if args.family in ('parakeet', 'owsm') else
+                  if args.family == 'omni' else (9 if args.family == 'seamless' else 8 if args.family in ('parakeet', 'owsm', 'owsm-ar', 'nemotron') else
                                                  5 if args.cpu_fp32_mmap else 11)) * 1024**3
         free = available_memory()
         item.update(available_memory_bytes=free, required_memory_budget_bytes=needed)
@@ -475,19 +594,100 @@ def run_local_models(args, cases, scratch, output):
                         streaming_config=vars(model.streaming_config), weight_storage=(
                 'anonymous weights, original fairseq2 copy loader' if copy_weights
                 else 'file-backed private checkpoint mmap, strict assign'))
-        elif args.family == 'owsm':
+        elif args.family == 'nemotron':
+            from huggingface_hub import snapshot_download
+            from transformers import AutoConfig, AutoModelForRNNT, AutoProcessor, GenerationConfig
+            from safetensors import safe_open
+            import signal
+            location = Path(snapshot_download(NEMOTRON_REPO, revision=NEMOTRON_REVISION,
+                                              allow_patterns=['*.json']))
+            config = json.loads((location / 'config.json').read_text())
+            processor_config = json.loads((location / 'processor_config.json').read_text())
+            if (config['architectures'] != ['Nemotron3_5AsrForRNNT'] or config['dtype'] != 'float32'
+                    or config['max_symbols_per_step'] != 10
+                    or processor_config['feature_extractor']['sampling_rate'] != 16000
+                    or processor_config['default_num_lookahead_tokens'] != 3
+                    or any(NEMOTRON_LANGUAGES[c['language']] not in processor_config['prompt_dictionary'] for c in cases)):
+                raise ValueError('Unexpected pinned Nemotron architecture, native defaults or language prompts')
+            # Exercise the real processor/generation/decoder APIs before any large download.
+            # A tiny random fixture checks compatibility only; never count its text as ASR evidence.
+            def fixture_timeout(signum, frame):
+                raise TimeoutError('Native Nemotron API fixture exceeded 30 seconds')
+            signal.signal(signal.SIGALRM, fixture_timeout)
+            signal.alarm(30)
+            fixture_began = time.monotonic()
+            processor = AutoProcessor.from_pretrained(location, local_files_only=True, trust_remote_code=False)
+            fixture_config = AutoConfig.from_pretrained(location, local_files_only=True, trust_remote_code=False)
+            fixture_config.decoder_hidden_size = 32
+            fixture_config.num_decoder_layers = 1
+            fixture_config.prompt_intermediate_size = 64
+            for key, value in {'hidden_size': 32, 'intermediate_size': 64, 'num_hidden_layers': 1,
+                               'num_attention_heads': 2, 'num_key_value_heads': 2,
+                               'subsampling_conv_channels': 8}.items():
+                setattr(fixture_config.encoder_config, key, value)
+            fixture_model = AutoModelForRNNT.from_config(fixture_config).cpu().eval()
+            fixture_model.generation_config = GenerationConfig.from_pretrained(location, local_files_only=True)
+            with torch.inference_mode():
+                fixture_text, fixture_decoding = nemotron_reading(fixture_model, processor, np.zeros(16000, dtype=np.float32), 'en')
+            if not isinstance(fixture_text, list) or fixture_decoding['input_samples'] != 16000:
+                raise ValueError('Native Nemotron API fixture failed')
+            del fixture_model, fixture_config, fixture_text, fixture_decoding
+            signal.alarm(0)
+            item.update(native_api_fixture_passed=True, native_api_fixture_seconds=time.monotonic()-fixture_began)
+            save()
+            location = Path(snapshot_download(NEMOTRON_REPO, revision=NEMOTRON_REVISION,
+                                              allow_patterns=['model.safetensors'], max_workers=1))
+            weight = location / 'model.safetensors'
+            with weight.open('rb') as handle:
+                digest = hashlib.file_digest(handle, 'sha256').hexdigest()
+            if weight.stat().st_size != NEMOTRON_WEIGHT_BYTES or digest != NEMOTRON_WEIGHT_SHA:
+                raise ValueError('Pinned Nemotron checkpoint size/checksum mismatch')
+            item.update(model=NEMOTRON_REPO, revision=NEMOTRON_REVISION, sha256=digest,
+                        checkpoint_bytes=NEMOTRON_WEIGHT_BYTES, model_budget_seconds=args.model_seconds,
+                        setup_download_seconds=time.monotonic()-began, license='OpenMDW-1.1')
+            save()
+            began = time.monotonic()
+            deadline_tmp = scratch / 'model-deadline.tmp'
+            deadline_tmp.write_text(str(began + args.model_seconds))
+            deadline_tmp.replace(scratch / 'model-deadline')
+            def model_timeout(signum, frame):
+                raise TimeoutError('Nemotron exceeded its bounded model runtime')
+            signal.signal(signal.SIGALRM, model_timeout)
+            signal.alarm(args.model_seconds)
+            os.environ['HF_HUB_OFFLINE'] = '1'
+            processor = AutoProcessor.from_pretrained(location, local_files_only=True, trust_remote_code=False)
+            model, info = AutoModelForRNNT.from_pretrained(location, local_files_only=True,
+                trust_remote_code=False, use_safetensors=True, dtype=torch.float32,
+                device_map='cpu', output_loading_info=True)
+            info = strict_loading_info(info)
+            with safe_open(weight, framework='pt', device='cpu') as checkpoint:
+                actual = model.state_dict()
+                if set(actual) != set(checkpoint.keys()) or any(
+                        not torch.equal(actual[key], checkpoint.get_tensor(key)) for key in actual):
+                    raise ValueError('Nemotron model tensors differ from original checkpoint')
+                del actual
+            model.eval()
+            item.update(exact_checkpoint_tensors=True, dtype='float32',
+                        loaded_architecture=type(model).__name__, loading_info=info,
+                        decoding='native_RNNT_greedy', num_lookahead_tokens=3,
+                        parameter_bytes=sum(p.numel()*p.element_size() for p in model.parameters()))
+        elif args.family in ('owsm', 'owsm-ar'):
             from huggingface_hub import snapshot_download
             from espnet2.bin.s2t_inference_ctc import Speech2TextGreedySearch
             import yaml
-            repo = 'espnet/owsm_ctc_v4_1B'
-            config_file = f'{OWSM_DIRECTORY}/config.yaml'
+            ar = args.family == 'owsm-ar'
+            repo = 'espnet/owsm_v4_medium_1B' if ar else 'espnet/owsm_ctc_v4_1B'
+            directory = OWSM_AR_DIRECTORY if ar else OWSM_DIRECTORY
+            revision = OWSM_AR_REVISION if ar else OWSM_REVISION
+            files = OWSM_AR_FILES if ar else OWSM_FILES
+            config_file = f'{directory}/config.yaml'
             # Check actual checkpoint language symbols before downloading its large weights.
-            location = Path(snapshot_download(repo, revision=OWSM_REVISION, allow_patterns=[config_file]))
+            location = Path(snapshot_download(repo, revision=revision, allow_patterns=[config_file]))
             original_config = yaml.safe_load((location / config_file).read_text())
-            config = owsm_local_config(original_config, location, [case['language'] for case in cases])
-            location = Path(snapshot_download(repo, revision=OWSM_REVISION, allow_patterns=list(OWSM_FILES), max_workers=1))
+            config = owsm_local_config(original_config, location, [case['language'] for case in cases], encoder_decoder=ar)
+            location = Path(snapshot_download(repo, revision=revision, allow_patterns=list(files), max_workers=1))
             hashes = {}
-            for relative, (expected_size, expected_sha) in OWSM_FILES.items():
+            for relative, (expected_size, expected_sha) in files.items():
                 file = location / relative
                 with file.open('rb') as handle:
                     digest = hashlib.file_digest(handle, 'sha256').hexdigest()
@@ -496,7 +696,27 @@ def run_local_models(args, cases, scratch, output):
                 hashes[relative] = digest
             local_config = scratch / 'owsm-local.yaml'
             local_config.write_text(yaml.safe_dump(config, allow_unicode=True))
-            checkpoint_file = location / next(iter(OWSM_FILES))
+            checkpoint_file = location / next(iter(files))
+            if ar:
+                # Downloads/setup are outside the model budget; loading and all decoding are inside.
+                import signal
+                def model_timeout(signum, frame):
+                    raise TimeoutError('OWSM encoder-decoder exceeded 900 seconds of model runtime')
+                signal.signal(signal.SIGALRM, model_timeout)
+                signal.alarm(900)
+                item['model_budget_seconds'] = 900
+                item['setup_download_seconds'] = time.monotonic() - began
+                began = time.monotonic()
+                os.environ['HF_HUB_OFFLINE'] = '1'
+                from espnet2.bin.s2t_inference import Speech2Text
+                import inspect
+                item['native_api_signature'] = str(inspect.signature(Speech2Text))
+                item['native_call_signature'] = str(inspect.signature(Speech2Text.__call__))
+                model_class = Speech2Text
+                options = dict(beam_size=5, ctc_weight=0.0, lm_weight=0.0, ngram_weight=0.0,
+                               maxlenratio=1.0, predict_time=False)
+            else:
+                model_class, options = Speech2TextGreedySearch, {}
             original_load = torch.load
             checkpoints = []
             def checked_load(path, *load_args, **kwargs):
@@ -508,9 +728,9 @@ def run_local_models(args, cases, scratch, output):
                 return state
             torch.load = checked_load
             try:
-                model = Speech2TextGreedySearch(s2t_train_config=str(local_config),
+                model = model_class(s2t_train_config=str(local_config),
                     s2t_model_file=str(checkpoint_file), device='cpu', dtype='float32',
-                    lang_sym='<eng>', task_sym='<asr>', use_flash_attn=False)
+                    lang_sym='<eng>', task_sym='<asr>', use_flash_attn=False, **options)
             finally:
                 torch.load = original_load
             if len(checkpoints) != 1:
@@ -521,12 +741,12 @@ def run_local_models(args, cases, scratch, output):
                 raise ValueError('Native OWSM model does not exactly match checkpoint tensors')
             del actual, state
             model.s2t_model.eval()
-            item.update(model=repo, revision=OWSM_REVISION, sha256=hashes, dtype='float32',
+            item.update(model=repo, revision=revision, sha256=hashes, dtype='float32',
                         license='cc-by-4.0', loaded_architecture=type(model.s2t_model).__name__,
-                        checkpoint_bytes=OWSM_FILES[next(iter(OWSM_FILES))][0],
+                        checkpoint_bytes=files[next(iter(files))][0],
                         parameter_bytes=sum(p.numel()*p.element_size() for p in model.s2t_model.parameters()),
                         exact_checkpoint_tensors=True, use_flash_attn=False,
-                        task='ASR', decoding='native_CTC_greedy', native_window_seconds=30)
+                        task='ASR', decoding='native_attention_beam' if ar else 'native_CTC_greedy', native_window_seconds=30)
         elif args.family == 'moss':
             from huggingface_hub import HfApi, snapshot_download
             repo = 'alibabasglab/MossFormer2_SE_48K'
@@ -714,23 +934,27 @@ def run_local_models(args, cases, scratch, output):
                 save()
                 print(json.dumps(result, ensure_ascii=False), flush=True)
                 continue
-            saved = json.loads(Path(f'/config/source-transcripts/job-{case["job_id"]}.json').read_text())
-            index = (saved.get('audio_track') or {}).get('index')
-            if saved['job_id'] != case['job_id'] or type(index) is not int or index < 0:
-                raise ValueError('Missing saved media stream identity')
-            duration = case['end'] - case['start']
-            path = scratch / 'clip.wav'
-            if case.get('silence'):
-                audio = np.zeros(round(duration * 16000), dtype=np.float32)
-                sf.write(path, audio, 16000, subtype='PCM_16')
+            if args.family in ('owsm-ar', 'nemotron'):
+                path, audio, audio_map = frozen_waveform(case, json.loads(Path(args.frozen_inputs).read_text()))
             else:
-                subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-ss', str(case['start']),
-                    '-i', saved['media_path'], '-t', str(duration), '-map', f'0:{index}',
-                    '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-y', str(path)],
-                    check=True, timeout=90)
-                audio, rate = sf.read(path, dtype='float32')
-                if rate != 16000 or abs(len(audio) - round(duration * 16000)) > 1:
-                    raise ValueError('Unexpected extracted waveform coverage')
+                saved = json.loads(Path(f'/config/source-transcripts/job-{case["job_id"]}.json').read_text())
+                index = (saved.get('audio_track') or {}).get('index')
+                if saved['job_id'] != case['job_id'] or type(index) is not int or index < 0:
+                    raise ValueError('Missing saved media stream identity')
+                duration = case['end'] - case['start']
+                path = scratch / 'clip.wav'
+                if case.get('silence'):
+                    audio = np.zeros(round(duration * 16000), dtype=np.float32)
+                    sf.write(path, audio, 16000, subtype='PCM_16')
+                else:
+                    subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-ss', str(case['start']),
+                        '-i', saved['media_path'], '-t', str(duration), '-map', f'0:{index}',
+                        '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-y', str(path)],
+                        check=True, timeout=90)
+                    audio, rate = sf.read(path, dtype='float32')
+                    if rate != 16000 or abs(len(audio) - round(duration * 16000)) > 1:
+                        raise ValueError('Unexpected extracted waveform coverage')
+                audio_map = f'0:{index}'
             began = time.monotonic()
             decoding = {}
             with torch.inference_mode():
@@ -746,6 +970,10 @@ def run_local_models(args, cases, scratch, output):
                     text = [reading.text for reading in readings]
                 elif args.family == 'seamless':
                     text, decoding = seamless_reading(model, processor, audio, case['language'])
+                elif args.family == 'nemotron':
+                    text, decoding = nemotron_reading(model, processor, audio, case['language'])
+                elif args.family == 'owsm-ar':
+                    text, decoding = owsm_ar_reading(model, audio, case['language'])
                 elif args.family == 'owsm':
                     text, decoding = owsm_reading(model, audio, case['language'])
                 elif args.family == 'granite':
@@ -777,13 +1005,15 @@ def run_local_models(args, cases, scratch, output):
                     ids = model.generate(**inputs, do_sample=False)
                     text = processor.batch_decode(ids, skip_special_tokens=True)
             result = {**case, 'text': text, 'seconds': time.monotonic() - began,
-                'audio_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'audio_map': f'0:{index}',
+                'audio_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'audio_map': audio_map,
                 **({'decoding': decoding} if decoding else {})}
             item['runs'].append(result)
             item['peak_rss_mib'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
             save()
             print(json.dumps(result, ensure_ascii=False), flush=True)
         item['status'] = 'completed'
+        if args.family in ('owsm-ar', 'nemotron'):
+            signal.alarm(0)
         del model
         if args.family == 'tamil':
             del network

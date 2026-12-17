@@ -9,7 +9,7 @@ from unittest.mock import patch
 sys.path[:0] = ['/app', '/ai']
 import worker
 
-COMPOSE = Path(__file__).resolve().parents[1]/'compose.dev.yaml'
+COMPOSE = Path(__file__).resolve().parents[1]/'compose.yaml'
 
 
 def block(text, name):
@@ -20,7 +20,7 @@ def block(text, name):
 class ThreadCountTests(unittest.TestCase):
     def sent(self, device, request, threads):
         with patch.object(worker.MODEL_JOB, 'device', device, create=True), patch.object(worker.MODEL_JOB, 'job_id', None, create=True), \
-                patch.object(worker, 'CPU_THREADS', threads), patch.object(worker, 'DEV1_EXPERIMENT', True), \
+                patch.object(worker, 'CPU_THREADS', threads), patch.object(worker, 'STANDARD_PIPELINE', True), \
                 patch.object(worker, 'TRANSLATE_URL', 'https://example/token/ollama/api/generate'), \
                 patch.object(worker, 'cloud_base_url', return_value='https://example' if device.startswith('cloud-') else ''), patch.object(worker, 'require_active_model'), \
                 patch.object(worker.urllib.request, 'urlopen', side_effect=lambda *a, **k: io.BytesIO(
@@ -57,7 +57,7 @@ class ThreadCountTests(unittest.TestCase):
 class ComposeTests(unittest.TestCase):
     def setUp(self):
         if not COMPOSE.is_file():
-            self.skipTest('compose.dev.yaml is not mounted in this test environment')
+            self.skipTest('compose.yaml is not mounted in this test environment')
         self.text = COMPOSE.read_text(encoding='utf-8')
 
     def test_the_engine_has_eight_cpus_of_time_for_its_eight_threads_and_is_not_pinned_to_cores(self):

@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import unittest
@@ -77,9 +78,11 @@ class WorkerPlanTests(unittest.TestCase):
                 patch.object(worker, 'CLOUD_TRANSLATION_MODEL', translation), patch.object(worker, 'CLOUD_REVIEW_MODEL', review):
             return worker.cloud_model_plan(mode)
 
+    @classic_pipeline
     def test_default_is_the_home_models_with_no_aliases(self):
         self.assertEqual(self.plan('cuda'), (['gemma3:12b', 'gemma4:12b'], {}, None))
 
+    @classic_pipeline
     def test_large_models_apply_to_a_rented_gpu_only(self):
         models, aliases, vram = self.plan('cuda', 'gemma3:27b', 'gemma4:26b')
         self.assertEqual(models, ['gemma3:27b', 'gemma4:26b'])
@@ -87,6 +90,7 @@ class WorkerPlanTests(unittest.TestCase):
         self.assertEqual(vram, worker.CLOUD_LARGE_MODEL_MIN_VRAM_GIB)
         self.assertEqual(self.plan('cpu', 'gemma3:27b', 'gemma4:26b'), (['gemma3:12b', 'gemma4:12b'], {}, None))
 
+    @classic_pipeline
     def test_only_one_of_the_two_can_be_larger(self):
         models, aliases, _ = self.plan('cuda', translation='gemma3:27b')
         self.assertEqual((models, aliases), (['gemma3:27b', 'gemma4:12b'], {'gemma3:12b': 'gemma3:27b'}))
@@ -101,6 +105,7 @@ class WorkerPlanTests(unittest.TestCase):
         self.assertEqual(worker.cloud_min_vram_gib(['gemma4:31b-it-q4_K_M']), 30)
         self.assertEqual(worker.cloud_min_vram_gib(['custom']), 22)
 
+    @classic_pipeline
     def test_one_model_used_for_both_roles_gets_one_alias(self):
         models, aliases, _ = self.plan('cuda', 'gemma3:27b', 'gemma4:26b', local=('gemma3:12b', 'gemma3:12b'))
         self.assertEqual((models, aliases), (['gemma3:27b', 'gemma3:27b'], {'gemma3:12b': 'gemma3:27b'}))
@@ -113,6 +118,7 @@ class AutoModelTests(unittest.TestCase):
                 patch.object(worker, 'CLOUD_TRANSLATION_MODEL', translation), patch.object(worker, 'CLOUD_REVIEW_MODEL', review):
             return worker.cloud_model_plan(mode, vram)
 
+    @classic_pipeline
     def test_a_24_gb_card_gets_the_large_models_and_a_16_gb_card_the_usual_ones(self):
         self.assertEqual(self.plan(23.99)[0], ['gemma3:27b', 'gemma4:26b'])
         self.assertEqual(self.plan(24.0)[1], {'gemma3:12b': 'gemma3:27b', 'gemma4:12b': 'gemma4:26b'})
@@ -122,11 +128,13 @@ class AutoModelTests(unittest.TestCase):
         self.assertEqual(self.plan(15.9), (['gemma3:12b', 'gemma4:12b'], {}, None))
         self.assertEqual(self.plan(22.9), (['gemma3:12b', 'gemma4:12b'], {}, None))
 
+    @classic_pipeline
     def test_unknown_vram_and_cpu_rentals_keep_the_usual_models(self):
         for vram in (None, 0, -1, 'x', True):
             self.assertEqual(self.plan(vram)[0], ['gemma3:12b', 'gemma4:12b'], vram)
         self.assertEqual(self.plan(48.0, mode='cpu')[0], ['gemma3:12b', 'gemma4:12b'])
 
+    @classic_pipeline
     def test_auto_can_be_mixed_with_a_named_model_and_is_case_insensitive(self):
         self.assertEqual(self.plan(24.0, 'AUTO', 'gemma4:31b')[0], ['gemma3:27b', 'gemma4:31b'])
         self.assertEqual(self.plan(16.0, 'Auto', 'gemma4:31b')[0], ['gemma3:12b', 'gemma4:31b'])
@@ -157,6 +165,7 @@ class OfferVramTests(unittest.TestCase):
 class ActiveModelLabelTests(unittest.TestCase):
     """The queue shows which model a job is using right now, never a stale or hard-coded name."""
 
+    @classic_pipeline
     def test_home_models_are_shown_when_nothing_runs_in_the_cloud(self):
         worker.MODEL_JOB.cloud_models = None
         with patch.object(worker, 'MODEL_NAME', 'gemma3:12b'), patch.object(worker, 'REVIEW_MODEL_NAME', 'gemma4:12b'):
@@ -194,7 +203,7 @@ class OptionalModelTests(unittest.TestCase):
 
     def test_the_candidate_model_is_never_one_of_the_required_models(self):
         self.assertTrue(worker.CANDIDATE_MODEL_NAME)
-        with patch.object(worker, 'DEV1_EXPERIMENT', False), patch.object(worker, 'MODEL_NAME', 'gemma3:12b'), \
+        with patch.object(worker, 'STANDARD_PIPELINE', False), patch.object(worker, 'MODEL_NAME', 'gemma3:12b'), \
                 patch.object(worker, 'REVIEW_MODEL_NAME', 'gemma4:12b'), patch.object(worker, 'CLOUD_TRANSLATION_MODEL', ''), \
                 patch.object(worker, 'CLOUD_REVIEW_MODEL', ''):
             models, _, _ = worker.cloud_model_plan('cuda', 24)

@@ -58,7 +58,7 @@ def package(qwen_source=None):
              'sensevoice_files.json':source_file('sensevoice_files.json'),
              'ctc_specialists.py':source_file('ctc_specialists.py'),
              'ctc_model_files.json':source_file('ctc_model_files.json'),
-             'cloud_readers.json':(Path(__file__).resolve().parent/'dev1_reader_files.json').read_text()}
+             'cloud_readers.json':(Path(__file__).resolve().parent/'reader_files.json').read_text()}
     payload = json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
     return {'payload':payload,'sha256':hashlib.sha256(payload).hexdigest(),
             'qwen_source':ast.unparse(ast.fix_missing_locations(tree))+'\n',
@@ -90,7 +90,7 @@ def install(base):
 
 
 def prepare_reader(base, reader):
-    records = json.loads((Path(__file__).resolve().parent/'dev1_reader_files.json').read_text())
+    records = json.loads((Path(__file__).resolve().parent/'reader_files.json').read_text())
     record = records.get(reader)
     if record is None:
         raise ValueError('Okänd molnspecialist.')

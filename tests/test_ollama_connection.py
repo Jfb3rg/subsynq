@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import io
 import json
 import sys
@@ -18,6 +19,7 @@ class Response(io.BytesIO):
 
 
 class OllamaConnectionTests(unittest.TestCase):
+    @classic_pipeline
     def test_http_model_error_is_not_retried_45_times(self):
         error = urllib.error.HTTPError('http://model', 500, 'failed', {},
                                        io.BytesIO(b'{"error":"runner timed out"}'))
@@ -31,6 +33,7 @@ class OllamaConnectionTests(unittest.TestCase):
     def crash(self, text='an error was encountered while running the model: unexpected EOF'):
         return urllib.error.HTTPError('http://model', 500, 'failed', {}, io.BytesIO(json.dumps({'error': text}).encode()))
 
+    @classic_pipeline
     def test_a_crashed_model_runner_is_asked_again(self):
         answer = Response(json.dumps({'done_reason': 'stop', 'response': 'Hej.'}).encode())
         with patch.object(worker.urllib.request, 'urlopen', side_effect=[self.crash(), answer]) as opening, patch.object(worker.time, 'sleep') as sleeping:
@@ -39,6 +42,7 @@ class OllamaConnectionTests(unittest.TestCase):
         self.assertEqual(opening.call_count, 2)
         sleeping.assert_called_once_with(5)
 
+    @classic_pipeline
     def test_the_other_runner_crash_wordings_are_asked_again_too(self):
         for text in ('llama runner process has terminated: exit status 2', 'model runner terminated unexpectedly'):
             answer = Response(json.dumps({'done_reason': 'stop', 'response': 'Hej.'}).encode())
@@ -47,6 +51,7 @@ class OllamaConnectionTests(unittest.TestCase):
                 self.assertEqual(worker.call_ollama({'model': 'test'})['response'], 'Hej.')
             self.assertEqual(opening.call_count, 2)
 
+    @classic_pipeline
     def test_a_runner_that_keeps_crashing_stops_after_three_attempts_with_its_own_message(self):
         with patch.object(worker.urllib.request, 'urlopen', side_effect=[self.crash(), self.crash(), self.crash()]) as opening, \
                 patch.object(worker.time, 'sleep') as sleeping:
@@ -55,6 +60,7 @@ class OllamaConnectionTests(unittest.TestCase):
         self.assertEqual(opening.call_count, 3)
         self.assertEqual([call.args[0] for call in sleeping.call_args_list], [5, 10])
 
+    @classic_pipeline
     def test_a_crash_is_not_asked_again_once_the_job_is_cancelled(self):
         with patch.object(worker.urllib.request, 'urlopen', side_effect=[self.crash()]) as opening, patch.object(worker.time, 'sleep'), \
                 patch.object(worker.MODEL_JOB, 'job_id', 5, create=True), patch.object(worker.MODEL_JOB, 'active_model', None, create=True), \
@@ -64,6 +70,7 @@ class OllamaConnectionTests(unittest.TestCase):
                 worker.call_ollama({'model': 'test'})
         self.assertEqual(opening.call_count, 1)
 
+    @classic_pipeline
     def test_transport_refusal_has_only_three_attempts(self):
         with patch.object(worker.urllib.request, 'urlopen', side_effect=
                           urllib.error.URLError('refused')) as opening, \
@@ -73,6 +80,7 @@ class OllamaConnectionTests(unittest.TestCase):
         self.assertEqual(opening.call_count, 3)
         self.assertEqual(sleeping.call_count, 2)
 
+    @classic_pipeline
     def test_timeout_does_not_repeat_expensive_inference(self):
         for error in (TimeoutError(), urllib.error.URLError(TimeoutError())):
             with self.subTest(error=error), \
@@ -94,6 +102,7 @@ class OllamaConnectionTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 worker.call_ollama({'model': 'test', 'prompt': 'translate'})
 
+    @classic_pipeline
     def test_cancelled_job_does_not_start_model_request(self):
         with patch.object(worker.MODEL_JOB, 'job_id', 99, create=True), \
                 patch.object(worker, 'check_cancelled', side_effect=worker.JobCancelled('stop')), \
@@ -102,6 +111,7 @@ class OllamaConnectionTests(unittest.TestCase):
                 worker.call_ollama({'model': 'test'})
         opening.assert_not_called()
 
+    @classic_pipeline
     def test_cancellation_is_checked_after_response_before_accepting_it(self):
         with patch.object(worker.MODEL_JOB, 'job_id', 99, create=True), \
                 patch.object(worker, 'check_cancelled', side_effect=[None, worker.JobCancelled('stop')]), \
@@ -110,6 +120,7 @@ class OllamaConnectionTests(unittest.TestCase):
             with self.assertRaises(worker.JobCancelled):
                 worker.call_ollama({'model': 'test'})
 
+    @classic_pipeline
     def test_cancelled_job_with_http_failure_is_cancelled_not_quality_failed(self):
         error = urllib.error.HTTPError('http://model', 500, 'failed', {}, io.BytesIO(b'{}'))
         with patch.object(worker.MODEL_JOB, 'job_id', 99, create=True), \

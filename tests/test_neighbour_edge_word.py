@@ -1,4 +1,5 @@
 """A reread clip starts before its row: one word it hears from the row before is not written twice."""
+from pipeline_profiles import classic_pipeline
 import sys
 import copy
 import unittest
@@ -42,6 +43,7 @@ class NeighbourEdgeWordTests(unittest.TestCase):
             changed = worker.reread_flagged_rows(job, rows, [2], reader=lambda *args: {2: readings})
         return changed, job
 
+    @classic_pipeline
     def test_words_from_both_neighbours_refuse_the_entire_replacement(self):
         rows, readings = self.dual_edge_sample()
         before = copy.deepcopy((rows, readings))
@@ -54,6 +56,7 @@ class NeighbourEdgeWordTests(unittest.TestCase):
         self.assertEqual(record['neighbour_edge_conflicts'], {'previous': 'they', 'following': 'there'})
         self.assertNotIn('neighbour_word_removed', record)
 
+    @classic_pipeline
     def test_the_veto_does_not_apply_an_interior_change_from_the_spanning_candidate(self):
         rows, readings = self.dual_edge_sample('were hardly seen')
         before = copy.deepcopy(rows)
@@ -62,6 +65,7 @@ class NeighbourEdgeWordTests(unittest.TestCase):
         self.assertEqual(rows, before)
         self.assertIn('neighbour_edge_conflicts', job['reread_rows'][0])
 
+    @classic_pipeline
     def test_a_word_inside_the_row_at_either_edge_can_still_be_a_real_repetition(self):
         for position, start, end, expected in ((0, 10.01, 10.1, 'They were never even'),
                                                (-1, 10.8, 10.95, 'Were never even there.')):
@@ -75,6 +79,7 @@ class NeighbourEdgeWordTests(unittest.TestCase):
                 self.assertNotIn('neighbour_edge_conflicts', job['reread_rows'][0])
                 self.assertEqual([(r['start'], r['end']) for r in rows], [(8., 10.), (10., 11.), (11., 12.)])
 
+    @classic_pipeline
     def test_one_timed_reader_inside_an_edge_prevents_a_unanimous_outside_claim(self):
         rows, readings = self.dual_edge_sample()
         readings[1]['words'][0].update(start=10.01, end=10.1)
@@ -114,6 +119,7 @@ class NeighbourEdgeWordTests(unittest.TestCase):
                          ('We keep the lamps burning until morning.', 'then'))
         self.assertIsNone(without_neighbour_edge_word(heard, 'We keep the lamps burning until mourning.', '', 'Then we sleep.', readings, 20.0, 24.0)[1])
 
+    @classic_pipeline
     def test_the_reread_replaces_the_row_without_the_neighbours_word(self):
         rows = [{'id': 1, 'start': 9.0, 'end': 12.0, 'source': PREVIOUS}, {'id': 2, 'start': 12.0, 'end': 15.5, 'source': CURRENT},
                 {'id': 3, 'start': 16.0, 'end': 17.0, 'source': 'Good night.'}]

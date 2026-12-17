@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import sys
 import unittest
 
@@ -79,6 +80,7 @@ class UnitTests(unittest.TestCase):
 
 
 class ReviewerKnowsTheRuleTests(unittest.TestCase):
+    @classic_pipeline
     def test_the_swedish_reviewer_is_told_that_a_correct_metric_conversion_is_right(self):
         import json
         from unittest.mock import patch

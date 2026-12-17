@@ -12,6 +12,8 @@ def validate(mode):
 
 
 def read_mode(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone():
+        return 'auto'
     values = dict(db.execute('SELECT key,value FROM metadata WHERE key IN (?, ?)', (KEY, 'hardware_preference')))
     if 'hardware_preference' in values:
         return preference_mode(values['hardware_preference'])
@@ -30,7 +32,7 @@ def preference_mode(preference):
         return 'local-gpu'
     if preference in ('cloud-vast', 'cloud-runpod'):
         return 'cloud-gpu'
-    raise ValueError('Enheten har inget körläge i Dev.1.')
+    raise ValueError('Enheten har inget körläge i SubSynq.')
 
 
 def save_preference(db, preference):

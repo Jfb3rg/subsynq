@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -33,6 +34,7 @@ class CandidateWordingTests(unittest.TestCase):
             result = worker.candidate_wordings(job, [dict(row) for row in ROWS], {5}, record=records.append)
         return result, requests, records, job
 
+    @classic_pipeline
     def test_the_candidate_model_translates_the_line_on_its_own(self):
         result, requests, records, _ = self.run_rows(reply(NEW))
         self.assertEqual(result[5]['sv'], NEW)
@@ -60,6 +62,7 @@ class CandidateWordingTests(unittest.TestCase):
         model.assert_not_called()
         self.assertEqual(again, ROWS)
 
+    @classic_pipeline
     def test_a_language_the_model_does_not_list_and_the_switch_leave_the_row_alone(self):
         result, requests, records, _ = self.run_rows(reply(NEW), {'id': 1, 'audio_choice': {'language': 'xx'}})
         self.assertEqual((result, requests, records[0]['stage']), (ROWS, [], 'candidate_skipped'))
@@ -109,6 +112,7 @@ def review(answer):
 
 
 class ExtraRoundTests(unittest.TestCase):
+    @classic_pipeline
     def test_a_line_the_repair_leaves_alone_while_the_review_names_it_again_gets_a_candidate_wording(self):
         error, saved, requests = review(reply(NEW))
         self.assertIsNone(error)
@@ -116,6 +120,7 @@ class ExtraRoundTests(unittest.TestCase):
         self.assertEqual(saved['rows'][5]['sv'], NEW)
         self.assertIn('candidate_wording', [step['stage'] for step in saved['repair_steps']])
 
+    @classic_pipeline
     def test_the_rows_the_review_refused_are_handed_to_the_comparison_as_refused(self):
         seen=[]
         def spy(job,before,proposed,ids,**kw):
@@ -125,6 +130,7 @@ class ExtraRoundTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertIn(({5},{5}),seen)
 
+    @classic_pipeline
     def test_when_the_candidate_is_also_refused_the_file_is_still_refused(self):
         error, saved, _ = review(reply(OLD))
         self.assertIsNotNone(error)

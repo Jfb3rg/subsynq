@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import copy
 import json
 import sys
@@ -214,6 +215,7 @@ class SwedishWordSenseTests(unittest.TestCase):
         self.assertEqual(swedish_context_flags([sample], 'en'), [])
         self.assertNotIn('renhjord', worker.output_rules('en'))
 
+    @classic_pipeline
     def test_translation_draft_review_and_quality_review_receive_same_rules(self):
         seen = []
         rows = [row('Four caribou.', 'Fyra renar.')]
@@ -233,6 +235,7 @@ class SwedishWordSenseTests(unittest.TestCase):
         self.assertGreaterEqual(len(seen), 3)
         self.assertTrue(all('renhjord' in system and 'body parts' in system for system in seen))
 
+    @classic_pipeline
     def test_clean_model_verdict_cannot_hide_count_error_on_fragment(self):
         rows = [row("We're going to have eight dogs, so that's 32 extra feet,", 'Vi ska ha åtta hundar, så det är 9,7 meter')]
         self.assertTrue(source_is_cut_off(rows, 0))

@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -29,6 +30,7 @@ class WorkerTranslationTests(unittest.TestCase):
         stub.start()
         self.addCleanup(stub.stop)
 
+    @classic_pipeline
     def test_cpu_translation_releases_between_complete_draft_and_review_requests(self):
         rows = [{'id': i, 'start': i * 2, 'end': i * 2 + 1, 'source': 'Hello.'}
                 for i in range(37)]
@@ -55,6 +57,7 @@ class WorkerTranslationTests(unittest.TestCase):
             self.assertEqual([{k: row[k] for k in ('id', 'start', 'end', 'source')}
                               for row in translated], rows)
 
+    @classic_pipeline
     def test_split_translation_requests_also_release_cpu_prompt_memory(self):
         requests = []
 
@@ -77,6 +80,7 @@ class WorkerTranslationTests(unittest.TestCase):
         self.assertEqual(len(requests), 4)
         self.assertEqual(release.call_count, len(requests))
 
+    @classic_pipeline
     def test_failed_cpu_release_stops_translation_before_another_model_call(self):
         with patch.object(worker, 'MODEL_JOB') as state, \
                 patch.object(worker, 'release_language_model_before_asr',
@@ -88,6 +92,7 @@ class WorkerTranslationTests(unittest.TestCase):
                 worker.translate({'id': -19100}, [{'id': 0, 'source': 'Hello.'}])
         model.assert_not_called()
 
+    @classic_pipeline
     def test_rejected_candidate_is_saved_and_exception_preserved(self):
         rows = [{'id': 0, 'source': 'Hello.', 'sv': 'obegriplig text'}]
         with tempfile.TemporaryDirectory() as folder:
@@ -100,6 +105,7 @@ class WorkerTranslationTests(unittest.TestCase):
         self.assertEqual(saved['rows'], rows)
         self.assertEqual(saved['status'], 'unusable')
 
+    @classic_pipeline
     def test_copied_french_is_retried_before_srt(self):
         responses = [
             {'response': json.dumps({'rows': [{'id': 7, 'sv': 'Et tout message sera sanctionné.'}]})},
@@ -121,6 +127,7 @@ class WorkerTranslationTests(unittest.TestCase):
             ])
         self.assertEqual(result[0]['sv'], 'Och varje meddelande kommer att bestraffas.')
 
+    @classic_pipeline
     def test_empty_single_row_is_retried_instead_of_failing_job(self):
         responses = [
             {'done_reason': 'stop', 'response': json.dumps({'rows': [{'id': 7, 'sv': '   '}]})},
@@ -143,6 +150,7 @@ class WorkerTranslationTests(unittest.TestCase):
         self.assertEqual(result[0]['sv'], 'Hej.')
         self.assertEqual(responses, [])
 
+    @classic_pipeline
     def test_translation_prompt_keeps_words_on_their_source_id(self):
         requests = []
 
@@ -176,6 +184,7 @@ class WorkerTranslationTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in json.loads(requests[0]['prompt'])['rows']],
                          [14, 15])
 
+    @classic_pipeline
     def test_fidelity_rules_reach_both_final_auditors(self):
         rows = [{'id': 0, 'start': 1, 'end': 3, 'source': 'She waited and waited.',
                  'sv': 'Hon väntade och väntade.'}]
@@ -192,6 +201,7 @@ class WorkerTranslationTests(unittest.TestCase):
                 self.assertIn('Flag lost intentional repetition or changed agency', system)
                 self.assertIn('these fidelity rules take priority', system)
 
+    @classic_pipeline
     def test_fidelity_findings_are_repaired_without_changing_correct_neighbors(self):
         rows = [
             {'id': 0, 'start': 1, 'end': 3, 'source': 'The prisoner was dragged outside.',
@@ -272,10 +282,10 @@ class WorkerTranslationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker.validate_translation_comparisons(valid, rows, [])
 
-    def test_dev1_unreviewable_single_cue_reports_its_id_without_approving_it(self):
+    def test_standard_unreviewable_single_cue_reports_its_id_without_approving_it(self):
         rows=[{'id':7,'start':1.,'end':2.,'source':'Hello.','sv':'Hej.'}]
         audit=[]
-        with patch.object(worker,'DEV1_EXPERIMENT',True), patch.object(worker,'FOCUSED_REVIEW',True), \
+        with patch.object(worker,'STANDARD_PIPELINE',True), patch.object(worker,'FOCUSED_REVIEW',True), \
                 patch.object(worker,'call_ollama',return_value={'response':'{"flags":[]}'}):
             with self.assertRaises(worker.TranslationReviewResponseError) as error:
                 worker.assess_translation_quality(rows,audit=audit)
@@ -283,7 +293,7 @@ class WorkerTranslationTests(unittest.TestCase):
         self.assertEqual(len(audit),2)
         self.assertTrue(all(a['status']=='reviewer_error' for a in audit))
 
-    def test_dev1_scope_comparison_cannot_approve_neighbor_content(self):
+    def test_standard_scope_comparison_cannot_approve_neighbor_content(self):
         rows=[{'id':0,'source':'Hello.','sv':'Hej. Hon gick hem.'}]
         verdict={'comparisons':[{'id':0,'source_meaning':'A greeting.',
                  'target_meaning':'A greeting plus an additional action.',
@@ -299,6 +309,7 @@ class WorkerTranslationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker.validate_translation_comparisons(verdict,rows,[flag],require_scope=True)
 
+    @classic_pipeline
     def test_second_pass_repairs_a_clear_semantic_and_grammar_error(self):
         responses = [
             {'response': json.dumps({'rows': [
@@ -551,6 +562,7 @@ class EnglishSubtitleTests(unittest.TestCase):
     source that stays unchanged is the CORRECT output, unlike Swedish, so the
     looks_untranslated() copy-detection must not fire for this target."""
 
+    @classic_pipeline
     def test_identical_english_source_and_translation_is_not_treated_as_a_copy_failure(self):
         response = {'response': json.dumps({'rows': [
             {'id': 0, 'en': "We're the better lawyers."},
@@ -563,6 +575,7 @@ class EnglishSubtitleTests(unittest.TestCase):
             ], target_key='en', target_language='English')
         self.assertEqual(result[0]['en'], "We're the better lawyers.")
 
+    @classic_pipeline
     def test_english_prompt_mentions_english_not_swedish(self):
         requests = []
 
@@ -629,6 +642,7 @@ class RestartJobTests(unittest.TestCase):
     must clear the old file the same way a plain delete does, so main() can
     fall straight through into a normal fresh transcription afterwards."""
 
+    @classic_pipeline
     def test_claim_job_prioritises_restart_over_a_plain_queue(self):
         import sqlite3
         from jobs import enqueue_job, enqueue_restart, initialize_jobs

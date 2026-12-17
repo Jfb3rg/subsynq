@@ -41,7 +41,7 @@ import auth
 import subtitle_cleanup
 from subtitle_paths import subtitle_candidates, isolated as isolated_outputs
 
-VERSION = "0.8.545"
+VERSION = "0.8.546"
 CLEANUP_ROOTS = (Path("/movies"), Path("/tv"), Path("/extra"))
 # Vast.ai and Runpod.io can both rent a server running the whole AI chain
 # (ai/worker.py rent_cloud_chain() via cloud_gpu.py's provider facade). A saved
@@ -470,8 +470,8 @@ def auto_scan_loop():
             auto_start_missing_jobs(result["items"], metadata.get("ignore_existing_subtitle") == "1")
 
 
-def dev_asr_display(job, lang):
-    if not job or job.get('status') != 'transcribing' or os.environ.get('SUBSYNQ_EXPERIMENT') != 'dev1':
+def asr_display(job, lang):
+    if not job or job.get('status') != 'transcribing' or os.getenv('SUBSYNQ_PIPELINE', 'standard') != 'standard':
         return job
     message, model = job.get('message'), job.get('model') or ''
     sv = lang == 'sv'
@@ -513,7 +513,7 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
         skip_note = t("skip_note_forced" if ignore_existing else "skip_note_default", lang)
         job_html = (f"<small class='job-message'>{escape(t('embedded_subtitle_note', lang))}"
                     f"{f' · {escape(formats)}' if formats else ''}. {escape(skip_note)}</small>")
-    job = dev_asr_display(job, lang)
+    job = asr_display(job, lang)
     if job and job.get("status") in ("queued", "transcribing", "translating", "verifying", "writing", "cancel_requested",
                                      "delete_queued", "deleting", "restart_queued", "restarting"):
         labels = {"queued": t("queue_queued", lang), "transcribing": t("queue_transcribing", lang),
@@ -1011,7 +1011,7 @@ def render_stat_cards(counts, active_jobs, lang="sv"):
 
 def pipeline_steps(lang="sv"):
     return (
-        ("transcribing", t("pipeline_transcribing", lang), ("Whisper v3 → Silero VAD → språkspecialister" if lang == "sv" else "Whisper v3 → Silero VAD → language specialists") if os.environ.get("SUBSYNQ_EXPERIMENT") == "dev1" else t("pipeline_transcribing_desc", lang)),
+        ("transcribing", t("pipeline_transcribing", lang), ("Whisper v3 → Silero VAD → språkspecialister" if lang == "sv" else "Whisper v3 → Silero VAD → language specialists") if os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard' else t("pipeline_transcribing_desc", lang)),
         ("translating", t("pipeline_translating", lang), t("pipeline_translating_desc", lang)),
         ("verifying", t("pipeline_verifying", lang), t("pipeline_verifying_desc", lang)),
         ("writing", t("pipeline_writing", lang), t("pipeline_writing_desc", lang)),
@@ -1056,7 +1056,7 @@ def render_overview_job_card(jobs, library_by_path, lang="sv"):
             f"<div class='card'><h2>{escape(t('ongoing_job_heading', lang))}</h2>"
             f"<p class='muted'>{escape(t('no_active_jobs_worker_waiting', lang))}</p></div>"
         )
-    active = dev_asr_display(active, lang)
+    active = asr_display(active, lang)
     name = library_by_path.get(active["media_path"], {}).get("name", active.get("media_name", ""))
     status_label = queue_status_label(active["status"], lang)
     progress = int(active.get("progress") or 0)
@@ -1152,7 +1152,7 @@ def render_status_strip(jobs, hardware, lang="sv"):
         preference = "auto"
     chips = []
     session = cloud_session.load(DATABASE)
-    auto_cloud = (os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1' and preference == 'auto'
+    auto_cloud = (os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard' and preference == 'auto'
                   and (cloud_session.starting_gpu(session) or cloud_session.active_gpu(session)))
     if str(preference).startswith("cloud") or auto_cloud:
         chips.append(f"<span class='status-chip ac'><i></i>{escape(t('chip_mode_cloud', lang))}</span>")
@@ -1185,7 +1185,7 @@ def job_number_html(job_id, lang="sv"):
 
 
 def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv"):
-    job = dev_asr_display(job, lang)
+    job = asr_display(job, lang)
     icons = {"movie": "🎬", "episode": "📺", "media": "🎞️"}
     kind = library_by_path.get(job.get("media_path"), {}).get("kind", "media")
     icon = icons.get(kind, "🎞️")
@@ -1252,11 +1252,11 @@ def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv")
         f"<span class='job-msg-wrap{' has-badges' if badges_html else ''}'><br><small class='muted job-msg'>{message}</small>{badges_html}</span>{progress_html}"
         + (f"<br><small class='muted'>{escape(details)}</small>" if details else "")
         + ("<br><small>" + doubtful_report.report_link(
-            job['id'], lang, job_report=os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1') + "</small>"
+            job['id'], lang, job_report=os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard') + "</small>"
            if status == 'completed' and doubtful_report.has_report(CONFIG, job.get('id') or 0) else "")
-        + (f"<br><small><a href='/dev/acoustic?job={job['id']}'>{escape(t('acoustic_link', lang))}</a></small>"
+        + (f"<br><small><a href='/reports/acoustic?job={job['id']}'>{escape(t('acoustic_link', lang))}</a></small>"
            if acoustic_report.available(CONFIG, job) else "")
-        + (f"<br><small><a href='/dev/performance?job={int(job['id'])}'>{escape(t('perf_link', lang))}</a></small>"
+        + (f"<br><small><a href='/reports/performance?job={int(job['id'])}'>{escape(t('perf_link', lang))}</a></small>"
            if job_performance.available(CONFIG, job) else "")
         + "</div>"
         f"<span class='pill {pill_class}'>{escape(label)}</span>{cancel_html}{retry_html}{delete_html}</div>"
@@ -1706,7 +1706,7 @@ def status(*, read_only=False):
     preference = metadata.get("hardware_preference", "auto")
     if preference not in allowed_preferences(hardware, enabled_cloud_providers()):
         preference = "auto"
-    if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1':
+    if os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard':
         session = cloud_session.load(DATABASE)
         hardware["auto_cloud_device"] = cloud_session.active_gpu(session)
         hardware["auto_cloud_starting"] = cloud_session.starting_gpu(session)
@@ -1895,7 +1895,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.path == '/jobs/execution':
-            if os.environ.get('SUBSYNQ_EXPERIMENT') != 'dev1':
+            if os.getenv('SUBSYNQ_PIPELINE', 'standard') != 'standard':
                 self.respond(404, 'text/plain', 'Sidan saknas')
                 return
             try:
@@ -1923,7 +1923,7 @@ class Handler(BaseHTTPRequestHandler):
                 return_to = '/'
             try:
                 with sqlite3.connect(DATABASE) as db:
-                    if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1':
+                    if os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard':
                         job_execution.save_preference(db, preference)
                     else:
                         db.execute("INSERT OR REPLACE INTO metadata VALUES ('hardware_preference', ?)", (preference,))
@@ -2048,7 +2048,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.path == '/models/pause':
-            if os.environ.get('SUBSYNQ_EXPERIMENT') != 'dev1':
+            if os.getenv('SUBSYNQ_PIPELINE', 'standard') != 'standard':
                 self.respond(404, 'text/plain', 'Sidan saknas')
                 return
             try:
@@ -2210,7 +2210,7 @@ class Handler(BaseHTTPRequestHandler):
             # A cloud session (app/cloud_session.py): the page only asks; the worker rents, keeps and destroys the server.
             try:
                 cloud_session.request(DATABASE, self.path.rsplit('/', 1)[1],
-                                      reset_cloud_default=os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1')
+                                      reset_cloud_default=os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard')
             except (ValueError, sqlite3.Error) as error:
                 self.respond(400, 'text/plain', str(error))
                 return
@@ -2708,10 +2708,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.redirect('/login?next=' + quote(path + ('?' + query_string if query_string else ''), safe=''))
             return
-        if path == '/dev/acoustic' and not acoustic_report.enabled():
+        if path == '/reports/acoustic' and not acoustic_report.enabled():
             self.respond(404, "text/plain", "Not found")
             return
-        if path == '/dev/performance' and not job_performance.enabled():
+        if path == '/reports/performance' and not job_performance.enabled():
             self.respond(404, "text/plain", "Not found")
             return
         if path == '/api/scan-status':
@@ -2792,12 +2792,12 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, 'text/html', body)
             return
         if path not in ("/", "/library", "/settings", "/settings/theme", "/settings/media", "/settings/cloud", "/settings/security",
-                        "/settings/log", "/settings/models", "/queue", "/cleanup", "/report", "/dev/acoustic", "/dev/performance", "/health", "/api/status", "/api/library",
+                        "/settings/log", "/settings/models", "/queue", "/cleanup", "/report", "/reports/acoustic", "/reports/performance", "/health", "/api/status", "/api/library",
                         "/api/jobs", "/api/log"):
             self.respond(404, "application/json", json.dumps({"error": "Not found"}))
             return
         try:
-            data = status(read_only=True) if path in ("/dev/acoustic", "/dev/performance") else status()
+            data = status(read_only=True) if path in ("/reports/acoustic", "/reports/performance") else status()
             with sqlite3.connect(DATABASE) as db:
                 saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
             library = json.loads(saved[0]) if saved else {"scanned_at": None, "items": []}
@@ -2812,8 +2812,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, 'application/json', json.dumps({'events': latest_events(DATABASE)}))
             return
         if path in ("/", "/library", "/settings", "/settings/theme", "/settings/media", "/settings/security",
-                    "/settings/cloud", "/settings/log", "/settings/models", "/queue", "/cleanup", "/report", "/dev/acoustic",
-                    "/dev/performance"):
+                    "/settings/cloud", "/settings/log", "/settings/models", "/queue", "/cleanup", "/report", "/reports/acoustic",
+                    "/reports/performance"):
             query = parse_qs(urlsplit(self.path).query)
             jobs = latest_jobs(DATABASE)
             display_hardware = dict(data["hardware"])
@@ -2838,7 +2838,7 @@ class Handler(BaseHTTPRequestHandler):
                                                    data["cloud_cost_profile"],
                                                    after_hardware=cloud_session.render(
                                                        cloud_session.load(DATABASE), data["hardware_preference"], SCAN_TOKEN,
-                                                       always_button=bool(cloud_providers) and isolated_outputs()))
+                                                       always_button=bool(cloud_providers) and os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard'))
                 page_title, active_nav = t("page_title_overview", data["ui_language"]), "overview"
             elif path == "/settings":
                 content = render_settings_content(data["theme"], data["accent"], display_hardware,
@@ -2923,7 +2923,7 @@ class Handler(BaseHTTPRequestHandler):
                                                 data["ui_language"], job_history.hidden_ids(DATABASE))
                 content = cloud_session.render(
                     cloud_session.load(DATABASE), data["hardware_preference"], SCAN_TOKEN,
-                    always_button=bool(cloud_providers) and isolated_outputs()) + content
+                    always_button=bool(cloud_providers) and os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard') + content
                 if query.get("saved", [""])[0] == "opensubtitles" and opensubtitles_notice():
                     content = (f"<div class='card'><h2>OpenSubtitles</h2><p role='status'>{escape(opensubtitles_notice())}</p></div>"
                                + content)
@@ -2972,7 +2972,7 @@ class Handler(BaseHTTPRequestHandler):
                     subtitle_cleanup.list_trash(CONFIG / "trash"), SCAN_TOKEN, notice, cleanup_page,
                     retention_days=retention_days, lang=ui_lang, scanning=subtitle_cleanup.scan_running())
                 page_title, active_nav = t("page_title_cleanup", data["ui_language"]), "cleanup"
-            elif path == "/dev/acoustic":
+            elif path == "/reports/acoustic":
                 job = acoustic_report.selected(query_string, jobs, job_history.hidden_ids(DATABASE))
                 if job is None:
                     self.respond(404, "text/plain", "Not found")
@@ -2984,7 +2984,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (OSError, ValueError, TypeError, KeyError, OverflowError, RuntimeError):
                     content = acoustic_view.unavailable(lang)
                 page_title, active_nav = t("acoustic_link", lang), "queue"
-            elif path == "/dev/performance":
+            elif path == "/reports/performance":
                 job = job_performance.selected(query_string, jobs, job_history.hidden_ids(DATABASE))
                 if job is None:
                     self.respond(404, "text/plain", "Not found")

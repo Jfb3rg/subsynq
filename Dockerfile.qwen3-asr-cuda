@@ -10,8 +10,24 @@ RUN grep -qx 'torch==2.9.1+cpu' /tmp/constraints-qwen.txt \
         --index-url https://download.pytorch.org/whl/cu128 \
     && pip install --no-cache-dir -c /tmp/constraints-cuda.txt qwen-asr==0.0.6 \
     && pip check
+COPY ai/constraints-specialist.txt /tmp/constraints-specialist.txt
+RUN pip install --no-cache-dir torchaudio==2.9.1+cu128 --index-url https://download.pytorch.org/whl/cu128 \
+    && pip install --no-cache-dir -c /tmp/constraints-specialist.txt 'nemo_toolkit[asr]==2.7.0' \
+    && python -c 'import nemo.collections.asr; import qwen_asr'
+RUN pip install --no-cache-dir -c /tmp/constraints-specialist.txt funasr==1.4.27 \
+    && python -c 'import funasr.models.sense_voice.model; import qwen_asr; import nemo.collections.asr'
+# Third independent language check (SpeechBrain VoxLingua107): the image already holds torch and torchaudio; only these pinned packages are added.
+RUN pip install --no-cache-dir --no-deps speechbrain==1.1.2 hyperpyyaml==1.2.3 ruamel.yaml==0.17.40 \
+    && python -c 'import speechbrain.inference.classifiers; import qwen_asr'
+COPY ai/sensevoice.py ai/sensevoice_files.json /ai/
+COPY ai/qwen_asr_service.py ai/qwen_languages.py /ai/
+COPY ai/parakeet_process.py ai/resident_asr.py /ai/
+COPY ai/forced_alignment.py /ai/forced_alignment.py
+COPY ai/ctc_specialists.py ai/ctc_model_files.json /ai/
 COPY ai/qwen3_asr_compare.py /ai/qwen3_asr_compare.py
-COPY ai/qwen_asr_service.py /ai/qwen_asr_service.py
+RUN chmod -R a+rX /ai
+
+ENV SUBSYNQ_QWEN_SEQUENTIAL=1 SUBSYNQ_QWEN_CHILD_TIMEOUT=420
 ENV HF_HOME=/models/huggingface HF_HUB_DISABLE_TELEMETRY=1 \
     HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false NUMBA_CACHE_DIR=/tmp/numba
 ENTRYPOINT ["python", "-u", "/ai/qwen_asr_service.py"]

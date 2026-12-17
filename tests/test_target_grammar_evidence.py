@@ -28,7 +28,7 @@ class TargetGrammarEvidenceTests(unittest.TestCase):
             'target_meaning':'Lead a production.','meaning_preserved':False,'scope_preserved':True}],
             'flags':[flag]})}
         audit=[]
-        with patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'FOCUSED_REVIEW',True),\
+        with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'FOCUSED_REVIEW',True),\
              patch.object(worker,'call_ollama',return_value=reply) as call:
             worker.assess_translation_quality(rows,audit=audit,whole_file=True)
         self.assertTrue(json.loads(call.call_args.args[0]['prompt'])['rows'][0]['source_unclear'])
@@ -38,7 +38,7 @@ class TargetGrammarEvidenceTests(unittest.TestCase):
 
     def test_grammar_repair_gets_actual_word_order_fact_and_source_status(self):
         rows=[{'id':0,'source':'But not you.','sv':'Men det gör inte du.','source_unclear':True}]
-        with patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'check_cancelled'),\
+        with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'check_cancelled'),\
              patch.object(worker,'call_ollama',return_value={'response':json.dumps({'rows':[{'id':0,'sv':rows[0]['sv']}]})}) as call:
             result=worker.repair_target_grammar({'id':-1},rows,{0})
         packet=json.loads(call.call_args.args[0]['prompt'])
@@ -70,7 +70,7 @@ class TargetGrammarEvidenceTests(unittest.TestCase):
             return {'response':json.dumps({'comparisons':[{'id':0,'source_meaning':'Ask for agreement.',
                 'target_meaning':'Ask for agreement.','meaning_preserved':True,'scope_preserved':True}],'flags':[]})}
         history=[]
-        with patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'FOCUSED_REVIEW',True), \
+        with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'FOCUSED_REVIEW',True), \
                 patch.object(worker,'call_ollama',side_effect=call):
             worker.assess_translation_quality(rows,audit=history)
         packet=json.loads(calls[0]['prompt'])['rows'][0]
@@ -81,7 +81,7 @@ class TargetGrammarEvidenceTests(unittest.TestCase):
 
     def test_swedish_notes_are_not_attached_to_an_english_target(self):
         rows=[{'id':0,'start':1.,'end':2.,'source':'Agree with us.','en':'Håll med oss.'}]
-        with patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'FOCUSED_REVIEW',False), \
+        with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'FOCUSED_REVIEW',False), \
                 patch.object(worker,'call_ollama',return_value={'response':'{"flags":[]}'}) as call:
             worker.assess_translation_quality(rows,target_key='en',target_language='English')
         self.assertNotIn('target_grammar',json.loads(call.call_args.args[0]['prompt'])['rows'][0])

@@ -147,6 +147,14 @@ def load_catalogue(paths, environ=None):
             override = environ.get(ROLE_ENVIRONMENT.get(spec.role, ""), "").strip()
             if override and override != spec.name:
                 specs[number] = replace(spec, name=override, label=override)
+        # The built-in Gemma 4 is shared by translation and review. A user
+        # override for translation alone needs its own installation entry.
+        if not any(spec.role == 'translation' for spec in specs):
+            translation = environ.get('SUBSYNQ_TRANSLATION_MODEL', '').strip()
+            judge = next((spec for spec in specs if spec.id == 'gemma-review'), None)
+            if translation and judge and translation != judge.name and not any(spec.id == 'gemma-translation' for spec in specs):
+                specs.append(replace(judge, id='gemma-translation', role='translation',
+                                     name=translation, label=translation))
         return Catalogue(specs, Path(path), errors)
     return Catalogue([], None, errors)
 
@@ -154,9 +162,12 @@ def load_catalogue(paths, environ=None):
 def configured_name(role, default, config_dir="/config", environ=None):
     """The model name for a role ('translation' / 'review') according to models.json."""
     try:
-        for spec in load_catalogue(catalogue_paths(config_dir), environ).specs:
+        specs = load_catalogue(catalogue_paths(config_dir), environ).specs
+        for spec in specs:
             if spec.role == role:
                 return spec.name
+        if role == 'translation':
+            return next((spec.name for spec in specs if spec.id == 'gemma-review'), default)
     except Exception:  # noqa: BLE001 - the worker must still start with its built-in default
         pass
     return default
@@ -673,7 +684,7 @@ class ModelManager:
             self._models = {
                 s.id: self._models.get(s.id, {}) | {
                     "id": s.id, "label": s.label, "used_by": s.used_by, "size_gb": s.size_gb,
-                    "name": s.name, "kind": s.kind, "optional": s.optional, "language": s.language,
+                    "name": s.name, "kind": s.kind, "role": s.role, "optional": s.optional, "language": s.language,
                     "extra": s.extra, "enabled": self._is_wanted(s)}
                 for s in self.specs}
             for model in self._models.values():

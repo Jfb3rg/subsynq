@@ -27,7 +27,7 @@ class CallCacheTests(unittest.TestCase):
         def start(context):
             self.stack.append(context)
             return context.start()
-        start(patch.object(worker, 'DEV1_EXPERIMENT', True))
+        start(patch.object(worker, 'STANDARD_PIPELINE', True))
         for name, value in (('job_id', 47), ('device', 'cpu'), ('phase', 'final_review'), ('active_model', None), ('cleanup_pending', None), ('used', False)):
             start(patch.object(worker.MODEL_JOB, name, value, create=True))
         self.check = start(patch.object(worker, 'check_cancelled'))
@@ -95,8 +95,8 @@ class CallCacheTests(unittest.TestCase):
         worker.finish_model_job(47)
         self.assertNotIn(47, worker._CALL_CACHE)
 
-    def test_ordinary_dev_and_calls_outside_a_job_are_untouched(self):
-        with patch.object(worker, 'DEV1_EXPERIMENT', False):
+    def test_ordinary_pipeline_and_calls_outside_a_job_are_untouched(self):
+        with patch.object(worker, 'STANDARD_PIPELINE', False):
             worker.call_ollama(request())
             worker.call_ollama(request())
         self.assertEqual(len(self.sent), 2)

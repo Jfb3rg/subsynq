@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import sqlite3
 import sys
 import tempfile
@@ -146,7 +147,7 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.post('/cloud/session/stop', server.SCAN_TOKEN), 303)
         self.assertEqual(cloud_session.pending(self.database), 'stop')
 
-    def test_dev1_overview_and_queue_recover_after_stop(self):
+    def test_standard_overview_and_queue_recover_after_stop(self):
         from job_execution import save
         from jobs import enqueue_restart, latest_jobs
 
@@ -156,7 +157,7 @@ class RouteTests(unittest.TestCase):
         def get_page(path):
             with urllib.request.urlopen(f'http://127.0.0.1:{self.httpd.server_port}{path}', timeout=10) as response:
                 return response.read().decode()
-        with patch.dict(server.os.environ, {'SUBSYNQ_EXPERIMENT': 'dev1'}), \
+        with patch.dict(server.os.environ, {'SUBSYNQ_PIPELINE': 'standard'}), \
                 patch.object(server, 'enabled_cloud_providers', return_value={'vast'}):
             save(self.database, 'auto')
             self.assertTrue('<option value="auto" selected>Automatiskt (CPU)</option>' in get_page('/'))
@@ -271,6 +272,7 @@ class WorkerTests(unittest.TestCase):
         with sqlite3.connect(self.database) as db:
             return dict(db.execute("SELECT key, value FROM metadata WHERE key IN ('hardware_preference', 'job_execution_mode')"))
 
+    @classic_pipeline
     def test_start_without_a_cloud_choice_uses_the_saved_plans_provider_and_sets_the_hardware_to_it(self):
         for provider in ('vast', 'runpod'):
             with self.subTest(provider=provider):
@@ -280,10 +282,10 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(self.saved(), {'hardware_preference': f'cloud-{provider}', 'job_execution_mode': 'cloud-gpu'})
                 worker._KEPT_CLOUD = None
 
-    def test_dev1_start_uses_saved_provider_without_persisting_cloud_as_default(self):
+    def test_standard_start_uses_saved_provider_without_persisting_cloud_as_default(self):
         from job_execution import save
         save(self.database, 'auto')
-        with patch.object(worker, 'DEV1_EXPERIMENT', True), \
+        with patch.object(worker, 'STANDARD_PIPELINE', True), \
                 patch.object(worker, 'load_cloud_profile', return_value={'provider': 'runpod'}):
             rented = self.start('auto')
         self.assertEqual(rented.call_args.args[1:], ('runpod', 'cuda'))
@@ -369,14 +371,14 @@ class WorkerTests(unittest.TestCase):
         self.assertIsNone(worker._KEPT_CLOUD)
         self.assertEqual(cloud_session.load(self.database)['state'], 'off')
 
-    def test_dev1_unhealthy_or_unreleasable_server_still_closes(self):
+    def test_standard_unhealthy_or_unreleasable_server_still_closes(self):
         for released,healthy in [(False,True),(True,False)]:
             with self.subTest(released=released,healthy=healthy):
                 self.destroy.reset_mock()
                 worker._KEPT_CLOUD = None
                 worker._SESSION_IN_USE = True
                 cloud_session.save(self.database,{'state':'ready'})
-                with patch.object(worker,'DEV1_EXPERIMENT',True), \
+                with patch.object(worker,'STANDARD_PIPELINE',True), \
                         patch.object(worker,'unload_cloud_models',return_value=released), \
                         patch.object(worker,'cloud_server_is_ready',return_value=healthy):
                     worker.finish_cloud_chain({'id':1},'vast','cuda',555,'u','c',True)

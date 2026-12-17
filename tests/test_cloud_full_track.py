@@ -47,7 +47,7 @@ class PackageTests(unittest.TestCase):
             compile(files[name],name,'exec')
 
     def test_reader_manifest_names_exact_existing_cpu_converted_weights(self):
-        files=json.loads((Path(cloud_runtime.__file__).parent/'dev1_reader_files.json').read_text())
+        files=json.loads((Path(cloud_runtime.__file__).parent/'reader_files.json').read_text())
         self.assertEqual(set(files),{'whisper-french','whisper-german','whisper-spanish','kotoba-japanese','whisper-danish','whisper-russian','ctc-tamil-aligner','ctc-spanish-mx','whisper-hindi','sensevoice-chinese','whisper-italian','mrx-dialogue-check'})
         for reader,record in files.items():
             if reader=='mrx-dialogue-check':
@@ -67,8 +67,8 @@ class PackageTests(unittest.TestCase):
             self.assertIn('tokenizer.json',record['files'])
 
     def test_spanish_runtime_uses_the_same_pinned_reader_as_local_cpu(self):
-        from dev1_readers import READERS
-        files=json.loads((Path(cloud_runtime.__file__).parent/'dev1_reader_files.json').read_text())
+        from language_readers import READERS
+        files=json.loads((Path(cloud_runtime.__file__).parent/'reader_files.json').read_text())
         reader=READERS['es'];record=files[reader['id']]
         self.assertEqual(record['revision'],reader['revision'])
         self.assertEqual(record['local_path'],reader['local_path'])
@@ -247,7 +247,7 @@ class CloudTransportTests(unittest.TestCase):
         manifest={'whisper-french':{'local_path':str(model_root),'revision':'pinned','files':records}}
         self.manifest.write_text(json.dumps(manifest))
         with patch.object(cloud_runtime,'__file__',str(self.root/'cloud_runtime.py')):
-            (self.root/'dev1_reader_files.json').write_text(json.dumps(manifest))
+            (self.root/'reader_files.json').write_text(json.dumps(manifest))
             cloud_runtime.prepare_reader(self.base,'whisper-french')
             self.assertTrue(cloud_full_track.ready('whisper-french'))
             (model_root/'model.bin').unlink()
@@ -294,12 +294,12 @@ class CloudTransportTests(unittest.TestCase):
         remote=worker.RemoteCloudWhisperModel(self.base,'test','HiTZ/whisper-large-v3-es')
         remote.ensure_runtime()
         self.manifest.write_text(json.dumps(manifest))
-        (self.root/'dev1_reader_files.json').write_text(json.dumps(manifest))
+        (self.root/'reader_files.json').write_text(json.dumps(manifest))
         def fake_child(audio, options, name, gw):
             return cloud_full_track.infer_clip(audio, options, name, gw['DEVICE'])
 
         with patch.object(cloud_runtime,'__file__',str(self.root/'cloud_runtime.py')):
-            with patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'DEV1_LANGUAGE_READERS',True), \
+            with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'LANGUAGE_READERS',True), \
                     patch('faster_whisper.WhisperModel',return_value=self.model) as rental_factory, \
                     patch('ctranslate2.get_cuda_device_count',return_value=1), \
                     patch.multiple(gateway,DEVICE='cuda',whisper=None,whisper_loaded=None), patch.dict(os.environ,{}), \

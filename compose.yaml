@@ -53,6 +53,7 @@ services:
     user: "${SUBSYNQ_UID:-1000}:${SUBSYNQ_GID:-1000}"
     entrypoint: ["python", "-u", "/ai/worker.py"]
     environment:
+      SUBSYNQ_CPU_THREADS: "8"
       SUBSYNQ_TRANSLATE_URL: http://translate-engine:11434/api/generate
       # Valfritt: större Gemma-modeller bara på hyrda NVIDIA-servrar (hemmaservern hämtar dem aldrig). Tomt = som hemma.
       SUBSYNQ_CLOUD_TRANSLATION_MODEL: ${SUBSYNQ_CLOUD_TRANSLATION_MODEL:-}
@@ -62,7 +63,7 @@ services:
       SUBSYNQ_GPU_ASR_ENABLED: "1"
       SUBSYNQ_GPU_ASR_URL: http://host.docker.internal:8766
       SUBSYNQ_QWEN_ASR_ENABLED: "1"
-      SUBSYNQ_WHISPER_V2_FRAGMENT_ENABLED: "1"
+      SUBSYNQ_WHISPER_V2_FRAGMENT_ENABLED: "0"
       SUBSYNQ_QWEN_ASR_URL: http://qwen-asr:8091
     volumes:
       - ./data/config:/config
@@ -106,7 +107,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.qwen3-asr
-    image: subsynq-qwen3-asr:0.8.135
+    image: subsynq-qwen3-asr:local
     restart: unless-stopped
     init: true
     entrypoint: ["python", "-u", "/ai/qwen_asr_service.py"]
@@ -136,6 +137,8 @@ services:
     restart: unless-stopped
     init: true
     environment:
+      OLLAMA_KEEP_ALIVE: "0"
+      LLAMA_ARG_CACHE_RAM: "0"
       OLLAMA_NO_CLOUD: "1"
       OLLAMA_HOST: 0.0.0.0:11434
       OLLAMA_NUM_PARALLEL: "1"
@@ -143,7 +146,7 @@ services:
     volumes:
       - ./data/models/ollama:/root/.ollama
     mem_limit: 16g
-    cpus: 6
+    cpus: 8
     read_only: true
     tmpfs:
       - /tmp

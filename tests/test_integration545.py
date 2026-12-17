@@ -7,10 +7,10 @@ import unittest
 from unittest.mock import patch
 
 sys.path[:0] = ['/app','/ai',str(Path(__file__).parent)]
-import dev_speed as speed
-import dev_swedish as sv
-import dev_piano as piano
-import dev1_word_check as wc
+import inference_speed as speed
+import swedish_grammar as sv
+import pianissimo_reader as piano
+import word_check as wc
 import worker as w
 from speech_timing import written_metrics, redivide_with_reasons
 from doubtful_report import quality_section
@@ -39,7 +39,7 @@ class Grammar(unittest.TestCase):
                 dict(id=r['id'],reason='Confirmed singular',evidence_sufficient=True,
                      a_acceptable=len(responses)==2,b_acceptable=len(responses)==1) for r in group])))
         self.job['spoken_swedish_ids'] = [4]
-        with patch.object(w,'DEV1_EXPERIMENT',True), patch.object(w,'SV_GUARD',True), patch.object(w,'call_ollama',call), patch.object(w,'check_cancelled'):
+        with patch.object(w,'STANDARD_PIPELINE',True), patch.object(w,'SV_GUARD',True), patch.object(w,'call_ollama',call), patch.object(w,'check_cancelled'):
             w.guarded_swedish(self.job,self.rows,{})
         self.assertEqual(self.rows[1]['sv'],'Han har ett brev.')
         self.assertEqual(self.rows[0]['sv'],'Den husen är tomma.')
@@ -97,8 +97,8 @@ class Acoustic(unittest.TestCase):
             self.assertEqual(run(fake)[0]['status'],'applied')
 
     def test_cpu_witness_refuses_remote_or_gpu(self):
-        worker=SimpleNamespace(DEV1_EXPERIMENT=True,cloud_base_url=lambda:'https://remote')
-        with patch.dict('os.environ',{'SUBSYNQ_DEV_PIANO':'1'}), patch.object(piano.subprocess,'Popen') as popen:
+        worker=SimpleNamespace(STANDARD_PIPELINE=True,cloud_base_url=lambda:'https://remote')
+        with patch.dict('os.environ',{'SUBSYNQ_PIANO':'1'}), patch.object(piano.subprocess,'Popen') as popen:
             for device in ('cpu','nvidia-cuda','cloud-gpu'):
                 self.assertEqual(piano.witness(worker,{},device,'clip')['reason'],'piano_device')
             popen.assert_not_called()
@@ -136,11 +136,11 @@ class Performance(unittest.TestCase):
         for target in (0,8192):
             for batch in ('512','1024'):
                 req=dict(model='gemma4:12b',options=dict(num_ctx=4096,num_predict=512))
-                args=dict(job_id=1,device='cpu',dev=True,cloud=False)
+                args=dict(job_id=1,device='cpu',pipeline=True,cloud=False)
                 result=speed.batch_trial(w.cpu_context_request(req,target=target,**args),value=batch,**args)
                 self.assertEqual(result['options'],dict(num_ctx=target or 4096,num_predict=512,num_batch=int(batch)))
                 self.assertEqual(req['options'],dict(num_ctx=4096,num_predict=512))
-                for override in ({'cloud':True},{'device':'nvidia-cuda'},{'dev':False},{'job_id':None}):
+                for override in ({'cloud':True},{'device':'nvidia-cuda'},{'pipeline':False},{'job_id':None}):
                     self.assertIs(speed.batch_trial(req,value=batch,**{**args,**override}),req)
 
     def test_runtime_prompt_counters(self):
@@ -165,12 +165,12 @@ class ReportContract(unittest.TestCase):
         ctx=dict(duration=3.,spans=[{'start':0.,'end':.5}])
         rows=[dict(start=0.,end=.5,id=1,sv='Ja.')]
         plan={'weak_speech':{'mode':'report'},'gap_warnings':[dict(start=.75,end=1.)]}
-        with patch.object(w,'DEV1_EXPERIMENT',True), patch.object(wc,'READABLE',True):
+        with patch.object(w,'STANDARD_PIPELINE',True), patch.object(wc,'READABLE',True):
             self.assertEqual(w.display_times({},rows,ctx,'sv'),w.display_times({'language_reader_plan':plan},rows,ctx,'sv'))
 
     def test_witness_timeout_does_not_consume_a_cancelled_job(self):
-        worker=SimpleNamespace(DEV1_EXPERIMENT=True,cloud_base_url=lambda:None,check_cancelled=lambda job: (_ for _ in ()).throw(w.JobCancelled('stop')))
-        with patch.object(piano,'ROOT',Path('/tmp')),patch.dict('os.environ',{'SUBSYNQ_DEV_PIANO':'1'}):
+        worker=SimpleNamespace(STANDARD_PIPELINE=True,cloud_base_url=lambda:None,check_cancelled=lambda job: (_ for _ in ()).throw(w.JobCancelled('stop')))
+        with patch.object(piano,'ROOT',Path('/tmp')),patch.dict('os.environ',{'SUBSYNQ_PIANO':'1'}):
             with self.assertRaises(w.JobCancelled):
                 piano.witness(worker,{'id':1},'cpu','unused')
 

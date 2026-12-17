@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import io
 import json
 import sys
@@ -61,6 +62,7 @@ class CloudVadTests(unittest.TestCase):
         self.assertEqual(asr.from_pretrained.call_args.args[0], 'lemuralabs/tamil-asr-qwen3')
         self.assertEqual(asr.from_pretrained.call_args.kwargs['device_map'], 'cuda')
 
+    @classic_pipeline
     def test_worker_requires_gpu_residency_before_sending_a_generation(self):
         state = SimpleNamespace(device='cloud-vast', job_id=None, cloud_models=('gemma3:27b', 'gemma4:31b'))
         request = {'model': worker.MODEL_NAME, 'prompt': 'words'}

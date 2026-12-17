@@ -8,9 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app', '/ai']
-import dev1_generalist
+import generalist_reader
 import worker
-from dev1_readers import GENERALIST
+from language_readers import GENERALIST
 
 
 def row(i, source, language, reader):
@@ -28,7 +28,7 @@ class TranslationLanguageTests(unittest.TestCase):
                 asked.append(json.loads(request['prompt'])['source'])
                 return {'done_reason': 'stop', 'response': json.dumps({'language': identified})}
             return {'done_reason': 'stop', 'response': 'Översatt.'}
-        with patch.object(worker, 'DEV1_EXPERIMENT', True), patch.object(worker, 'call_ollama', side_effect=call), patch.object(worker, 'check_cancelled'):
+        with patch.object(worker, 'STANDARD_PIPELINE', True), patch.object(worker, 'call_ollama', side_effect=call), patch.object(worker, 'check_cancelled'):
             result = worker.translate_specialist({'id': -770}, rows)
         return result, asked
 
@@ -75,8 +75,8 @@ class GeneralistLanguageTests(unittest.TestCase):
                 handle.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
                 handle.writeframes(b'\xe8\x03' * 16000 * 30)
             region = {'start': 10., 'end': 12., 'language': 'en', 'reader': dict(GENERALIST), **({'allowed_languages': allowed} if allowed else {})}
-            with patch.object(worker, 'require_active_model'), patch.object(dev1_generalist, 'capture_segment_languages', side_effect=lambda m: nullcontext()), patch.object(dev1_generalist, 'CONTEXT_SECONDS', 4.):
-                return dev1_generalist.read(worker, {'id': -1}, Path('m'), models, 'cpu', region, Path(folder) / 'c.wav', audio)['items']
+            with patch.object(worker, 'require_active_model'), patch.object(generalist_reader, 'capture_segment_languages', side_effect=lambda m: nullcontext()), patch.object(generalist_reader, 'CONTEXT_SECONDS', 4.):
+                return generalist_reader.read(worker, {'id': -1}, Path('m'), models, 'cpu', region, Path(folder) / 'c.wav', audio)['items']
 
     def test_a_segment_in_a_language_the_translator_has_no_name_for_is_no_reading(self):
         self.assertEqual(self.read('ro'), [])

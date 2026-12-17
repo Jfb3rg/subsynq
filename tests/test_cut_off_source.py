@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -99,6 +100,7 @@ def flagged_review(count, rows_source, hard_ids, *, final=True):
 
 
 class GateTests(unittest.TestCase):
+    @classic_pipeline
     def test_real_unpunctuated_japanese_row_cannot_soften_a_translation_error(self):
         sources = ['This is a complete sentence.'] * 14
         sources[11] = '死ぬためだけに作られた兵器です'
@@ -115,11 +117,13 @@ class GateTests(unittest.TestCase):
         self.assertEqual([(item['id'], item['source_cut_off']) for item in job['doubtful_rows']], [(20, True), (45, True)])
         self.assertEqual(saved['status'], 'usable')
 
+    @classic_pipeline
     def test_a_finding_on_a_complete_row_still_refuses_the_file_whatever_else_is_cut_off(self):
         error, saved, _ = flagged_review(60, self.SOURCES, [20, 45, 5])
         self.assertIsNotNone(error)
         self.assertEqual(saved['remaining_findings'], {'hard': [5], 'soft': [20, 45]})
 
+    @classic_pipeline
     def test_the_extra_rounds_only_repair_complete_rows_and_there_are_three(self):
         _, saved, _ = flagged_review(60, self.SOURCES, [20, 5])
         self.assertEqual(len(saved['extra_repair_reviews']), 3)
@@ -127,6 +131,7 @@ class GateTests(unittest.TestCase):
         _, saved, _ = flagged_review(60, self.SOURCES, [20, 45])
         self.assertNotIn('extra_repair_reviews', saved, 'nothing hard remains: no extra round')
 
+    @classic_pipeline
     def test_the_first_attempt_is_unchanged(self):
         error, _, _ = flagged_review(60, self.SOURCES, [20], final=False)
         self.assertIsNotNone(error)

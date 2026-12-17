@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -111,6 +112,7 @@ class RefusedWordingInThePromptTests(unittest.TestCase):
         stub.start()
         self.addCleanup(stub.stop)
 
+    @classic_pipeline
     def test_selective_retry_gets_readonly_neighbors_in_both_requests(self):
         requests = []
         def fake(request):
@@ -128,6 +130,7 @@ class RefusedWordingInThePromptTests(unittest.TestCase):
                              [{'id': 0, 'source': ROWS[0]['source'], 'sv': context[0]['sv']}])
         self.assertNotIn('sv', context[1])
 
+    @classic_pipeline
     def test_the_translator_is_told_which_wordings_were_rejected(self):
         requests = []
         def fake(request):
@@ -141,6 +144,7 @@ class RefusedWordingInThePromptTests(unittest.TestCase):
         self.assertEqual(json.loads(first['prompt'])['refused_targets'], {'1': ['Stanna kvar.']})
         self.assertIn('REJECTED', first['system'])
 
+    @classic_pipeline
     def test_without_refused_wordings_the_prompt_is_unchanged(self):
         requests = []
         def fake(request):
@@ -191,6 +195,7 @@ class ApprovedRetryRowsTests(unittest.TestCase):
             report['reviews'][0][field] = value
             self.assertEqual(self.approved(report), {})
 
+    @classic_pipeline
     def test_orchestrator_retries_failed_row_and_reviews_the_whole_merged_file(self):
         first = translation('Stanna kvar.')
         calls = []

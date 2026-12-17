@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import sys
 import unittest
 
@@ -18,6 +19,7 @@ class PipelineModelTextTests(unittest.TestCase):
             for lang in ('sv', 'en'):
                 self.assertNotIn('12B', i18n.STRINGS[key][lang])
 
+    @classic_pipeline
     def test_the_running_step_shows_the_model_the_worker_recorded(self):
         page = server.render_pipeline_steps('translating', 'sv', 'Översättning med gemma3:27b')
         self.assertIn('Översättning med gemma3:27b', page)

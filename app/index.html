@@ -602,7 +602,7 @@ const reloadWindowMs=25000,reloadLimit=6,reloadPauseMs=300000;
 // A reload of the same kind waits at least this long after the last one, so a running job (its progress changes the
 // list every second or two) cannot make the page blink and fetch itself again every few seconds.
 const reloadMinGapMs={queue:15000,status:15000,hardware:15000,models:5000,scan:3000,cleanup:5000};
-// Real log, dev 2026-10-14: the user tapped "Kö" while a job ran; the page's own reload was issued before the new page
+// A user tapped "Kö" while a job ran; the page's own reload was issued before the new page
 // had arrived and replaced the tap, so the queue page could not be opened at all. A tap on a link or a form submit
 // therefore blocks every automatic reload for 15 s (3 s for a finger that only touched a link).
 let navigationUntil=0;
@@ -1033,7 +1033,7 @@ if(bulkBar){
   refresh();
 }
 // Report how long this page took to open, as the browser itself measured it, so the server log can tell a slow
-// network from a slow phone ("pressing Kö takes 6 s", dev 2026-10-14). Nothing but these numbers is sent.
+// network from a slow phone. Nothing but these numbers is sent.
 window.addEventListener('load',()=>setTimeout(()=>{
   try{
     const nav=performance.getEntriesByType('navigation')[0];

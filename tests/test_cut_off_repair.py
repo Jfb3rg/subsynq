@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -44,6 +45,7 @@ def review(first, later, *, repaired=None):
 
 
 class CutOffRepairTests(unittest.TestCase):
+    @classic_pipeline
     def test_a_translation_defect_first_named_by_the_final_review_on_a_cut_off_row_is_repaired_once(self):
         error, saved, job, calls = review([5], [20])
         self.assertEqual(calls, [[5], [20]])
@@ -57,6 +59,7 @@ class CutOffRepairTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertNotIn('extra_repair_reviews', saved)
 
+    @classic_pipeline
     def test_a_repair_that_works_leaves_nothing_to_report(self):
         error, saved, job, calls = review([5], [20], repaired={20: 'Ja, jag har letts i blindo'})
         self.assertEqual(calls, [[5], [20]])

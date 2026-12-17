@@ -1,4 +1,5 @@
 """A cue boundary may move; the existing joined source must remain byte-identical."""
+from pipeline_profiles import classic_pipeline
 import copy
 import json
 import sys
@@ -19,6 +20,7 @@ def sample():
 
 
 class GroupPartitionTests(unittest.TestCase):
+    @classic_pipeline
     def test_source_audit_context_is_bound_to_current_words_times_and_policy(self):
         f,plan=sample()
         job={**f['job'],'reread_language_evidence':[dict(plan=plan,readings=f['readings'])], 'reread_rows':[]}
@@ -114,6 +116,7 @@ class GroupPartitionTests(unittest.TestCase):
             job={'language_policy':policy,'reread_language_evidence':[dict(plan=plan,readings=f['readings'])],'reread_rows':[]}
             self.assertEqual(worker.redistribute_reread_groups(job,f['rows']),[])
 
+    @classic_pipeline
     def test_actual_worker_flow_refuses_neighbour_copy_then_preserves_joined_text(self):
         f,plan=sample();before=copy.deepcopy(f['rows'])
         with tempfile.NamedTemporaryFile() as media:

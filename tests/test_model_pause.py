@@ -39,9 +39,9 @@ class ModelPauseTests(TestCase):
   with self.assertRaises(model_pause.ModelPaused):model_pause.require(self.config,name='large-v2')
   model_pause.set_paused(self.config,'whisper-large-v2',False)
   model_pause.require(self.config,name='large-v2')
-  self.assertEqual(models_card._dev1_function(self.models[1])[0],4)
+  self.assertEqual(models_card._standard_function(self.models[1])[0],4)
  def test_each_model_has_a_csrf_protected_button_in_cards_and_table(self):
-  with patch.dict('os.environ',{'SUBSYNQ_EXPERIMENT':'dev1'}):
+  with patch.dict('os.environ',{'SUBSYNQ_PIPELINE':'standard'}):
    html=models_card.render_models_page({'models':self.models},'test-token')
   self.assertEqual(html.count("action='/models/pause'"),2*len(self.models))
   self.assertEqual(html.count("name='token' value='test-token'"),2*len(self.models)+1)
@@ -49,11 +49,11 @@ class ModelPauseTests(TestCase):
   self.assertIn('Återuppta',html);self.assertIn('Ingen aktiv uppgift',html)
  def test_status_api_overlay_does_not_reenable_a_paused_model(self):
   model_pause.set_paused(self.config,'whisper-spanish',True)
-  with patch.dict('os.environ',{'SUBSYNQ_EXPERIMENT':'dev1'}):
+  with patch.dict('os.environ',{'SUBSYNQ_PIPELINE':'standard'}):
    model=next(m for m in models_card.load_status(self.config)['models'] if m['id']=='whisper-spanish')
   self.assertTrue(model['paused']);self.assertFalse(model['enabled']);self.assertEqual(model['state'],'present')
  def test_pause_route_rejects_bad_tokens_ids_values_and_accepts_user_choice(self):
-  with patch.object(server,'CONFIG',self.config),patch.object(server,'auth_settings',return_value=('', '')),patch.dict('os.environ',{'SUBSYNQ_EXPERIMENT':'dev1'}):
+  with patch.object(server,'CONFIG',self.config),patch.object(server,'auth_settings',return_value=('', '')),patch.dict('os.environ',{'SUBSYNQ_PIPELINE':'standard'}):
    httpd=ThreadingHTTPServer(('127.0.0.1',0),server.Handler);thread=threading.Thread(target=httpd.serve_forever,daemon=True);thread.start()
    try:
     def post(data):
@@ -68,25 +68,25 @@ class ModelPauseTests(TestCase):
    finally:httpd.shutdown();httpd.server_close();thread.join()
  def test_every_model_role_is_checked_without_launching_another_model(self):
   require=model_pause.require
-  with patch.object(worker,'DEV1_EXPERIMENT',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.MODEL_JOB,'model_pause_error',None,create=True):
+  with patch.object(worker,'STANDARD_PIPELINE',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.MODEL_JOB,'model_pause_error',None,create=True):
    for model in self.models:
     model_pause.set_paused(self.config,model['id'],True)
     with self.subTest(model=model['id']),self.assertRaises(worker.JobCancelled):worker.require_active_model(name=model['name'])
     worker.MODEL_JOB.model_pause_error=None
  def test_paused_specialist_never_extracts_audio_or_loads_weights(self):
   model_pause.set_paused(self.config,'whisper-spanish',True);require=model_pause.require
-  with patch.object(worker,'DEV1_EXPERIMENT',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.MODEL_JOB,'model_pause_error',None,create=True),patch.object(worker.subprocess,'run') as extract:
+  with patch.object(worker,'STANDARD_PIPELINE',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.MODEL_JOB,'model_pause_error',None,create=True),patch.object(worker.subprocess,'run') as extract:
    models=Mock();region={'reader':{'kind':'whisper','name':'HiTZ/whisper-large-v3-es'}}
    with self.assertRaises(worker.JobCancelled):worker.read_language_region({},Path('media'),models,'cpu',region,Path('audio'))
    extract.assert_not_called();models.create_whisper.assert_not_called()
  def test_paused_vad_never_runs_or_silently_falls_back(self):
   model_pause.set_paused(self.config,'silero-vad',True);require=model_pause.require
-  with patch.object(worker,'DEV1_EXPERIMENT',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.MODEL_JOB,'model_pause_error',None,create=True),patch.object(worker,'local_speech_timestamps') as infer:
+  with patch.object(worker,'STANDARD_PIPELINE',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.MODEL_JOB,'model_pause_error',None,create=True),patch.object(worker,'local_speech_timestamps') as infer:
    with self.assertRaises(worker.JobCancelled):worker.get_speech_timestamps([])
    infer.assert_not_called()
  def test_pause_survives_an_optional_caller_swallowing_the_first_error(self):
   model_pause.set_paused(self.config,'gemma-review',True);require=model_pause.require
-  with patch.object(worker,'DEV1_EXPERIMENT',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.MODEL_JOB,'model_pause_error',None,create=True),patch.object(worker.urllib.request,'urlopen') as network:
+  with patch.object(worker,'STANDARD_PIPELINE',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.MODEL_JOB,'model_pause_error',None,create=True),patch.object(worker.urllib.request,'urlopen') as network:
    try:worker.call_ollama({'model':'gemma4:12b'})
    except RuntimeError:pass
    with self.assertRaises(worker.JobCancelled):worker.check_cancelled(-123)

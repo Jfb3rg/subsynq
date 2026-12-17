@@ -7,10 +7,10 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock,patch
 import forced_alignment
-import dev1_readers
-import dev1_inventory
+import language_readers
+import speech_inventory
 import language_inventory
-import dev1_timing
+import reader_timing
 import worker
 import test_japanese_alignment as fixtures
 
@@ -56,7 +56,7 @@ class MultilingualAlignmentTests(TestCase):
                                 ('de','Hallo, Welt!',['Hallo','Welt']),('es','Hola, mundo!',['Hola','mundo']),
                                 ('ru','Привет, мир!',['Привет','мир'])]:
             region={'start':0.,'end':10.,'owner_start':0.,'owner_end':10.,'language':code,
-                    'reader':dev1_readers.READERS[code]}
+                    'reader':language_readers.READERS[code]}
             original={'text':text,'items':[]};job={'id':-1100};models=Mock();events=[]
             models.release_whisper.side_effect=lambda:events.append('release_asr')
             def qwen(method,clip,source,device,language):
@@ -64,29 +64,29 @@ class MultilingualAlignmentTests(TestCase):
                 return {'items':[{'text':w,'start':2.+i,'end':2.5+i} for i,w in enumerate(words)]}
             models.qwen.side_effect=qwen
             with patch.object(worker,'update_job'),patch.object(worker,'check_cancelled'),patch.object(worker,'release_cloud_gpu_memory'):
-                aligned=dev1_timing.align_result(worker,job,models,'cpu',region,Path('original'),original)
+                aligned=reader_timing.align_result(worker,job,models,'cpu',region,Path('original'),original)
             self.assertEqual(original,{'text':text,'items':[]});self.assertEqual(aligned['text'],text)
             self.assertEqual([w['start'] for w in aligned['items']],[2.,3.])
-            rows=dev1_readers.timed_rows(aligned,region)
+            rows=language_readers.timed_rows(aligned,region)
             self.assertEqual(rows[0]['source_alignment'],'qwen3-forced-aligner')
             self.assertEqual(job['language_reader_plan']['alignments'][0]['status'],'aligned')
 
     def test_unsupported_languages_keep_native_timing_and_empty_speech_never_calls_aligner(self):
         for code in ('sv','no','da'):
             reading={'text':'Source','items':[{'text':'Source','start':1.,'end':2.}]};models=Mock()
-            self.assertIs(dev1_timing.align_result(worker,{},models,'cpu',{'language':code},Path('audio'),reading),reading)
+            self.assertIs(reader_timing.align_result(worker,{},models,'cpu',{'language':code},Path('audio'),reading),reading)
             models.qwen.assert_not_called()
         models=Mock();reading={'text':'','items':[]}
-        self.assertIs(dev1_timing.align_result(worker,{},models,'cpu',{'language':'en'},Path('audio'),reading),reading)
+        self.assertIs(reader_timing.align_result(worker,{},models,'cpu',{'language':'en'},Path('audio'),reading),reading)
         models.qwen.assert_not_called()
 
     def test_changed_missing_or_invalid_timed_words_are_never_replaced_with_native_or_v3_times(self):
-        region={'start':0.,'end':10.,'language':'en','reader':dev1_readers.READERS['en']}
+        region={'start':0.,'end':10.,'language':'en','reader':language_readers.READERS['en']}
         for items in [[{'text':'Wrong','start':1.,'end':2.}],[],[{'text':'Hello','start':2.,'end':2.}],
                       [{'text':'Hello','start':2.,'end':12.}]]:
             job={'id':-1101};models=Mock();models.qwen.return_value={'items':items}
             with patch.object(worker,'update_job'),patch.object(worker,'check_cancelled'),patch.object(worker,'release_cloud_gpu_memory'):
-                with self.assertRaises(ValueError):dev1_timing.align_result(worker,job,models,'cpu',region,Path('audio'),{'text':'Hello','items':[]})
+                with self.assertRaises(ValueError):reader_timing.align_result(worker,job,models,'cpu',region,Path('audio'),{'text':'Hello','items':[]})
             self.assertEqual(job['language_reader_plan']['alignments'][0]['status'],'failed')
 
     def test_french_and_english_missing_native_times_are_aligned_after_both_primary_reads(self):
@@ -105,23 +105,23 @@ class MultilingualAlignmentTests(TestCase):
             return {'items':[{'text':'Bonjour' if language=='fr' else 'Hello','start':1.2,'end':1.8}]}
         models.qwen.side_effect=align
         regions=[fixture_region('fr',5.,10.),fixture_region('en',0.,5.)]
-        with tempfile.TemporaryDirectory() as folder,patch.object(dev1_inventory,'route',return_value=(regions,Path('pcm'))),patch.object(worker,'read_language_region',side_effect=read), \
+        with tempfile.TemporaryDirectory() as folder,patch.object(speech_inventory,'route',return_value=(regions,Path('pcm'))),patch.object(worker,'read_language_region',side_effect=read), \
                 patch.object(worker,'check_cancelled'),patch.object(worker,'update_job'),patch.object(worker,'save_asr_trace'), \
                 patch.object(worker,'release_cloud_gpu_memory'):
-            rows=dev1_inventory.read_inventory(worker,job,Path('original'),models,'cpu',inventory,folder)
+            rows=speech_inventory.read_inventory(worker,job,Path('original'),models,'cpu',inventory,folder)
         self.assertEqual(events,['read_fr','read_en','align_fr','align_en'])
         self.assertEqual([r['source'] for r in rows],['Hello.','Bonjour.'])
         self.assertEqual([r['start'] for r in rows],[1.2,6.2])
         self.assertTrue(all(w['align_language'] for w in job['language_reader_plan']['windows']))
 
     def test_source_reread_uses_same_timing_step_when_original_window_required_alignment(self):
-        import test_dev1_specialist_reread as reread_fixtures
+        import test_standard_specialist_reread as reread_fixtures
         fixture=reread_fixtures.SpecialistRereadTests()
         with tempfile.TemporaryDirectory() as folder:
             media=Path(folder)/'original';media.touch();job=fixture.job(media)
             job['language_reader_plan']['windows'][1]['align_language']=True
             rows=[fixture.row()];reading={'text':'Palabra.','items':[{'text':'Palabra.','start':2.1,'end':2.8}]}
-            with patch.object(dev1_timing,'align_result',side_effect=lambda *args:args[-1]) as align:
+            with patch.object(reader_timing,'align_result',side_effect=lambda *args:args[-1]) as align:
                 fixture.run_review(job,rows,Mock(return_value=reading))
             align.assert_called_once()
             self.assertEqual(align.call_args.args[4]['language'],'es')

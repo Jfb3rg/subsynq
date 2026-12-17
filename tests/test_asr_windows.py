@@ -1503,7 +1503,7 @@ class AsrWindowTests(unittest.TestCase):
 
 
 class TrimSmallOverlapsTests(unittest.TestCase):
-    """regression case(dev 0.8.246): rows ending 28.42 and starting 28.40 failed the whole job."""
+    """regression case(pipeline 0.8.246): rows ending 28.42 and starting 28.40 failed the whole job."""
 
     def rows(self, *spans):
         return [{'start': start, 'end': end, 'text': f'rad {index}'} for index, (start, end) in enumerate(spans)]

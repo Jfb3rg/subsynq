@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import io
 import json
 import sys
@@ -143,12 +144,15 @@ class ModelLifecycleTests(unittest.TestCase):
         model.transcribe.assert_not_called()
         self.assertEqual(model.model.unload_model.call_count, 2)
 
+    @classic_pipeline
     def test_main_releases_gemma_before_constructing_and_running_reserve(self):
         self.check_reserve_transition(unload_fails=False)
 
+    @classic_pipeline
     def test_main_does_not_start_reserve_when_gemma_unload_fails(self):
         self.check_reserve_transition(unload_fails=True)
 
+    @classic_pipeline
     def test_only_source_rejection_uses_reserve_and_cloud_rental_is_always_released(self):
         cases = [(preference, error_type)
                  for preference in ('cpu', 'cloud-vast', 'cloud-cpu-vast')
@@ -369,6 +373,7 @@ class ModelLifecycleTests(unittest.TestCase):
             worker.finish_model_job(9)
         self.assertEqual(worker.MODEL_JOB.cleanup_pending, 'reviewer')
 
+    @classic_pipeline
     def test_switch_unloads_previous_model_before_loading_reviewer_and_cleans_reviewer(self):
         responses = [io.BytesIO(b'{"done_reason":"unload"}'),
                      io.BytesIO(b'{"done_reason":"stop","response":"{}"}'),
@@ -386,6 +391,7 @@ class ModelLifecycleTests(unittest.TestCase):
         self.assertEqual([r['model'] for r in requests], ['translator', 'reviewer', 'reviewer'])
         self.assertEqual([r.get('keep_alive') for r in requests], [0, None, 0])
 
+    @classic_pipeline
     def test_failed_reviewer_load_still_cleans_reviewer_after_old_model_is_unloaded(self):
         responses = [io.BytesIO(b'{"done_reason":"unload"}'), TimeoutError(),
                      io.BytesIO(b'{"done_reason":"unload"}')]
@@ -400,6 +406,7 @@ class ModelLifecycleTests(unittest.TestCase):
             worker.finish_model_job(9)
         self.assertEqual([json.loads(c.args[0].data)['model'] for c in opening.call_args_list],
                          ['translator', 'reviewer', 'reviewer'])
+    @classic_pipeline
     def test_translation_does_not_unload_before_final_audit(self):
         answer = {'response': json.dumps({'rows': [{'id': 0, 'sv': 'Det här är min bok.'}]})}
         with patch.object(worker, 'call_ollama', return_value=answer) as model, \
@@ -442,6 +449,7 @@ class ModelLifecycleTests(unittest.TestCase):
             worker.finish_model_job(9)
         model.assert_not_called()
 
+    @classic_pipeline
     def test_timing_log_has_metrics_and_no_prompt_or_response_text(self):
         result = {'done_reason': 'stop', 'response': 'PRIVATE_RESPONSE',
                   'load_duration': 1000000000, 'prompt_eval_duration': 2000000000,
@@ -462,6 +470,7 @@ class ModelLifecycleTests(unittest.TestCase):
         self.assertEqual(logs[1]['phase'], 'final_review')
         self.assertNotIn('PRIVATE', json.dumps(logs))
 
+    @classic_pipeline
     def test_failed_request_logs_error_and_elapsed_time(self):
         with patch.object(worker.MODEL_JOB, 'job_id', 9, create=True), \
                 patch.object(worker.MODEL_JOB, 'used', False, create=True), \

@@ -95,7 +95,7 @@ class WorkerTests(unittest.TestCase):
             return ({'done_reason': 'stop', 'response': '{"language":"en"}'} if 'format' in request else {'done_reason': 'stop', 'response': 'Hej.'})
         rows = [{'id': 0, 'start': 0.0, 'end': 1.0, 'source': 'Hello.'}]
         with patch.object(worker, 'MODEL_NAME', GEMMA4), patch.object(worker, 'REVIEW_MODEL_NAME', GEMMA4), patch.object(worker, 'SPECIALIST_TRANSLATION_MODEL', GEMMA4), \
-                patch.object(worker, 'call_ollama', side_effect=call), patch.object(worker, 'check_cancelled'), patch.object(worker, 'DEV1_EXPERIMENT', True):
+                patch.object(worker, 'call_ollama', side_effect=call), patch.object(worker, 'check_cancelled'), patch.object(worker, 'STANDARD_PIPELINE', True):
             result = worker.translate_specialist({'id': -3}, rows)
         self.assertEqual(result[0]['sv'], 'Hej.')
         self.assertEqual(set(models), {GEMMA4})
@@ -103,7 +103,7 @@ class WorkerTests(unittest.TestCase):
     def test_on_a_rented_gpu_the_translator_runs_as_the_reviewers_large_model_and_is_pulled_once(self):
         import worker
         for vram, big, minimum in ((24, 'gemma4:26b', 22), (40, 'gemma4:31b', 30)):
-            with self.subTest(vram=vram), patch.object(worker, 'DEV1_EXPERIMENT', True), patch.object(worker, 'MODEL_NAME', GEMMA4), \
+            with self.subTest(vram=vram), patch.object(worker, 'STANDARD_PIPELINE', True), patch.object(worker, 'MODEL_NAME', GEMMA4), \
                     patch.object(worker, 'REVIEW_MODEL_NAME', GEMMA4), patch.object(worker, 'SPECIALIST_TRANSLATION_MODEL', GEMMA4), \
                     patch.object(worker, 'CLOUD_TRANSLATION_MODEL', ''), patch.object(worker, 'CLOUD_REVIEW_MODEL', 'auto'):
                 models, aliases, floor = worker.cloud_model_plan('cuda', vram)
@@ -124,7 +124,7 @@ class ModelsPageTests(unittest.TestCase):
     def test_translategemma_is_listed_as_inactive_and_gemma4_as_translator_and_reviewer(self):
         import i18n
         import models_card
-        self.assertEqual(models_card._dev1_function({'id': 'translategemma-translation', 'role': 'translation'})[0], 6)
+        self.assertEqual(models_card._standard_function({'id': 'translategemma-translation', 'role': 'translation'})[0], 6)
         for lang in ('sv', 'en'):
             text = i18n.t('models_function_judge', lang).lower()
             self.assertTrue(any(word in text for word in ('översätt', 'translat')))

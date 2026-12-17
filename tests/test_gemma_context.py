@@ -27,7 +27,7 @@ class ContextTests(unittest.TestCase):
         self.job=SimpleNamespace(job_id=1, device='cpu', phase='final_review')
         self.payloads=[]
         self.log=stack.enter_context(redirect_stdout(io.StringIO()))
-        stack.enter_context(patch.multiple(w,DEV1_EXPERIMENT=True,CPU_GEMMA_CTX=12288,
+        stack.enter_context(patch.multiple(w,STANDARD_PIPELINE=True,CPU_GEMMA_CTX=12288,
                                            MODEL_JOB=self.job,_CALL_CACHE={},CPU_THREADS=8))
         for name in ('require_active_model','check_cancelled','cloud_base_url'):
             stack.enter_context(patch.object(w,name,return_value=None))
@@ -42,15 +42,15 @@ class ContextTests(unittest.TestCase):
         stack.enter_context(patch.object(p,'_active',self.m))
 
     def test_deferred_context_does_not_change_gpu_or_cloud(self):
-        args = dict(target=8192,dev=True,job_id=1,device='cpu',cloud=False)
-        for override in (dict(device='nvidia-cuda'),dict(device='cloud-provider'),dict(cloud=True),dict(dev=False)):
+        args = dict(target=8192,pipeline=True,job_id=1,device='cpu',cloud=False)
+        for override in (dict(device='nvidia-cuda'),dict(device='cloud-provider'),dict(cloud=True),dict(pipeline=False)):
             q = question(4096)
             self.assertIs(w.cpu_context_request(q,**{**args,**override}),q)
 
     def test_report_failure_cannot_mask_answer(self):
-        import dev_speed
+        import inference_speed
         self.job.attempt = 1
-        self.job.speed_tracker = dev_speed.SpeedTracker()
+        self.job.speed_tracker = inference_speed.SpeedTracker()
         with patch.object(self.job.speed_tracker,'observe',side_effect=ValueError('bad timing')) as observe:
             self.assertEqual(w.call_ollama(question(4096))['response'],'secret reply')
             observe.assert_called_once()
@@ -69,7 +69,7 @@ class ContextTests(unittest.TestCase):
             self.assertEqual(w.configured_cpu_context(setting),0)
 
     def test_pure_budget_selection(self):
-        args=dict(dev=True,target=12288,job_id=1,device='cpu',cloud=False)
+        args=dict(pipeline=True,target=12288,job_id=1,device='cpu',cloud=False)
         for size in (2048,4096,8192,12288,16384,3072,6144,'8192',True,None,2048.0):
             q=question(size)
             if size is None: del q['options']['num_ctx']
@@ -80,7 +80,7 @@ class ContextTests(unittest.TestCase):
             self.assertEqual(json.dumps(q),before)
             self.assertEqual(out is q,not changed)
         q=question(2048)
-        for override in (dict(dev=False),dict(target=0),dict(job_id=0),dict(job_id=None),dict(job_id=-1),
+        for override in (dict(pipeline=False),dict(target=0),dict(job_id=0),dict(job_id=None),dict(job_id=-1),
                          dict(device='auto'),dict(device='cloud-cpu-test'),dict(device='cuda'),dict(cloud=True)):
             self.assertIs(w.cpu_context_request(q,**{**args,**override}),q)
         for q in (dict(q,model='gemma4:12b-q8'),dict(q,keep_alive=0),dict(q,keep_alive='0s'),{}):

@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import unittest
@@ -52,6 +53,7 @@ class ReviewSplitTests(unittest.TestCase):
 
         return answer, calls
 
+    @classic_pipeline
     def test_a_self_contradicting_answer_about_the_block_is_replaced_by_valid_answers_about_its_halves(self):
         answer, calls = self.responder(4, contradictory, consistent)
         audit = []
@@ -63,6 +65,7 @@ class ReviewSplitTests(unittest.TestCase):
         self.assertEqual([entry['ids'] for entry in audit[3:]], [[0, 1], [2, 3]])
         self.assertTrue(all(entry['bad_ids'] == [] for entry in audit[3:]))
 
+    @classic_pipeline
     def test_the_split_goes_on_down_to_one_cue_and_a_real_defect_is_still_reported(self):
         def answer(request):
             sample = json.loads(request['prompt'])['rows']
@@ -80,6 +83,7 @@ class ReviewSplitTests(unittest.TestCase):
         self.assertEqual([entry['ids'] for entry in reviewed], [[0], [1], [2], [3]])
         self.assertEqual([entry['bad_ids'] for entry in reviewed], [[], [1], [], []])
 
+    @classic_pipeline
     def test_a_genuinely_broken_block_still_stops_after_the_halves_are_judged(self):
         def answer(request):
             sample = json.loads(request['prompt'])['rows']
@@ -108,6 +112,7 @@ class ReviewSplitTests(unittest.TestCase):
                 worker.assess_translation_quality(rows(4))
         self.assertEqual(model.call_count, 1)
 
+    @classic_pipeline
     def test_a_valid_answer_about_the_whole_block_is_never_split(self):
         answer, calls = self.responder(4, consistent, consistent)
         with patch.object(worker, 'call_ollama', side_effect=answer):

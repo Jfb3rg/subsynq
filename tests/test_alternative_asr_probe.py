@@ -10,10 +10,120 @@ from alternative_asr_probe import main, nemo_text, window, checked_local_cases, 
 from alternative_asr_probe import monitored_cpu, assign_checkpoint
 from alternative_asr_probe import checked_candidate_cases, audio_choice_prompt, parse_audio_choice
 from alternative_asr_probe import transcribe_omni_bytes, seamless_loading_info, seamless_reading
-from alternative_asr_probe import owsm_local_config, owsm_reading
+from alternative_asr_probe import owsm_local_config, owsm_reading, owsm_ar_reading, nemotron_reading, strict_loading_info
 
 
 class AlternativeAsrProbeTests(unittest.TestCase):
+    def test_native_set_valued_loading_report_is_json_safe_but_missing_weights_still_fail(self):
+        clean = {key: set() for key in ('missing_keys', 'unexpected_keys', 'mismatched_keys', 'error_msgs')}
+        self.assertEqual(json.loads(json.dumps(strict_loading_info(clean))), {key: [] for key in clean})
+        for key in clean:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                strict_loading_info({**clean, key: {'failed parameter'}})
+
+    def test_nemotron_rejects_reserved_tamil_prompt_before_any_download(self):
+        import alternative_asr_probe
+        case = dict(job_id=1, start=1, end=2, label='speech', language='ta')
+        with patch.object(sys, 'argv', ['probe', '--local-model-test', '--family', 'nemotron',
+                                      '--cases-json', json.dumps([case])]), \
+                patch('alternative_asr_probe.subprocess.run') as process, self.assertRaises(ValueError):
+            alternative_asr_probe.local_model_test()
+        process.assert_not_called()
+
+    def test_nemotron_uses_current_audio_explicit_bokmaal_and_retains_native_emission_times(self):
+        import numpy as np
+        requests = []
+        class Inputs(dict):
+            def to(self, *args, **kwargs):
+                return self
+        ids = SimpleNamespace(tolist=lambda: [[2, 3]])
+        durations = SimpleNamespace(tolist=lambda: [[0, 1]])
+        class Processor:
+            prompt_dictionary = {'nb-NO': 103}
+            def __call__(self, audio, **kwargs):
+                requests.append((audio, kwargs))
+                return Inputs(prompt_ids=SimpleNamespace(tolist=lambda: [103]), num_lookahead_tokens=3)
+            def decode(self, *args, **kwargs):
+                if 'durations' in kwargs:
+                    return ['native text'], [[{'token': 'native', 'start': 0., 'end': .08}]]
+                return ['native text <nb-NO>']
+        class Model:
+            dtype = 'float32'
+            def generate(self, **kwargs):
+                self.options = kwargs
+                return SimpleNamespace(sequences=ids, durations=durations)
+        model, audio = Model(), np.ones(16000, dtype=np.float32)
+        text, info = nemotron_reading(model, Processor(), audio, 'no')
+        audio[:] = 0
+        self.assertTrue(np.all(requests[0][0] == 1))
+        self.assertEqual(requests[0][1], dict(sampling_rate=16000, language='nb-NO', return_tensors='pt'))
+        self.assertEqual(text, ['native text'])
+        self.assertEqual(info['raw_text'], ['native text <nb-NO>'])
+        self.assertEqual(info['native_durations'], [[0, 1]])
+        self.assertFalse(info['timestamps_are_word_confidence_proof'])
+        self.assertEqual(model.options['num_lookahead_tokens'], 3)
+        with self.assertRaises(ValueError):
+            nemotron_reading(model, Processor(), np.zeros(15*16000+1), 'no')
+
+    def test_model_deadline_stops_only_own_process_and_waits_for_exit(self):
+        from pathlib import Path
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            deadline = Path(temp) / 'deadline'
+            deadline.write_text('0')
+            child = Mock(pid=123, returncode=None)
+            child.poll.return_value = None
+            with patch('alternative_asr_probe.subprocess.Popen', return_value=child), \
+                    patch('alternative_asr_probe.os.killpg') as kill, \
+                    patch('alternative_asr_probe.time.monotonic', return_value=1), \
+                    self.assertRaises(TimeoutError):
+                monitored_cpu(['own-model'], {}, model_deadline=deadline)
+            kill.assert_called_once()
+            self.assertEqual(kill.call_args.args[0], 123)
+            child.wait.assert_called_once_with(timeout=10)
+
+    def test_owsm_encoder_decoder_retains_architecture_and_rejects_ctc_only_config(self):
+        from pathlib import Path
+        config = {'model': 'espnet', 'frontend_conf': {'fs': '16k'},
+                  'encoder': 'e_branchformer', 'decoder': 'transformer',
+                  'token_list': ['<asr>', '<na>', '<eng>', '<tam>'],
+                  'bpemodel': 'data/token_list/bpe_unigram50000/bpe.model',
+                  'normalize_conf': {'stats_file': 'exp/s2t_stats_raw_bpe50000/train/feats_stats.npz'},
+                  'decoder_conf': {'num_blocks': 18}}
+        actual = owsm_local_config(config, Path('/results/pinned'), ['en', 'ta'], encoder_decoder=True)
+        self.assertEqual(actual['decoder_conf'], config['decoder_conf'])
+        self.assertEqual(actual['model'], 'espnet')
+        for key, value in [('model', 'espnet_ctc'), ('decoder', None)]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                owsm_local_config({**config, key: value}, Path('/results/pinned'), ['en'], encoder_decoder=True)
+
+    def test_owsm_encoder_decoder_reads_audio_without_previous_text_and_retains_raw_tokens(self):
+        import numpy as np
+        requests = []
+        class Model:
+            def __call__(self, audio, **kwargs):
+                requests.append((audio, kwargs))
+                return [('raw with symbols', ['native'], [7], 'native', SimpleNamespace(score=-2.5))]
+        audio = np.ones(32000, dtype=np.float32)
+        text, info = owsm_ar_reading(Model(), audio, 'ta')
+        audio[:] = 0
+        self.assertEqual(text, ['native'])
+        self.assertTrue(np.all(requests[0][0] == 1))
+        self.assertEqual(requests[0][1], dict(text_prev=None, lang_sym='<tam>', task_sym='<asr>', predict_time=False))
+        self.assertEqual(info['raw_text'], 'raw with symbols')
+        self.assertEqual(info['token_ids'], [7])
+        with self.assertRaises(ValueError):
+            owsm_ar_reading(Model(), np.zeros(30*16000+1), 'en')
+
+    def test_owsm_encoder_decoder_requires_frozen_input_before_runtime_setup(self):
+        import alternative_asr_probe
+        case = dict(job_id=1, start=1, end=2, label='speech', language='en')
+        with patch.object(sys, 'argv', ['probe', '--local-model-test', '--family', 'owsm-ar',
+                                      '--cases-json', json.dumps([case])]), \
+                patch('alternative_asr_probe.subprocess.run') as process, self.assertRaises(ValueError):
+            alternative_asr_probe.local_model_test()
+        process.assert_not_called()
+
     def test_owsm_preserves_model_configuration_and_requires_checkpoint_language_support(self):
         from pathlib import Path
         config = {'model': 'espnet_ctc', 'frontend_conf': {'fs': '16k'},

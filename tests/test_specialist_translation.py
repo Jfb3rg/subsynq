@@ -1,3 +1,4 @@
+from pipeline_profiles import separate_translator
 import copy
 import hashlib
 import io
@@ -210,7 +211,7 @@ class SpecialistTranslationTests(unittest.TestCase):
                 build_request('translategemma:12b', source, language, 'sv')
 
     def test_every_installed_specialist_language_can_reach_translation(self):
-        from dev1_readers import READERS
+        from language_readers import READERS
         for language in READERS:
             with self.subTest(language=language):
                 request=build_request('translategemma:12b','A short cue.',language,'sv')
@@ -265,11 +266,12 @@ class SpecialistTranslationTests(unittest.TestCase):
             self.translate(lambda req:{'response':'EXCERPT TO TRANSLATE: Tack.','done_reason':'stop'})
 
 
-class Dev1RoutingTests(unittest.TestCase):
+class StandardRoutingTests(unittest.TestCase):
+    @separate_translator
     def test_exact_specialist_language_reaches_translation_without_new_text_guess(self):
         rows = [{'id':7,'start':15.4,'end':17.18,'source':'dine villeste fantasier.',
                  'source_reader':'nb-whisper','source_language':'no'}]
-        from dev1_readers import READERS
+        from language_readers import READERS
         rows[0]['source_reader'] = READERS['no']['id']
         rows[0]['asr_source_sha256'] = hashlib.sha256(rows[0]['source'].encode()).hexdigest()
         calls=[]
@@ -278,7 +280,7 @@ class Dev1RoutingTests(unittest.TestCase):
             if request['model']=='gemma4:12b':
                 return {'response':'{"language":"unknown"}','done_reason':'stop'}
             return {'response':'dina vildaste fantasier.','done_reason':'stop'}
-        with patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'MODEL_NAME','gemma4:12b'), \
+        with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'MODEL_NAME','gemma4:12b'), \
                 patch.object(worker,'call_ollama',side_effect=model),patch.object(worker,'check_cancelled'):
             output=worker.translate_specialist({'id':-78},rows)
             self.assertEqual(output[0]['source'],rows[0]['source'])
@@ -293,7 +295,7 @@ class Dev1RoutingTests(unittest.TestCase):
                 self.assertEqual([r['model'] for r in calls],['gemma4:12b'])
 
     def test_translation_only_cpu_and_cloud_gpu_do_not_probe_or_select_local_gpu(self):
-        with patch.object(worker, 'DEV1_EXPERIMENT', True), patch.object(worker, 'DEV1_LANGUAGE_READERS', False), patch.object(worker, 'gpu_health') as probe:
+        with patch.object(worker, 'STANDARD_PIPELINE', True), patch.object(worker, 'LANGUAGE_READERS', False), patch.object(worker, 'gpu_health') as probe:
             for preference in ('nvidia', 'cloud-cpu-vast'):
                 with self.subTest(preference=preference), self.assertRaises(RuntimeError):
                     worker.select_job_hardware({'id': 90000}, preference)
@@ -301,6 +303,7 @@ class Dev1RoutingTests(unittest.TestCase):
             self.assertEqual(worker.select_job_hardware({'id': 90000}, 'cloud-vast'), (None, False))
         probe.assert_not_called()
 
+    @separate_translator
     def test_translation_uses_specialist_and_judgment_uses_gemma4_on_same_cloud(self):
         rows = [{'id': 3, 'start': 0.1, 'end': 1.2, 'source': 'Thank you.'},
                 {'id': 4, 'start': 1.3, 'end': 2.0, 'source': 'Tack.'}]
@@ -312,7 +315,7 @@ class Dev1RoutingTests(unittest.TestCase):
                 return {'done_reason': 'stop', 'response': json.dumps({'language': 'en' if source == 'Thank you.' else 'sv'})}
             self.assertEqual(request['model'], 'translategemma:12b')
             return {'response': 'Tack.', 'done_reason': 'stop'}
-        with patch.object(worker, 'DEV1_EXPERIMENT', True), \
+        with patch.object(worker, 'STANDARD_PIPELINE', True), \
                 patch.object(worker, 'MODEL_NAME', 'gemma4:12b'), \
                 patch.object(worker, 'call_ollama', side_effect=model), \
                 patch.object(worker, 'check_cancelled'):
@@ -322,8 +325,9 @@ class Dev1RoutingTests(unittest.TestCase):
         self.assertEqual([{k: r[k] for k in rows[0]} for r in result], rows)
         self.assertEqual(job['spoken_swedish_ids'], [4])
 
+    @separate_translator
     def test_cloud_plan_and_reporting_do_not_alias_gemma4_as_translategemma(self):
-        with patch.object(worker, 'DEV1_EXPERIMENT', True), \
+        with patch.object(worker, 'STANDARD_PIPELINE', True), \
                 patch.object(worker, 'MODEL_NAME', 'gemma4:12b'), \
                 patch.object(worker, 'REVIEW_MODEL_NAME', 'gemma4:12b'), \
                 patch.object(worker, 'CLOUD_REVIEW_MODEL', 'auto'), \
@@ -337,8 +341,8 @@ class Dev1RoutingTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 worker.cloud_model_plan('cpu', 24)
 
-    def test_dev1_rejects_unselected_device_and_missing_cloud_before_network(self):
-        with patch.object(worker, 'DEV1_EXPERIMENT', True), \
+    def test_standard_rejects_unselected_device_and_missing_cloud_before_network(self):
+        with patch.object(worker, 'STANDARD_PIPELINE', True), \
                 patch.object(worker.urllib.request, 'urlopen') as network:
             for device in ('cloud-cpu-vast', '', None):
                 with self.subTest(device=device), patch.object(worker.MODEL_JOB, 'device', device, create=True):
@@ -352,7 +356,7 @@ class Dev1RoutingTests(unittest.TestCase):
 
     def test_cpu_translation_uses_local_endpoint_and_forces_cpu_options(self):
         response = io.BytesIO(json.dumps({'response': 'Tack.', 'done_reason': 'stop'}).encode())
-        with patch.object(worker, 'DEV1_EXPERIMENT', True), patch.object(worker, 'require_active_model'), \
+        with patch.object(worker, 'STANDARD_PIPELINE', True), patch.object(worker, 'require_active_model'), \
                 patch.object(worker.MODEL_JOB, 'device', 'cpu', create=True), \
                 patch.object(worker.MODEL_JOB, 'job_id', None, create=True), \
                 patch.object(worker, 'TRANSLATE_URL', 'http://translate-engine:11434/api/generate'), \
@@ -367,7 +371,7 @@ class Dev1RoutingTests(unittest.TestCase):
         self.assertEqual(result['response'], 'Tack.')
 
     def test_cpu_job_cannot_accidentally_generate_on_leftover_cloud_endpoint(self):
-        with patch.object(worker, 'DEV1_EXPERIMENT', True), patch.object(worker, 'require_active_model'), \
+        with patch.object(worker, 'STANDARD_PIPELINE', True), patch.object(worker, 'require_active_model'), \
                 patch.object(worker.MODEL_JOB, 'device', 'cpu', create=True), \
                 patch.object(worker, 'TRANSLATE_URL', 'https://rental.invalid/ollama/api/generate'), \
                 patch.object(worker.urllib.request, 'urlopen') as network:
@@ -449,6 +453,7 @@ class ContextTranslationTests(unittest.TestCase):
         self.assertEqual(out[0]['source'],rows[0]['source'])
         self.assertEqual(out[0]['start'],rows[0]['start'])
 
+    @separate_translator
     def test_retry_context_cache_is_tied_to_exact_source_and_not_used_to_skip_language_judgment(self):
         rows = self.rows(['She opened the window.', 'The room was warm.'])
         job, requests = {'id': -77}, []

@@ -2,8 +2,8 @@ import sys
 import unittest
 
 sys.path[:0] = ['/app', '/ai']
-import dev1_weak
-from dev1_weak import _conflict_kind, conflict_span
+import weak_speech
+from weak_speech import _conflict_kind, conflict_span
 
 OWNER = (3.0, 6.0)
 
@@ -114,11 +114,11 @@ class ListedFieldsTest(unittest.TestCase):
             def release_qwen(self):
                 pass
 
-        saved = dev1_weak.candidates, dev1_weak._check, dev1_weak.budget, dev1_weak._device_block
-        dev1_weak.candidates = lambda *a: [item]
-        dev1_weak._check = fake_check
-        dev1_weak.budget = lambda job, total: (8, None)
-        dev1_weak._device_block = lambda *a: None
+        saved = weak_speech.candidates, weak_speech._check, weak_speech.budget, weak_speech._device_block
+        weak_speech.candidates = lambda *a: [item]
+        weak_speech._check = fake_check
+        weak_speech.budget = lambda job, total: (8, None)
+        weak_speech._device_block = lambda *a: None
         try:
             import hashlib, tempfile, os
             with tempfile.NamedTemporaryFile(delete=False) as handle:
@@ -127,11 +127,11 @@ class ListedFieldsTest(unittest.TestCase):
             plan['audio_sha256'] = job['language_map']['audio_sha256'] = digest
             rows = [{'start': 1.0, 'end': 2.0, 'source': 'Hei.'}]
             before = repr(rows)
-            checks = dev1_weak.recover(Worker(), job, None, Models(), 'cpu', handle.name, {}, rows, plan, '/tmp',
+            checks = weak_speech.recover(Worker(), job, None, Models(), 'cpu', handle.name, {}, rows, plan, '/tmp',
                                        10., mode='report', gap_guard=False)
             os.unlink(handle.name)
         finally:
-            dev1_weak.candidates, dev1_weak._check, dev1_weak.budget, dev1_weak._device_block = saved
+            weak_speech.candidates, weak_speech._check, weak_speech.budget, weak_speech._device_block = saved
         self.assertEqual(repr(rows), before)
         self.assertEqual(len(checks), 1)
         entry = checks[0]

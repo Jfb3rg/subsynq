@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import sys
 import unittest
 from unittest.mock import patch
@@ -67,6 +68,7 @@ class WorkerTests(unittest.TestCase):
             changed = worker.reread_flagged_rows(job, rows, [2], reader=lambda *a: readings, tail_reader=tail_reader, **options)
         return changed, rows, job, calls
 
+    @classic_pipeline
     def test_the_last_word_is_changed_where_two_readers_hear_another_word(self):
         changed, rows, job, calls = self.run_rows({'precision': 'is worth gold', 'v2': 'that is worth silver', 'qwen': 'that is worth silver.'})
         self.assertEqual((changed, calls), ([2], [[2]]))
@@ -75,11 +77,13 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(job['reread_rows'][0]['decision'], 'ersatt')
         self.assertEqual(job['reread_rows'][0]['tail_word']['now'], 'silver')
 
+    @classic_pipeline
     def test_nothing_changes_without_two_readers_in_agreement(self):
         changed, rows, job, _ = self.run_rows({'precision': 'is worth gold', 'v2': 'that is worth silver'})
         self.assertEqual((changed, rows[1]['source']), ([], CURRENT))
         self.assertIn('tail_word', job['reread_rows'][0])
 
+    @classic_pipeline
     def test_the_word_that_opens_the_next_row_is_not_taken(self):
         rows = [{'id': 1, 'start': 9.0, 'end': 12.0, 'source': 'The tide came in early.'}, {'id': 2, 'start': 12.0, 'end': 15.5, 'source': CURRENT},
                 {'id': 3, 'start': 15.5, 'end': 17.0, 'source': 'Silver is heavy.'}]
@@ -87,6 +91,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual((changed, rows[1]['source']), ([], CURRENT))
         self.assertIn('skipped', job['reread_rows'][0]['tail_word'])
 
+    @classic_pipeline
     def test_the_switch_and_a_failing_reader_leave_the_row_alone(self):
         with patch.object(worker, 'TAIL_WORD_ENABLED', False):
             changed, rows, _, calls = self.run_rows({'v2': 'that is worth silver', 'qwen': 'that is worth silver.'})

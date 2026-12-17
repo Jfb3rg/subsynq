@@ -7,8 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app', '/ai']
-import dev1_readers
-import dev1_reread
+import language_readers
+import specialist_reread
 import worker
 
 
@@ -28,7 +28,7 @@ class MemoryOrderTests(unittest.TestCase):
         events = Events()
         rows = self.rows(count)
         job = {'id': -741, 'media_path': '/media/x.mkv', 'language_reader_plan': {'status': 'complete', 'windows': [
-            {'start': 0., 'end': 100., 'language': 'es', 'reader': dict(dev1_readers.READERS['es'])}]}}
+            {'start': 0., 'end': 100., 'language': 'es', 'reader': dict(language_readers.READERS['es'])}]}}
 
         class Session:
             def __init__(self, remote=None):
@@ -63,12 +63,12 @@ class MemoryOrderTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             Path(temp, 'x').touch()
-            stack.enter_context(patch.object(worker, 'DEV1_EXPERIMENT', True))
+            stack.enter_context(patch.object(worker, 'STANDARD_PIPELINE', True))
             stack.enter_context(patch.object(worker, 'REREAD_ENABLED', True))
             stack.enter_context(patch.object(worker, 'SECOND_READER_ENABLED', True, create=True))
             stack.enter_context(patch.object(worker, 'SOURCE_VOTE_ENABLED', True, create=True))
             stack.enter_context(patch.object(worker.MODEL_JOB, 'device', 'cpu', create=True))
-            for name in ('release_language_model_before_asr', 'release_cloud_gpu_memory', 'check_cancelled', 'update_job', 'require_dev1_device', 'qwen_unload'):
+            for name in ('release_language_model_before_asr', 'release_cloud_gpu_memory', 'check_cancelled', 'update_job', 'require_standard_device', 'qwen_unload'):
                 stack.enter_context(patch.object(worker, name))
             stack.enter_context(patch.object(worker, 'trim_cpu_allocator', side_effect=lambda: events.resident.discard('v2')))
             stack.enter_context(patch.object(worker, 'audio_map', return_value='0:a:0'))
@@ -79,7 +79,7 @@ class MemoryOrderTests(unittest.TestCase):
             stack.enter_context(patch.object(worker, 'qwen_identify', side_effect=identify))
             stack.enter_context(patch('subprocess.run', return_value=SimpleNamespace(returncode=0)))
             stack.enter_context(patch('model_pause.require'))
-            changed = dev1_reread.reread(worker, job, rows, [r['id'] for r in rows])
+            changed = specialist_reread.reread(worker, job, rows, [r['id'] for r in rows])
         return events, job, rows, changed
 
     def test_two_models_are_never_in_the_workers_memory_at_the_same_time(self):
@@ -119,13 +119,13 @@ class MemoryOrderTests(unittest.TestCase):
         job = {'id': -742, 'media_path': '/media/x.mkv', 'language_reader_plan': {'status': 'complete', 'windows': []}}
         rows = self.rows(1)
         with ExitStack() as stack:
-            stack.enter_context(patch.object(worker, 'DEV1_EXPERIMENT', True))
+            stack.enter_context(patch.object(worker, 'STANDARD_PIPELINE', True))
             stack.enter_context(patch.object(worker, 'REREAD_ENABLED', True))
             stack.enter_context(patch.object(worker.MODEL_JOB, 'device', 'cpu', create=True))
-            for name in ('release_language_model_before_asr', 'release_cloud_gpu_memory', 'check_cancelled', 'update_job', 'require_dev1_device', 'trim_cpu_allocator'):
+            for name in ('release_language_model_before_asr', 'release_cloud_gpu_memory', 'check_cancelled', 'update_job', 'require_standard_device', 'trim_cpu_allocator'):
                 stack.enter_context(patch.object(worker, name))
             loader = stack.enter_context(patch.object(worker, 'reread_whisper'))
-            dev1_reread.reread(worker, job, rows, [1])
+            specialist_reread.reread(worker, job, rows, [1])
             loader.assert_not_called()
         self.assertIn('error', job['reread_rows'][0])
         self.assertNotIn('second_reader', job['reread_rows'][0])

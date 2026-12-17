@@ -23,8 +23,8 @@ def check(ok, why):
 
 
 def enabled():
-    return (os.getenv("SUBSYNQ_EXPERIMENT") == "dev1"
-            and os.getenv("SUBSYNQ_ACOUSTIC_REPORTS") == "1")
+    return (os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard'
+            and os.getenv("SUBSYNQ_ACOUSTIC_REPORTS", "1") == "1")
 
 
 def path(config, job_id):

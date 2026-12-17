@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import itertools
 import json
 import sqlite3
@@ -178,6 +179,7 @@ class AcquireCloudChainTests(KeepServerBase):
             result = worker.acquire_cloud_chain({'id': 2}, 'vast', 'cuda')
         return result, rent, destroy
 
+    @classic_pipeline
     def test_a_matching_ready_server_is_reused_without_renting(self):
         self.set_status(2, 'transcribing')
         with sqlite3.connect(self.database) as db:
@@ -195,17 +197,20 @@ class AcquireCloudChainTests(KeepServerBase):
         self.assertEqual(self.statuses('SELECT cloud_instance_id FROM subtitle_jobs WHERE id=2'), [(555,)])
         self.assertIn('Återanvänder', self.statuses('SELECT message FROM subtitle_jobs WHERE id=2')[0][0])
 
+    @classic_pipeline
     def test_a_server_of_another_card_is_destroyed_and_a_new_one_rented(self):
         result, rent, destroy = self.acquire(kept_server(), gpu='RTX 3090')
         destroy.assert_called_once_with('vast', 555)
         rent.assert_called_once()
         self.assertEqual(result[1], 999)
 
+    @classic_pipeline
     def test_a_server_that_no_longer_answers_is_destroyed_and_a_new_one_rented(self):
         result, rent, destroy = self.acquire(kept_server(), ready=False)
         destroy.assert_called_once_with('vast', 555)
         self.assertEqual(result[1], 999)
 
+    @classic_pipeline
     def test_without_a_kept_server_a_new_one_is_rented(self):
         result, rent, destroy = self.acquire(None)
         rent.assert_called_once()
@@ -257,6 +262,7 @@ class KeptServerSafetyTests(KeepServerBase):
         destroy.assert_called_once_with('vast', 555)
         self.assertIsNone(worker._KEPT_CLOUD)
 
+    @classic_pipeline
     def test_readiness_needs_a_ready_answer_over_the_pinned_connection(self):
         class Reply:
             def __init__(self, payload):

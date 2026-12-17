@@ -60,7 +60,7 @@ class PerformanceTests(unittest.TestCase):
 
     def test_missing_coverage(self):
         import doubtful_report
-        with patch.object(w, 'DEV1_EXPERIMENT',True), patch.object(w.dev1_word_check,'READABLE',True):
+        with patch.object(w, 'STANDARD_PIPELINE',True), patch.object(w.word_check,'READABLE',True):
             job = {}
             w.reading_coverage(job,{}, {},'sv')
             report = dict(quality_checks=w.display_checks(job))
@@ -71,7 +71,7 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(w.display_checks(job),[])
 
     def test_all_specialists(self):
-        from dev1_readers import READERS, SPANISH_MEXICAN
+        from language_readers import READERS, SPANISH_MEXICAN
         for reader in (*READERS.values(), SPANISH_MEXICAN):
             label = p.label(reader['name'])
             self.assertIn(label, view.MODELS)
@@ -82,9 +82,9 @@ class PerformanceTests(unittest.TestCase):
     def test_speed_integration(self):
         from types import SimpleNamespace
         import time
-        import dev_speed
+        import inference_speed
         req = {'model':'gemma4:12b','options':{'num_ctx':8192}}
-        tracker = dev_speed.SpeedTracker(environ={dev_speed.FLAG:'report'})
+        tracker = inference_speed.SpeedTracker(environ={inference_speed.FLAG:'report'})
         state = SimpleNamespace(job_id=1,device='cpu',speed_tracker=tracker,attempt=1)
         with patch.object(w,'MODEL_JOB',state), patch('builtins.print') as output:
             for seconds in (10, 50):
@@ -98,13 +98,13 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(self.m.a['metrics']['speed_unknown_cache'],2)
 
     def test_deferred_start(self):
-        with patch.multiple(w,DEV1_EXPERIMENT=True,DEV1_LANGUAGE_READERS=True,NATIVE_CUDA_ENABLED=False), \
-                patch.dict(os.environ,SUBSYNQ_DEV_DEFER_PRIMARY='1'):
+        with patch.multiple(w,STANDARD_PIPELINE=True,LANGUAGE_READERS=True,NATIVE_CUDA_ENABLED=False), \
+                patch.dict(os.environ,SUBSYNQ_DEFER_PRIMARY='1'):
             self.assertTrue(w.defer_primary_model(False))
             self.assertFalse(w.defer_primary_model(True))
             with patch.object(w,'NATIVE_CUDA_ENABLED',True):
                 self.assertTrue(w.defer_primary_model(True))
-            with patch.object(w,'DEV1_LANGUAGE_READERS',False):
+            with patch.object(w,'LANGUAGE_READERS',False):
                 self.assertFalse(w.defer_primary_model(False))
             with patch.object(w,'duration',return_value=12), patch.object(w,'transcribe_language_regions',return_value=[]) as read:
                 with patch.object(w,'WhisperModel') as load:
@@ -149,7 +149,7 @@ class PerformanceTests(unittest.TestCase):
 
     def test_compact_is_lossless(self):
         packet={'rows':[{'id':3,'source':'blitt lærer, å:  b'}],'surrounding_context':[{'id':4}]}
-        with patch.object(w,'DEV1_EXPERIMENT',True), patch.dict(os.environ,SUBSYNQ_DEV_COMPACT_REVIEW='1'):
+        with patch.object(w,'STANDARD_PIPELINE',True), patch.dict(os.environ,SUBSYNQ_COMPACT_REVIEW='1'):
             compact=w.review_packet(packet)
             self.assertEqual(json.loads(compact),packet)
             self.assertLess(len(compact),len(json.dumps(packet,ensure_ascii=False)))

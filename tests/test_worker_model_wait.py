@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import sqlite3
 import sys
 import tempfile
@@ -55,6 +56,7 @@ class DatabaseWaitTests(unittest.TestCase):
 
 
 class ModelWaitTests(unittest.TestCase):
+    @classic_pipeline
     def test_local_jobs_wait_only_while_models_are_missing_and_the_job_would_run_here(self):
         with patch.object(worker, 'hardware_preference', return_value='auto'):
             self.assertFalse(worker.local_jobs_must_wait(None))
@@ -66,6 +68,7 @@ class ModelWaitTests(unittest.TestCase):
         with patch.object(worker, 'hardware_preference', side_effect=RuntimeError('x')):
             self.assertTrue(worker.local_jobs_must_wait(manager(False)))
 
+    @classic_pipeline
     def test_claim_job_leaves_ai_jobs_queued_but_still_takes_deletions(self):
         with tempfile.TemporaryDirectory() as folder:
             database = Path(folder) / 'subsynq.db'

@@ -11,7 +11,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app', '/ai']
-import dev1_region_routing
+import region_routing
 import language_evidence as le
 import language_regions
 import worker
@@ -29,7 +29,7 @@ def unit(**extra):
 
 class CandidateTests(TestCase):
     def test_local_switch_requires_independent_words_and_specialist_times(self):
-        from dev1_language_evidence import confirm_local_language
+        from reader_language_evidence import confirm_local_language
         sample = unit(start=3.14, end=4.74, context_start=0., context_end=7.,
                       qwen={'language': 'en'},
                       native_observations=[{'language': 'no', 'language_probability': .97}],
@@ -59,7 +59,7 @@ class CandidateTests(TestCase):
         self.assertEqual(confirm_local_language(*args), sample)
 
     def test_short_english_word_survives_only_if_specialist_confirms_inside_owned_audio(self):
-        from dev1_language_evidence import confirm_short_context
+        from reader_language_evidence import confirm_short_context
         sample = unit(start=1., end=1.78, context_start=0., context_end=3.,
                       native_observations=[{'start': 1., 'end': 1.78, 'language': 'en',
                                             'language_probability': .808}],
@@ -268,7 +268,7 @@ class RouteTests(TestCase):
             return [{'language': language, 'probability': probability} for language, probability in chosen]
         job = {'id': -1}
         patches = [
-            patch.object(worker, 'require_dev1_device'),
+            patch.object(worker, 'require_standard_device'),
             patch.object(worker, 'routing_speech_spans', side_effect=lambda *a, **k: loose if k.get('options') else (loose if strict else [])),
             patch.object(worker, 'qwen_language_batch', side_effect=lambda paths, actual: [{'language': l} for l in ((qwens[(0 if 'initial' in Path(paths[0]).name else 1):][:len(paths)]) if qwens else ['en'] * len(paths))]),
             patch.object(worker, 'whisper_language_batch', side_effect=whisper_answers),
@@ -283,12 +283,12 @@ class RouteTests(TestCase):
             patch.object(language_regions, 'GENERALIST_MINIMUM_SECONDS', minimum if minimum is not None else language_regions.GENERALIST_MINIMUM_SECONDS),
             patch.object(worker, 'is_cloud_cpu', return_value=cpu_server), patch.object(worker, 'read_language_region', side_effect=specialist),
             patch.object(worker, 'qwen_identify', side_effect=identify), patch.object(worker, 'reread_whisper', return_value=V2()),
-            patch('dev1_language_evidence.split_by_pauses', side_effect=lambda worker_, audio_, a, b: (splits or {}).get(round(b - a, 1), [])),
-            patch('dev1_reread._paused', side_effect=lambda model_id: paused if (paused and model_id == 'whisper-large-v2') else None)]
+            patch('reader_language_evidence.split_by_pauses', side_effect=lambda worker_, audio_, a, b: (splits or {}).get(round(b - a, 1), [])),
+            patch('specialist_reread._paused', side_effect=lambda model_id: paused if (paused and model_id == 'whisper-large-v2') else None)]
         with ExitStack() as stack:
             for each in patches:
                 stack.enter_context(each)
-            regions, _ = dev1_region_routing.route(worker, job, Path('original'), models, device, mapped, folder)
+            regions, _ = region_routing.route(worker, job, Path('original'), models, device, mapped, folder)
         return regions, job, calls
 
     GOOD = {'fr': 'Nous partons ensemble.', 'en': 'Paris, ça, c est un bon coup.'}
@@ -706,7 +706,7 @@ class SplitRouteTests(TestCase):
 
 class NynorskTests(TestCase):
     def test_nynorsk_is_read_by_the_norwegian_specialist(self):
-        from dev1_readers import reader_for
+        from language_readers import reader_for
         nynorsk, bokmal = reader_for('nn'), reader_for('no')
         self.assertEqual((nynorsk['id'], nynorsk['name'], nynorsk['kind']), (bokmal['id'], bokmal['name'], 'whisper'))
         self.assertEqual((nynorsk['language'], bokmal['language']), ('nn', 'no'))

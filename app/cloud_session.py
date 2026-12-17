@@ -112,7 +112,7 @@ def _clock(stamp):
 def render(state, preference, token, now=None, always_button=False):
     now = now or time.time()
     cloud = str(preference or '').startswith('cloud-')
-    dev1 = os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1'
+    standard = os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard'
     status = state.get('state', 'off')
     lines = []
     if status in ACTIVE and state.get('stop_requested'):
@@ -127,21 +127,21 @@ def render(state, preference, token, now=None, always_button=False):
             lines.append(f'Kostnad hittills ca {price * hours:.2f} USD ({price:.3f} USD/h, plus nedladdningen vid starten)')
         closes = float(state.get('last_activity') or state.get('ready_at') or now) + IDLE_SECONDS
         lines.append(f'Stängs automatiskt kl {_clock(closes)} om inget jobb körs innan dess (1 timme utan jobb)')
-        if not state.get('stop_requested') and (not dev1 or cloud or preference == 'auto'):
+        if not state.get('stop_requested') and (not standard or cloud or preference == 'auto'):
             lines.append('Jobb du startar nu använder servern direkt, utan ny nedladdning.')
     elif status == 'starting':
         lines.append(f"Startar: {state.get('message') or 'hyr en server'}")
         lines.append('Modellerna laddas ner en gång (10–20 minuter). Du kan stoppa när som helst.')
-        if dev1 and preference == 'auto' and starting_gpu(state):
+        if standard and preference == 'auto' and starting_gpu(state):
             lines.append('Automatiska jobb väntar i kön tills moln-GPU:n är redo.')
     else:
         if state.get('message'):
             lines.append(str(state['message']))
         lines.append('Start hyr en molnserver och laddar ner modellerna en gång; den ligger kvar tills du trycker Stopp '
                      'eller i 1 timme utan jobb.' if cloud or always_button else 'Välj Moln-GPU under Hårdvara för att kunna starta en molnsession.')
-        if always_button and not cloud and not dev1:
+        if always_button and not cloud and not standard:
             lines.append('Hårdvaran är inte satt till moln-GPU: Start sätter den till planens leverantör så att nya jobb körs på molnservern.')
-        if dev1:
+        if standard:
             lines.append('Automatiskt väntar när en molnsession startar, använder den när den är redo och växlar tillbaka till lokal GPU eller CPU vid stopp.')
     body = ''.join(f"<p class='muted' style='margin:4px 0'>{escape(line)}</p>" for line in lines)
     active = status in ACTIVE

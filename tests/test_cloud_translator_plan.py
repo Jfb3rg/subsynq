@@ -11,7 +11,7 @@ CLOUD = 'hf.co/mlabonne/gemma-3-27b-it-abliterated-GGUF:Q4_K_M'
 
 class CloudTranslatorPlanTests(unittest.TestCase):
     def plan(self, vram, *, home='translategemma:12b', cloud='', review='auto'):
-        with patch.object(worker, 'DEV1_EXPERIMENT', True), patch.object(worker, 'MODEL_NAME', 'gemma4:12b'), \
+        with patch.object(worker, 'STANDARD_PIPELINE', True), patch.object(worker, 'MODEL_NAME', 'gemma4:12b'), \
                 patch.object(worker, 'REVIEW_MODEL_NAME', 'gemma4:12b'), patch.object(worker, 'SPECIALIST_TRANSLATION_MODEL', home), \
                 patch.object(worker, 'CLOUD_TRANSLATION_MODEL', cloud), patch.object(worker, 'CLOUD_REVIEW_MODEL', review):
             return worker.cloud_model_plan('cuda', vram)
@@ -34,12 +34,12 @@ class CloudTranslatorPlanTests(unittest.TestCase):
         self.assertEqual(minimum, 30)
 
     def test_reports_name_the_model_that_really_ran(self):
-        with patch.object(worker, 'DEV1_EXPERIMENT', True), patch.object(worker, 'MODEL_NAME', 'gemma4:12b'), \
+        with patch.object(worker, 'STANDARD_PIPELINE', True), patch.object(worker, 'MODEL_NAME', 'gemma4:12b'), \
                 patch.object(worker, 'REVIEW_MODEL_NAME', 'gemma4:12b'), patch.object(worker, 'SPECIALIST_TRANSLATION_MODEL', HOME), \
                 patch.object(worker.MODEL_JOB, 'cloud_models', [CLOUD, 'gemma4:26b'], create=True):
             self.assertEqual(worker.shown_model_name(HOME), CLOUD)
             self.assertEqual(worker.shown_model_name('gemma4:12b'), 'gemma4:26b')
-        with patch.object(worker, 'DEV1_EXPERIMENT', True), patch.object(worker, 'SPECIALIST_TRANSLATION_MODEL', HOME), \
+        with patch.object(worker, 'STANDARD_PIPELINE', True), patch.object(worker, 'SPECIALIST_TRANSLATION_MODEL', HOME), \
                 patch.object(worker.MODEL_JOB, 'cloud_models', None, create=True):
             self.assertEqual(worker.shown_model_name(HOME), HOME)
 

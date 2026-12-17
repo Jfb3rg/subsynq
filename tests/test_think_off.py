@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import io
 import json
 import sys
@@ -20,9 +21,11 @@ class ThinkingIsOffTests(unittest.TestCase):
             worker.call_ollama(request)
         return sent[0]
 
+    @classic_pipeline
     def test_a_request_without_the_switch_gets_think_false(self):
         self.assertIs(self.send({'model': 'gemma3:12b', 'prompt': 'x'})['think'], False)
 
+    @classic_pipeline
     def test_a_request_that_sets_it_keeps_its_own_value_and_an_unload_gets_none(self):
         self.assertIs(self.send({'model': 'm', 'prompt': 'x', 'think': True})['think'], True)
         self.assertNotIn('think', self.send({'model': 'm', 'keep_alive': 0}))

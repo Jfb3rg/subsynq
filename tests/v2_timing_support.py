@@ -1,6 +1,6 @@
 import math
 from aligned_source import kept, source_items
-from dev1_readers import timed_rows
+from language_readers import timed_rows
 
 
 def _stream(text, items):

@@ -1,4 +1,5 @@
 """Interior additions need actual independent words, timings and independent alignment; similarity is not identity."""
+from pipeline_profiles import classic_pipeline
 import copy
 import json
 import sys
@@ -117,6 +118,7 @@ class InteriorRereadTests(unittest.TestCase):
         self.assertEqual(conflicting_reread_rows([{**row, 'source': 'New words'}], [record], [row['id']]), [])
         self.assertEqual(conflicting_reread_rows([row], [{**record, 'decision': 'ersatt'}], [row['id']]), [])
 
+    @classic_pipeline
     def test_worker_records_evidence_preserves_other_fields_and_protects_added_word(self):
         row, readings = evidence()
         row.update(source_unclear=True, alternatives=[{'text': 'Old alternative'}])
@@ -158,6 +160,7 @@ class InteriorRereadTests(unittest.TestCase):
                 self.assertEqual(actual[2]['words'][1]['start'], readings[2]['words'][1]['start'])
                 self.assertIsNotNone(confirmed_interior_insertion(row, actual)[0])
 
+    @classic_pipeline
     def test_two_clean_text_audits_do_not_erase_an_unconfirmed_added_word(self):
         row, readings = evidence()
         readings[2].pop('words')

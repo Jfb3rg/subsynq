@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sqlite3
 import sys
@@ -31,6 +32,7 @@ class ChooseBetweenReadingsTests(unittest.TestCase):
             result = worker.choose_between_readings({'id': 49}, rows or rows_with_alternatives())
         return result, update
 
+    @classic_pipeline
     def test_the_model_picks_the_better_reading_and_the_decision_is_kept(self):
         call = llm({'rows': [{'id': 1, 'a_has_error': True, 'choice': 'B'}]})
         (rows, decisions), update = self.run_step(call)

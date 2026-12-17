@@ -266,7 +266,7 @@ def swedish_rows_to_keep(batch, languages):
 
 
 # --- Review findings the text itself refutes --------------------------------------------------------------------------
-# regression case (dev 2026-10-15, gemma4:26b reviewing): one such finding fails a whole job (it starts a repair that
+# regression case (pipeline 2026-10-15, gemma4:26b reviewing): one such finding fails a whole job (it starts a repair that
 # can make a good line worse, and any finding left after the repair stops the subtitle).
 
 _TARGET_SUBJECT = r'(?:översättningen|måltexten|målspråket|målraden|målet)'

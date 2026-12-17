@@ -8,7 +8,7 @@ from unittest import mock
 sys.path[:0] = ['/app', '/ai']
 import language_packs
 import language_regions
-from dev1_readers import GENERALIST, READERS, SPANISH_MEXICAN, timed_rows
+from language_readers import GENERALIST, READERS, SPANISH_MEXICAN, timed_rows
 
 STATUS = {'models': [
     {'id': 'parakeet-english-v2', 'name': 'nvidia/parakeet-tdt-0.6b-v2', 'optional': True, 'language': 'en', 'state': 'present', 'enabled': True},
@@ -129,7 +129,7 @@ class WorkerTests(unittest.TestCase):
         worker = self.worker
         region = {'start': 0., 'end': 4., 'language': 'fr', 'reader': dict(READERS['fr'])}
         models = mock.Mock()
-        with mock.patch.object(worker, 'DEV1_EXPERIMENT', True), mock.patch.object(worker, 'require_dev1_device'), \
+        with mock.patch.object(worker, 'STANDARD_PIPELINE', True), mock.patch.object(worker, 'require_standard_device'), \
                 mock.patch.object(language_packs, 'load', return_value=STATUS), mock.patch.object(worker, 'require_active_model') as require, \
                 mock.patch.object(worker.subprocess, 'run') as run:
             with self.assertRaises(language_packs.LanguagePackOff) as caught:
@@ -142,7 +142,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_the_generalist_and_a_ready_pack_are_read_as_before(self):
         worker = self.worker
-        with mock.patch.object(worker, 'DEV1_EXPERIMENT', True), mock.patch.object(language_packs, 'load', return_value=STATUS):
+        with mock.patch.object(worker, 'STANDARD_PIPELINE', True), mock.patch.object(language_packs, 'load', return_value=STATUS):
             worker.check_language_pack({'language': 'en', 'reader': dict(READERS['en'])}, 'cpu')
             worker.check_language_pack({'language': 'fr', 'reader': dict(GENERALIST)}, 'cpu')
             worker.check_language_pack({'language': 'de', 'reader': dict(READERS['de'])}, 'cpu')
@@ -157,12 +157,12 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn('inte påslaget', listed[4])
 
     def test_specialist_planning_uses_the_package_state_on_the_job_device(self):
-        import dev1_region_routing
+        import region_routing
 
         decision = {'status': 'candidate', 'language': 'en', 'start': 0., 'end': 5.}
         with mock.patch.object(language_packs, 'load', return_value={'models': []}) as packs, \
                 mock.patch.object(language_packs, 'reader_ready', return_value=False) as ready:
-            plans = dev1_region_routing.specialist_regions(self.worker, 'cloud-vast', [decision], 5.)
+            plans = region_routing.specialist_regions(self.worker, 'cloud-vast', [decision], 5.)
         packs.assert_called_once()
         reader, _, device = ready.call_args.args
         self.assertEqual((reader['id'], device), ('parakeet-en-v2', 'cloud-vast'))

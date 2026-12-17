@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import unittest
@@ -52,15 +53,18 @@ class JudgedChoiceTests(unittest.TestCase):
                                                  context_reader=lambda *a: {411: extra}, judge_call=call)
         return changed, data[2]['source'], job['reread_rows'][0]
 
+    @classic_pipeline
     def test_all_three_families_and_the_judge_change_the_row(self):
         changed, source, record = self.run_row(TIGHT, judge_answer('B'))
         self.assertEqual((changed, source), ([411], 'Yes, sir. On three.'))
         self.assertEqual(record['context_choice']['supports'], [2, 3])
 
+    @classic_pipeline
     def test_the_judge_must_say_the_current_wording_is_wrong(self):
         changed, source, _ = self.run_row(TIGHT, judge_answer('B', flawed=False))
         self.assertEqual((changed, source), ([], "Yes, sir, I'm three."))
 
+    @classic_pipeline
     def test_a_wording_with_no_more_families_than_the_current_one_is_never_offered(self):
         asked = []
         only_qwen = [{'name': 'precision', 'text': "Yes, sir, I'm three", 'confidence': .9},
@@ -69,6 +73,7 @@ class JudgedChoiceTests(unittest.TestCase):
         self.assertEqual((changed, source, asked), ([], "Yes, sir, I'm three.", []))
         self.assertIn('ingen hörd läsning', record['context_choice']['decision'])
 
+    @classic_pipeline
     def test_two_families_of_three_are_not_enough(self):
         # Replay: SamplePerson "Jeg må bli lyktig." became the equally invented "liktet" when two families of three were enough.
         asked = []
@@ -78,6 +83,7 @@ class JudgedChoiceTests(unittest.TestCase):
         changed, source, record = self.run_row(heard, lambda request: asked.append(request), extra=wide)
         self.assertEqual((changed, source, asked), ([], "Yes, sir, I'm three.", []))
 
+    @classic_pipeline
     def test_the_judge_s_guards_still_refuse_a_rewrite(self):
         # Row 413 of the same job: the judge chose "You Mercedon?" (two families) and the wording guard refused it.
         data = [{'id': 412, 'start': 1802.4, 'end': 1805.9, 'source': 'All right, here we go one two'},
@@ -94,6 +100,7 @@ class JudgedChoiceTests(unittest.TestCase):
                                                  context_reader=lambda *a: {413: wide}, judge_call=judge_answer('B', row_id=413))
         self.assertEqual((changed, data[1]['source']), ([], "You mercy didn't yes, sir."))
 
+    @classic_pipeline
     def test_tests_with_their_own_reader_and_no_context_reader_are_unchanged(self):
         job, data = {'id': 64, 'media_path': '/dev/null'}, rows()
         with patch.object(worker, 'REREAD_ENABLED', True), patch.object(worker, 'local_language_override', return_value=None), \
@@ -112,6 +119,7 @@ class OrthographyShiftTests(unittest.TestCase):
         self.assertFalse(orthography_shift("Yes, sir, I'm three.", 'Yes, sir. On three.'))
         self.assertFalse(orthography_shift('Jeg må bli lyktig.', 'Jeg må bli lykkelig.'))     # å is shared: not a language shift
 
+    @classic_pipeline
     def test_the_reread_keeps_the_danish_row(self):
         job = {'id': 134, 'media_path': '/dev/null'}
         data = [{'id': 22, 'start': 50.0, 'end': 52.0, 'source': 'måske alle finder egen væg.'}]

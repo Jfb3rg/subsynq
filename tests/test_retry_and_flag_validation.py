@@ -62,7 +62,7 @@ class WorkerRetryTests(unittest.TestCase):
             return ({'done_reason': 'stop', 'response': '{"language":"en"}'} if 'format' in request else {'done_reason': 'stop', 'response': 'Sex under jord.'})
         job = {'id': -49}
         with patch.object(worker, 'MODEL_NAME', 'gemma4:12b'), patch.object(worker, 'SPECIALIST_TRANSLATION_MODEL', 'gemma4:12b'), patch.object(worker, 'ALTERNATIVE_MODEL_NAME', ''), \
-                patch.object(worker, 'call_ollama', side_effect=call), patch.object(worker, 'check_cancelled'), patch.object(worker, 'DEV1_EXPERIMENT', True), \
+                patch.object(worker, 'call_ollama', side_effect=call), patch.object(worker, 'check_cancelled'), patch.object(worker, 'STANDARD_PIPELINE', True), \
                 patch.object(worker, 'refused_reasons', return_value={9: 'Six är siffran.'}), patch('builtins.print') as printed:
             result = worker.translate_specialist(job, rows, refused={9: ['Sex under jord.']})
         self.assertEqual(result[0]['sv'], 'Sex under jord.')

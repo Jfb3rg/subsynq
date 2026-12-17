@@ -58,7 +58,7 @@ class ModelStorageTests(TestCase):
 
     def test_summary_sits_before_function_groups_without_changing_model_pause_controls(self):
         with patch.object(model_storage,'used_bytes',return_value=86_700_000_000), \
-                patch.dict('os.environ',{'SUBSYNQ_EXPERIMENT':'dev1'}):
+                patch.dict('os.environ',{'SUBSYNQ_PIPELINE':'standard'}):
             html=models_card.render_models_page({'models':[{'id':'whisper-hindi','name':'Hindi','state':'present'}]},'token')
         self.assertLess(html.index("class='model-storage'"),html.index("class='model-groups'"))
         self.assertIn('86,7 <span>GB</span>',html)

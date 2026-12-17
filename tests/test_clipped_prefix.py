@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import copy
 import json
 import sys
@@ -24,6 +25,7 @@ class ClippedPrefixTests(unittest.TestCase):
         self.assertAlmostEqual(proof['clip_start'], 36.412)
         self.assertEqual([w['name'] for w in proof['witnesses']], ['precision', 'v2'])
 
+    @classic_pipeline
     def test_worker_keeps_source_and_reports_unresolved_acoustic_risk(self):
         data = sample()
         rows = [data['row']]

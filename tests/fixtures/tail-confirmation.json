@@ -290,7 +290,7 @@
       "start": 36.712,
       "end": 37.4
     },
-    "provenance": "Actual Dev reread recorded regression input: both Whisper first words begin at the tight clip edge; this rejected candidate must not remove the original prefix."
+    "provenance": "Actual SubSynq reread recorded regression input: both Whisper first words begin at the tight clip edge; this rejected candidate must not remove the original prefix."
   },
   "selected_anchor_case": {
     "base": [

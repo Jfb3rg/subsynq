@@ -9,8 +9,8 @@ from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app', '/ai']
 
-import dev1_switch_report as switches
-from dev1_region_routing import route
+import language_switch_report as switches
+from region_routing import route
 from language_inventory import METHOD
 from doubtful_report import load_report, render_report_content
 import worker
@@ -22,7 +22,7 @@ def admitted(language, probability=.95):
 
 class SwitchReportTests(unittest.TestCase):
     def test_continuous_switch_needs_stable_word_edges_and_independent_languages(self):
-        from dev1_switch_words import route_continuous
+        from language_switch_words import route_continuous
         from language_regions import regions
 
         unit = {'start': 4., 'end': 12., 'language': 'en', 'status': 'generalist'}
@@ -63,7 +63,7 @@ class SwitchReportTests(unittest.TestCase):
                 self.assertNotIn('used_for_routing',rejected['checks'][0])
 
     def test_same_language_proposal_does_not_call_specialists(self):
-        from dev1_switch_words import route_continuous
+        from language_switch_words import route_continuous
 
         unit = {'start': 4., 'end': 12., 'status': 'generalist', 'language': 'en'}
         scope = {'start': 0., 'end': 16., 'center': 8., 'current_boundary': None}
@@ -192,7 +192,7 @@ class SwitchReportTests(unittest.TestCase):
 
     def test_diagnostic_failure_keeps_completed_specialist_plan(self):
         facade = Mock()
-        facade.DEV1_EXPERIMENT = True
+        facade.STANDARD_PIPELINE = True
         facade.JobCancelled = worker.JobCancelled
         models = Mock()
         models.qwen.return_value = [{'language': 'en'}]

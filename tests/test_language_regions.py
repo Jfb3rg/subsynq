@@ -10,9 +10,9 @@ from unittest.mock import Mock,patch
 import wave
 import language_inventory
 import language_regions as routing
-import dev1_inventory
-import dev1_region_routing
-import dev1_timing
+import speech_inventory
+import region_routing
+import reader_timing
 import worker
 
 
@@ -29,7 +29,7 @@ def decision(start,end,code):
 
 
 def fixture_region(code,start,end,reader_id=None,**extra):
-    from dev1_readers import reader_for
+    from language_readers import reader_for
     return {'start':start,'end':end,'owner_start':start,'owner_end':end,
             'language':code,'reader':reader_for(code,reader_id),'allow_empty_specialist':True,
             'align_language':True,'independent_languages':False,**extra}
@@ -64,7 +64,7 @@ class RoutingTests(TestCase):
         fake=Mock()
         for changed in ({'generator_exhausted':False},{'transcribe_calls':2},{'status':'running'}):
             with self.subTest(changed=changed),self.assertRaises(ValueError):
-                dev1_region_routing.route(fake,{},Path('media'),Mock(),'cpu',{**inventory(),**changed},Path('/unused'))
+                region_routing.route(fake,{},Path('media'),Mock(),'cpu',{**inventory(),**changed},Path('/unused'))
         fake.routing_speech_spans.assert_not_called()
         fake.qwen_language_batch.assert_not_called()
 
@@ -120,9 +120,9 @@ class RoutingTests(TestCase):
             payload=b'\x01\x00'*16000+b'\x02\x00'*16000
             with wave.open(str(source),'wb') as wav:
                 wav.setparams((1,2,16000,0,'NONE','not compressed'));wav.writeframes(payload)
-            self.assertEqual(dev1_region_routing.pcm_clip(source,target,.5,1.5),(.5,1.5))
+            self.assertEqual(region_routing.pcm_clip(source,target,.5,1.5),(.5,1.5))
             with wave.open(str(target)) as wav:self.assertEqual(wav.readframes(16000),payload[16000:48000])
-            with self.assertRaises(ValueError):dev1_region_routing.pcm_clip(source,target,0.,3.)
+            with self.assertRaises(ValueError):region_routing.pcm_clip(source,target,0.,3.)
 
 
 class ThirdCheckTests(TestCase):
@@ -283,12 +283,12 @@ class ThirdCheckRoutingTests(TestCase):
             counts['lid']+=len(paths);counts['lid_batches'].append(len(paths));counts['devices'].append(actual)
             return [{'language':third,'probability':third_probability,'second':'cy','second_probability':.33,'source_sha256':'x','device':'cpu','model':'voxlingua107-lid'} for _ in paths]
         job={'id':-1}
-        with patch.object(worker,'require_dev1_device'),patch.object(worker,'routing_speech_spans',return_value=speech), \
+        with patch.object(worker,'require_standard_device'),patch.object(worker,'routing_speech_spans',return_value=speech), \
                 patch.object(worker,'qwen_language_batch',side_effect=qwen),patch.object(worker,'whisper_language_batch',side_effect=whisper), \
                 patch.object(worker,'lid_language_batch',side_effect=lid),patch.object(worker,'update_job'),patch.object(worker,'check_cancelled'), \
                 patch.object(worker,'save_asr_trace'),patch.object(worker,'release_cloud_gpu_memory'),patch.object(worker,'qwen_unload'), \
                 patch.object(worker,'LANGUAGE_UNIT_CACHE_DIR',cache_dir,create=True),patch.object(worker,'WORD_EVIDENCE_ENABLED',False,create=True):
-            regions,_=dev1_region_routing.route(worker,job,Path('original'),models,device,mapped,folder)
+            regions,_=region_routing.route(worker,job,Path('original'),models,device,mapped,folder)
         return regions,job,counts
 
     def test_three_models_naming_one_language_let_a_job_past_a_weak_clip(self):
@@ -341,7 +341,7 @@ class ThirdCheckRoutingTests(TestCase):
 
 class SpecialistCollectionTests(TestCase):
     def region(self,code,reader,start,end,**extra):
-        from dev1_readers import reader_for
+        from language_readers import reader_for
         return {'start':start,'end':end,'owner_start':start,'owner_end':end,'language':code,
                 'reader':reader_for(code,reader),'allow_empty_specialist':True,**extra}
 
@@ -355,12 +355,12 @@ class SpecialistCollectionTests(TestCase):
             calls.append('time-'+args[4]['language'])
             if args[4]['language']=='es':raise ValueError('bad native/aligner time')
             return args[-1]
-        with tempfile.TemporaryDirectory() as folder,patch.object(dev1_inventory,'route',return_value=(regions,Path('pcm'))), \
+        with tempfile.TemporaryDirectory() as folder,patch.object(speech_inventory,'route',return_value=(regions,Path('pcm'))), \
                 patch.object(worker,'read_language_region',side_effect=read),patch.object(worker,'update_job'), \
                 patch.object(worker,'save_asr_trace'),patch.object(worker,'check_cancelled'),patch.object(worker,'release_cloud_gpu_memory'), \
-                patch.object(dev1_timing,'align_result',side_effect=timing):
+                patch.object(reader_timing,'align_result',side_effect=timing):
             with self.assertRaisesRegex(ValueError,'bad native/aligner time'):
-                dev1_inventory.read_inventory(worker,job,Path('media'),models,'cpu',inventory(),folder)
+                speech_inventory.read_inventory(worker,job,Path('media'),models,'cpu',inventory(),folder)
         self.assertEqual(calls,['read-es','read-en','time-es','time-en'])
         self.assertEqual(len(job['language_reader_plan']['readings']),2)
 
@@ -369,7 +369,7 @@ class SpecialistCollectionTests(TestCase):
         region=self.region('en','parakeet-en-v2',0.,10.)
         models=Mock()
         with patch.object(worker,'qwen_forced_align') as align:
-            self.assertIs(dev1_timing.align_result(worker,{},models,'cloud-vast',region,Path('clip'),reading),reading)
+            self.assertIs(reader_timing.align_result(worker,{},models,'cloud-vast',region,Path('clip'),reading),reading)
         models.qwen.assert_not_called();align.assert_not_called()
 
     def test_native_timing_skips_remote_release_but_alignment_still_releases(self):
@@ -387,12 +387,12 @@ class SpecialistCollectionTests(TestCase):
                 job['language_reader_plan']['alignments'] = [{'status': 'aligned'}]
             return result
 
-        with tempfile.TemporaryDirectory() as folder, patch.object(dev1_inventory, 'route', return_value=(regions, Path('pcm'))), \
+        with tempfile.TemporaryDirectory() as folder, patch.object(speech_inventory, 'route', return_value=(regions, Path('pcm'))), \
                 patch.object(worker, 'read_language_region', side_effect=read), patch.object(worker, 'update_job'), \
                 patch.object(worker, 'save_asr_trace'), patch.object(worker, 'check_cancelled'), \
                 patch.object(worker, 'release_cloud_gpu_memory') as release, \
-                patch.object(dev1_timing, 'align_result', side_effect=align):
-            rows = dev1_inventory.read_inventory(worker, job, Path('media'), Mock(), 'cloud-vast', inventory(), folder)
+                patch.object(reader_timing, 'align_result', side_effect=align):
+            rows = speech_inventory.read_inventory(worker, job, Path('media'), Mock(), 'cloud-vast', inventory(), folder)
         self.assertEqual([row['start'] for row in rows], [1., 13.])
         self.assertEqual(release.call_count, 2)
 
@@ -410,11 +410,11 @@ class SpecialistCollectionTests(TestCase):
                     clip.write_bytes(b'original PCM')
                     return {'text':'Ord.','items':[{'text':'Ord.','start':1.,'end':2.}]}
 
-                with patch.object(dev1_inventory,'route',return_value=(regions,Path('pcm'))), \
+                with patch.object(speech_inventory,'route',return_value=(regions,Path('pcm'))), \
                         patch.object(worker,'read_language_region',side_effect=read), patch.object(worker,'update_job'), \
                         patch.object(worker,'save_asr_trace'), patch.object(worker,'check_cancelled'), \
                         patch.object(worker,'release_cloud_gpu_memory',side_effect=lambda:events.append('release')):
-                    rows=dev1_inventory.read_inventory(worker,{'id':-1040},Path('media'),Mock(),device,inventory(),folder)
+                    rows=speech_inventory.read_inventory(worker,{'id':-1040},Path('media'),Mock(),device,inventory(),folder)
                 self.assertEqual(events,[('en',0.),('en',24.),'release',('fr',12.),'release'])
                 self.assertEqual([(row['start'],row['source_language']) for row in rows],[(1.,'en'),(13.,'fr'),(25.,'en')])
 
@@ -427,13 +427,13 @@ class SpecialistCollectionTests(TestCase):
             clip.write_bytes(b'original PCM')
             return {'text': 'Hello.', 'items': [{'text': 'Hello.', 'start': 1., 'end': 1.}]}
 
-        with tempfile.TemporaryDirectory() as folder, patch.object(dev1_inventory, 'route', return_value=(regions, Path('pcm'))), \
+        with tempfile.TemporaryDirectory() as folder, patch.object(speech_inventory, 'route', return_value=(regions, Path('pcm'))), \
                 patch.object(worker, 'read_language_region', side_effect=read) as specialist, patch.object(worker, 'update_job'), \
                 patch.object(worker, 'save_asr_trace'), patch.object(worker, 'check_cancelled'), \
                 patch.object(worker, 'release_cloud_gpu_memory'), \
-                patch.object(dev1_timing, 'align_result', side_effect=ValueError('bad timing after alignment')):
+                patch.object(reader_timing, 'align_result', side_effect=ValueError('bad timing after alignment')):
             with self.assertRaisesRegex(ValueError, 'Parakeet.*bad timing after alignment'):
-                dev1_inventory.read_inventory(worker, job, Path('media'), Mock(), 'cloud-vast', inventory(), folder)
+                speech_inventory.read_inventory(worker, job, Path('media'), Mock(), 'cloud-vast', inventory(), folder)
         specialist.assert_called_once()
         plan = job['language_reader_plan']
         self.assertEqual(plan['unread_regions_after_failure'], 1)
@@ -458,18 +458,18 @@ class SpecialistCollectionTests(TestCase):
                     end = 1. if region['start']==0. else 2.
                     return {'text':'Hello.','items':[{'text':'Hello.','start':1.,'end':end}]}
 
-                with tempfile.TemporaryDirectory() as folder, patch.object(dev1_inventory,'route',return_value=(regions,Path('pcm'))), \
+                with tempfile.TemporaryDirectory() as folder, patch.object(speech_inventory,'route',return_value=(regions,Path('pcm'))), \
                         patch.object(worker,'read_language_region',side_effect=read) as specialist, patch.object(worker,'update_job'), \
                         patch.object(worker,'check_cancelled'), patch.object(worker,'save_asr_trace'), \
                         patch.object(worker,'release_cloud_gpu_memory'), \
                         patch.object(worker,'whisper_language_batch',return_value=[{'language':language,'probability':probability}]) as lid, \
-                        patch.object(dev1_timing,'align_result',side_effect=lambda *args: args[-1]):
+                        patch.object(reader_timing,'align_result',side_effect=lambda *args: args[-1]):
                     if expected=='recovered':
-                        rows = dev1_inventory.read_inventory(worker,job,Path('media'),models,'cloud-vast',inventory(),folder)
+                        rows = speech_inventory.read_inventory(worker,job,Path('media'),models,'cloud-vast',inventory(),folder)
                         self.assertEqual([row['source_language'] for row in rows],['fr','en'])
                     else:
                         with self.assertRaisesRegex(ValueError,'Parakeet.*otidsatta'):
-                            dev1_inventory.read_inventory(worker,job,Path('media'),models,'cloud-vast',inventory(),folder)
+                            speech_inventory.read_inventory(worker,job,Path('media'),models,'cloud-vast',inventory(),folder)
                 plan = job['language_reader_plan']
                 self.assertEqual(plan['readings'][0]['language_recheck']['status'],expected)
                 self.assertEqual(plan['regions'][0]['language'],'en')
@@ -488,11 +488,11 @@ class SpecialistCollectionTests(TestCase):
         def timing(*args):
             if args[4].get('alternative_only'):raise ValueError('bad alternative timing')
             return args[-1]
-        with tempfile.TemporaryDirectory() as folder,patch.object(dev1_inventory,'route',return_value=(regions,Path('pcm'))), \
+        with tempfile.TemporaryDirectory() as folder,patch.object(speech_inventory,'route',return_value=(regions,Path('pcm'))), \
                 patch.object(worker,'read_language_region',side_effect=read),patch.object(worker,'update_job'), \
                 patch.object(worker,'save_asr_trace'),patch.object(worker,'check_cancelled'),patch.object(worker,'release_cloud_gpu_memory'), \
-                patch.object(dev1_timing,'align_result',side_effect=timing):
-            rows=dev1_inventory.read_inventory(worker,job,Path('media'),models,'cpu',inventory(),folder)
+                patch.object(reader_timing,'align_result',side_effect=timing):
+            rows=speech_inventory.read_inventory(worker,job,Path('media'),models,'cpu',inventory(),folder)
         self.assertEqual(rows[0]['source'],'Hola.')
         self.assertEqual(job['language_reader_plan']['readings'][1]['status'],'timing_rejected')
 
@@ -519,17 +519,17 @@ class SpecialistCollectionTests(TestCase):
                     return [{'language':language(p),'probability':.95} for p in paths]
                 def read(job,media,models,actual_device,region,clip,**kwargs):
                     self.assertEqual(actual_device,device)
-                    dev1_region_routing.pcm_clip(kwargs['pcm_source'],clip,region['start'],region['end'])
+                    region_routing.pcm_clip(kwargs['pcm_source'],clip,region['start'],region['end'])
                     self.assertEqual(language(clip),region['language'])
                     self.assertLess(region['end']-region['start'],50.)
                     events.append('read-'+region['language'])
                     word='Bonjour.' if region['language']=='fr' else 'Hello.'
                     return {'text':word,'items':[{'text':word,'start':2.5,'end':3.5}]}
-                with patch.object(worker,'require_dev1_device'),patch.object(worker,'UNREAD_SPEECH_ENABLED',False),patch.object(worker,'routing_speech_spans',return_value=speech), \
+                with patch.object(worker,'require_standard_device'),patch.object(worker,'UNREAD_SPEECH_ENABLED',False),patch.object(worker,'routing_speech_spans',return_value=speech), \
                         patch.object(worker,'qwen_language_batch',side_effect=qwen),patch.object(worker,'whisper_language_batch',side_effect=whisper), \
                         patch.object(worker,'read_language_region',side_effect=read),patch.object(worker,'update_job'),patch.object(worker,'check_cancelled'), \
                         patch.object(worker,'save_asr_trace'),patch.object(worker,'release_cloud_gpu_memory'),patch.object(worker,'qwen_unload'):
-                    rows=dev1_inventory.read_inventory(worker,job,Path('original'),models,device,mapped,folder)
+                    rows=speech_inventory.read_inventory(worker,job,Path('original'),models,device,mapped,folder)
                 self.assertEqual(events,['read-fr','read-en'])
                 self.assertEqual([r['source'] for r in rows],['Bonjour.','Hello.'])
                 self.assertEqual([r['start'] for r in rows],[2.5,25.5])
@@ -552,7 +552,7 @@ class SpecialistCollectionTests(TestCase):
                     with wave.open(str(path)) as wav:data=wav.readframes(wav.getnframes())
                     return 'en' if data.count(b'\xd0\x07')>data.count(b'\xe8\x03') else 'fr'
                 def read(job,media,models,actual_device,region,clip,**kwargs):
-                    dev1_region_routing.pcm_clip(kwargs['pcm_source'],clip,region['start'],region['end'])
+                    region_routing.pcm_clip(kwargs['pcm_source'],clip,region['start'],region['end'])
                     if region['reader']['kind']=='generalist':
                         events.append('generalist-'+region['language'])
                         word={'fr':'Encore.','en':'Again.'}[region['language']]
@@ -567,12 +567,12 @@ class SpecialistCollectionTests(TestCase):
                     events.append('read-'+region['language'])
                     word='Bonjour.' if region['language']=='fr' else 'Hello.'
                     return {'text':word,'items':[{'text':word,'start':2.5,'end':3.5}]}
-                with patch.object(worker,'require_dev1_device'),patch.object(worker,'routing_speech_spans',return_value=speech), \
+                with patch.object(worker,'require_standard_device'),patch.object(worker,'routing_speech_spans',return_value=speech), \
                         patch.object(worker,'qwen_language_batch',side_effect=lambda paths,d:[{'language':language(p)} for p in paths]), \
                         patch.object(worker,'whisper_language_batch',side_effect=lambda models,d,paths,**k:[{'language':language(p),'probability':.95} for p in paths]), \
                         patch.object(worker,'read_language_region',side_effect=read),patch.object(worker,'update_job'),patch.object(worker,'check_cancelled'), \
                         patch.object(worker,'save_asr_trace'),patch.object(worker,'release_cloud_gpu_memory'),patch.object(worker,'qwen_unload'):
-                    rows=dev1_inventory.read_inventory(worker,job,Path('original'),models,device,mapped,folder)
+                    rows=speech_inventory.read_inventory(worker,job,Path('original'),models,device,mapped,folder)
                 self.assertEqual(events,['read-fr','read-en','retry-fr','retry-en'])
                 self.assertEqual([r['source'] for r in rows],['Bonjour.','Encore.','Hello.','Again.'])
                 self.assertEqual([r['start'] for r in rows],[2.5,5.0,25.5,30.0])
@@ -586,9 +586,9 @@ class SpecialistCollectionTests(TestCase):
             with wave.open(str(audio),'wb') as wav:
                 wav.setparams((1,2,16000,0,'NONE','not compressed'));wav.writeframes(bytes(32000))
             models=Mock()
-            with patch.object(worker,'require_dev1_device'),patch.object(worker,'routing_speech_spans') as speech:
+            with patch.object(worker,'require_standard_device'),patch.object(worker,'routing_speech_spans') as speech:
                 with self.assertRaisesRegex(ValueError,'ljudhash'):
-                    dev1_region_routing.route(worker,{},Path('original'),models,'cpu',inventory(1.),folder)
+                    region_routing.route(worker,{},Path('original'),models,'cpu',inventory(1.),folder)
             speech.assert_not_called();models.qwen.assert_not_called()
 
     def test_primary_specialists_run_before_any_unmapped_speech_checks(self):
@@ -610,7 +610,7 @@ class SpecialistCollectionTests(TestCase):
                     events.append(region['reader']['id'])
                     self.assertEqual(pcm_source, audio)
                     self.assertEqual(actual_device, device)
-                    dev1_region_routing.pcm_clip(pcm_source, clip, region['start'], region['end'])
+                    region_routing.pcm_clip(pcm_source, clip, region['start'], region['end'])
                     return {'text':'Ord.','items':[{'text':'Ord.','start':2.5,'end':3.5}]}
 
                 def speech(*args, **kwargs):
@@ -625,7 +625,7 @@ class SpecialistCollectionTests(TestCase):
                             self.assertLessEqual(clip.getnframes()/16000, 5.)
                     return [{'language':'sv'} for _ in paths]
 
-                with patch.object(worker,'require_dev1_device'), patch.object(worker,'update_job'), \
+                with patch.object(worker,'require_standard_device'), patch.object(worker,'update_job'), \
                         patch.object(worker,'check_cancelled'), patch.object(worker,'save_asr_trace'), \
                         patch.object(worker,'UNREAD_SPEECH_ENABLED',True), patch.object(worker,'LANGUAGE_UNIT_CACHE_DIR',None), \
                         patch.object(worker,'release_cloud_gpu_memory'), patch.object(worker,'routing_speech_spans',side_effect=speech), \
@@ -633,7 +633,7 @@ class SpecialistCollectionTests(TestCase):
                         patch.object(worker,'whisper_language_batch',side_effect=lambda m,d,p,**k:[{'language':'sv','probability':.99} for _ in p]), \
                         patch.object(worker,'read_language_region',side_effect=read):
                     job = {'id':-1044}
-                    rows = dev1_inventory.read_inventory(worker, job, Path('original'), models, device, mapped, folder)
+                    rows = speech_inventory.read_inventory(worker, job, Path('original'), models, device, mapped, folder)
                 self.assertEqual(events[:2], ['parakeet-en-v2','whisper-french'])
                 self.assertLess(events.index('qwen'), events.index('kb-swedish'))
                 self.assertEqual([row['source_language'] for row in rows], ['en','sv','fr'])

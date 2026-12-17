@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 sys.path[:0] = ['/app', '/ai']
 import language_map
 import language_routing
-import dev1_readers
+import language_readers
 import worker
 
 
@@ -27,7 +27,7 @@ class WhisperOnlyRoutingTests(unittest.TestCase):
         self.assertEqual(mapped, original)
         self.assertEqual([(r['start'], r['end'], r['language']) for r in result['regions']],
                          [(0., 8., 'es'), (8., 20., 'fr')])
-        self.assertEqual([r['reader']['id'] for r in dev1_readers.plan(result)],
+        self.assertEqual([r['reader']['id'] for r in language_readers.plan(result)],
                          ['whisper-spanish', 'whisper-french'])
         self.assertTrue(all('speech_spans' not in r for r in result['regions']))
         self.assertFalse(result['confirmed'])
@@ -47,13 +47,13 @@ class WhisperOnlyRoutingTests(unittest.TestCase):
         with self.assertRaises(ValueError): language_routing.whisper_only_map(mapped)
 
     def test_silent_specialist_window_is_empty_but_untimed_actual_words_still_fail(self):
-        region = dev1_readers.plan(language_routing.whisper_only_map(mapping()))[0]
-        self.assertEqual(dev1_readers.timed_rows({'text':'','items':[]},region), [])
+        region = language_readers.plan(language_routing.whisper_only_map(mapping()))[0]
+        self.assertEqual(language_readers.timed_rows({'text':'','items':[]},region), [])
         with self.assertRaises(ValueError):
-            dev1_readers.timed_rows({'text':'Bonjour','items':[]},region)
+            language_readers.timed_rows({'text':'Bonjour','items':[]},region)
 
     def test_unknown_language_is_not_replaced_with_an_installed_reader(self):
         mapped = mapping()
         for item in mapped['readings']: item.update(language='ar', detected_language='ar')
         with self.assertRaisesRegex(ValueError, 'specialistval|Specialistval'):
-            dev1_readers.plan(language_routing.whisper_only_map(mapped))
+            language_readers.plan(language_routing.whisper_only_map(mapped))

@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -201,6 +202,7 @@ class WorkerTests(unittest.TestCase):
         rows = [dict(row) for row in (rows or ROWS)]
         return worker.reread_flagged_rows(job, rows, [1, 2], reader=reader), rows
 
+    @classic_pipeline
     def test_a_row_the_readers_agree_on_gets_its_source_replaced_in_place_and_the_rest_is_recorded(self):
         with tempfile.NamedTemporaryFile(suffix='.mp4') as media:
             job = {'id': 3, 'media_path': media.name}
@@ -211,6 +213,7 @@ class WorkerTests(unittest.TestCase):
                          [(1, 'ersatt'), (2, 'nuvarande text passar läsningarna nästan lika bra')])
         self.assertEqual(job['reread_rows'][0]['start'], 2.0)
 
+    @classic_pipeline
     def test_a_confirmed_new_source_clears_only_its_own_old_uncertainty(self):
         sample = [dict(row, source_unclear=True) for row in ROWS]
         with tempfile.NamedTemporaryFile(suffix='.mp4') as media:
@@ -221,6 +224,7 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(rows[0]['source_unclear'])
         self.assertTrue(rows[2]['source_unclear'])
 
+    @classic_pipeline
     def test_it_never_fails_the_job_and_can_be_switched_off(self):
         def broken(*args):
             raise OSError('ffmpeg')
@@ -233,6 +237,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.read_again({'id': 3}, lambda *args: {1: SAMPLE_KAPPA_DEAL[1]})[0], [], 'no media file, nothing to read')
         self.assertEqual(self.read_again({'id': 3, 'media_path': '/no/such/file.mp4'}, lambda *args: {1: SAMPLE_KAPPA_DEAL[1]})[0], [])
 
+    @classic_pipeline
     def test_a_cancelled_job_stays_cancelled(self):
         def cancelled(*args):
             raise worker.JobCancelled('stopp')

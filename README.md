@@ -122,17 +122,23 @@ spår själv; det valet används alltid, även vid omförsök och omkörning.
 
 Silero VAD hittar talpartier och ingår i programmet. Svenska och norska språkpaket samt tamilmodellen används även på hyrd GPU när respektive språk behövs. Vid moln-GPU skickas även VAD-anropen till molnservern; modellen måste köras med CUDA. Språkmodeller måste vara helt laddade på GPU innan textgenerering. Saknas GPU-stöd stoppas jobbet utan lokal CPU-reserv. Modellerna visas under Inställningar → Modeller.
 
-Whisper large-v3 används för taligenkänning. Qwen3-ASR och selektiva Whisper
-large-v2-pass kontrollerar osäkra delar. Gemma 3 12B används för
-källgranskning och översättning, Gemma 4 12B för slutgranskning och rättning. TranslateGemma 12B (en extra modell) skriver en ny översättning av rader där rättningen och granskningen inte kommer överens; den nya översättningen granskas som alla andra. Alla modeller körs där du valt att köra: på din egen maskin, eller på den hyrda servern om du valt hyrd GPU.
+Whisper large-v3 kartlägger språken och Silero hittar talpartier. Qwen3-ASR och
+språkspecialister hjälper till med osäkra avsnitt. MRX kan skilja dialog från musik.
+Gemma 4 12B delar på översättning och granskning. TranslateGemma är ett alternativ.
+Whisper large-v2 är pausad från början.
 
-**Grundmodellerna laddas ner automatiskt** första gången workern startar (cirka 36 GB:
+**Inställningar → Modeller** visar modellerna efter uppgift. Du kan pausa och
+återuppta en modell både i kortvyn och i tabellen. Språkpaket har egna knappar
+i samma vy. En paus tar inte bort några modellfiler. Under ett jobb kan du
+följa prestanda och se rapporterade avvikelser i ljudet när rapporter finns.
+
+**Grundmodellerna laddas ner automatiskt** första gången workern startar (cirka 28 GB:
 Whisper och Qwen från Hugging Face, Gemma via Ollama). Det kräver internet och
 ledigt utrymme i `data/models`. Undertextjobb väntar tills grundmodellerna och de språk
 du har slagit på finns, och förloppet visas överst på varje sida. Redan nedladdade
 modeller laddas inte ner igen.
 
-**Diskutrymme:** grundmodellerna (cirka 36 GB) hämtas alltid. Varje språk du slår på
+**Diskutrymme:** grundmodellerna (cirka 28 GB) hämtas alltid. Varje språk du slår på
 tar 1–6 GB, alla tolv språken tillsammans cirka 39 GB, och programmets Docker-avbildningar
 cirka 10 GB. Med alla språk blir SubSynq alltså **närmare 100 GB**. Lägg `data/` på en
 disk med gott om plats.

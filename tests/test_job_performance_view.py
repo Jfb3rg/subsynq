@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 import job_performance as jp
 from i18n import LANGUAGES, STRINGS, t
 
-ON = {"SUBSYNQ_EXPERIMENT": "dev1", "SUBSYNQ_JOB_PERFORMANCE": "1"}
+ON = {"SUBSYNQ_PIPELINE": "standard", "SUBSYNQ_JOB_PERFORMANCE": "1"}
 NOW = datetime(2026, 12, 13, 12, 0, 30, tzinfo=timezone.utc)
 
 
@@ -101,8 +101,9 @@ class AccessTests(unittest.TestCase):
 
     def test_switch_required(self):
         self.write(report())
-        for env in ({"SUBSYNQ_EXPERIMENT": "dev1"}, {"SUBSYNQ_JOB_PERFORMANCE": "1"},
-                    {"SUBSYNQ_EXPERIMENT": "", "SUBSYNQ_JOB_PERFORMANCE": "1"}):
+        for env in ({"SUBSYNQ_PIPELINE": "standard", "SUBSYNQ_JOB_PERFORMANCE": "0"},
+                    {"SUBSYNQ_PIPELINE": "classic", "SUBSYNQ_JOB_PERFORMANCE": "1"},
+                    {"SUBSYNQ_PIPELINE": "", "SUBSYNQ_JOB_PERFORMANCE": "1"}):
             with mock.patch.dict(os.environ, env, clear=True):
                 self.assertFalse(jp.enabled())
                 self.assertFalse(jp.available(self.config, job()))

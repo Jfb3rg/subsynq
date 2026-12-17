@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import sys
 import unittest
 from unittest.mock import patch
@@ -93,11 +94,13 @@ class RereadTests(unittest.TestCase):
         self.assertEqual(asked, [[411]])
         self.assertEqual(job['source_reread']['one_word_review_candidates'], [411])
 
+    @classic_pipeline
     def test_readers_that_hear_the_kept_words_settle_it(self):
         job, data, _, still = self.audit(AGREE)
         self.assertEqual((still, job['unsettled_readings'], job['source_reread']['settled_one_word_readings']), ([], [], [411]))
         self.assertEqual(worker.unsettled_reading_rows(job, data, set()), [])
 
+    @classic_pipeline
     def test_a_replaced_row_is_no_longer_listed(self):
         heard = [{'name': name, 'text': 'Yes, sir. On three.', 'confidence': .8} for name in ('precision', 'v2', 'qwen')]
         job, data, _, still = self.audit(heard, changed=[411], source='Yes, sir. On three.')

@@ -63,7 +63,7 @@ def enqueue_job(database, media_path, media_name, audio_track=None):
     """Queue a subtitle job. `audio_track` is the audio stream the user picked; None lets the worker choose."""
     stamp = now()
     execution_mode = None
-    if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1':
+    if os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard':
         from job_execution import load
         execution_mode = load(database)
     try:
@@ -134,7 +134,7 @@ def enqueue_restart(database, media_path, media_name, subtitle_path):
     step -- used when the video itself changed under the same filename."""
     stamp = now()
     execution_mode = None
-    if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1':
+    if os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard':
         from job_execution import load
         execution_mode = load(database)
     try:

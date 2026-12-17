@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import unittest
@@ -8,6 +9,7 @@ import worker
 
 
 class SourceAuditTests(unittest.TestCase):
+    @classic_pipeline
     def test_saved_kana_alternative_reaches_audio_check_even_when_text_auditor_says_clear(self):
         rows=[{'id':5,'start':31.07,'end':32.07,'source':'振切れません'}]
         job={'id':-1,'source_choices':[{'id':5,'from':rows[0]['source'],'applied':False,
@@ -171,7 +173,7 @@ class SourceAuditTests(unittest.TestCase):
 
 
 class LanguageMismatchEvidenceTests(unittest.TestCase):
-    """regression case(dev 0.8.246): a good German transcript was rejected because the reviewer set language_mismatch
+    """regression case(pipeline 0.8.246): a good German transcript was rejected because the reviewer set language_mismatch
     to true while its own reason said the text was German and matched the file name."""
 
     GERMAN = [{'id': index, 'source': text} for index, text in enumerate(

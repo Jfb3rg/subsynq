@@ -10,7 +10,7 @@ import wave
 import cloud_full_track
 import cloud_mrx
 import cloud_runtime
-import dev1_music_check
+import music_check
 from mrx_audio import MODEL_SHA256
 
 
@@ -75,7 +75,7 @@ class SharedDecisionTests(unittest.TestCase):
                 sound.writeframes(bytes(8 * 32000))
             with patch.object(cloud_runtime, 'music_measurements', return_value=[{'music': .95, 'dialogue_db': -44.}] * 2) as request, \
                     patch('onnxruntime.InferenceSession') as cpu:
-                result, details = dev1_music_check.check(worker, {'id': 42}, audio, [unit], remote=remote)
+                result, details = music_check.check(worker, {'id': 42}, audio, [unit], remote=remote)
                 self.assertEqual(result[0]['status'], 'no_identified_speech')
                 self.assertEqual(details['device'], 'cuda')
                 remote.ensure_runtime.assert_called_once()
@@ -84,5 +84,5 @@ class SharedDecisionTests(unittest.TestCase):
             with patch.object(cloud_runtime, 'music_measurements', side_effect=cloud_runtime.CloudRequestError('ingen CUDA')), \
                     patch('onnxruntime.InferenceSession') as cpu:
                 with self.assertRaises(cloud_runtime.CloudRequestError):
-                    dev1_music_check.check(worker, {'id': 42}, audio, [unit], remote=remote)
+                    music_check.check(worker, {'id': 42}, audio, [unit], remote=remote)
                 cpu.assert_not_called()

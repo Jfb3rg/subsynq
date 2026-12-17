@@ -8,7 +8,7 @@ import time
 import wave
 
 from aligned_source import source_items, kept
-from dev1_readers import timed_rows
+from language_readers import timed_rows
 
 MODEL = 'large-v2'
 

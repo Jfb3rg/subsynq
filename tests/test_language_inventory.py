@@ -5,8 +5,8 @@ import tempfile
 from unittest import TestCase
 from unittest.mock import Mock,patch
 import language_inventory
-import dev1_inventory
-import dev1_timing
+import speech_inventory
+import reader_timing
 import worker
 import test_language_map
 
@@ -14,9 +14,9 @@ import test_language_map
 class InventoryTests(TestCase):
     def test_gui_inventory_validation_failure_is_job_quality_not_server_failure(self):
         models=Mock();job={'id':-1009}
-        with patch.object(worker,'require_dev1_device'),patch.object(worker,'select_audio_track'), \
+        with patch.object(worker,'require_standard_device'),patch.object(worker,'select_audio_track'), \
                 patch.object(worker,'scan_full_language_map',return_value=self.inventory(('en',))), \
-                patch.object(dev1_inventory,'read_inventory',side_effect=ValueError('invalid word times')), \
+                patch.object(speech_inventory,'read_inventory',side_effect=ValueError('invalid word times')), \
                 patch.object(worker,'save_asr_trace') as saved:
             with self.assertRaisesRegex(worker.SourceQualityError,'invalid word times'):
                 worker.transcribe_language_regions(job,Path('original'),None,models,'cloud-vast',38.)
@@ -32,7 +32,7 @@ class InventoryTests(TestCase):
         fixture=test_language_map.WorkerLanguageMapTests()
         with tempfile.TemporaryDirectory() as folder:
             source,models,reader=fixture.setup_reader(folder)
-            with patch.object(worker,'DEV1_EXPERIMENT',True):
+            with patch.object(worker,'STANDARD_PIPELINE',True):
                 result,_=fixture.run_map(source,folder,{'id':-1000},models)
             saved=json.loads((Path(folder)/'reports/job--1000.json').read_text())
             self.assertEqual(result,saved)
@@ -56,12 +56,12 @@ class InventoryTests(TestCase):
             self.assertEqual((region['start'],region['end']),(18.,38.) if region['language']=='fr' else (0.,18.))
             return french if region['language']=='fr' else english
         regions=[fixture_region('en',0.,18.),fixture_region('fr',18.,38.)]
-        with tempfile.TemporaryDirectory() as folder,patch.object(dev1_inventory,'route',return_value=(regions,Path('pcm'))),patch.object(worker,'check_cancelled'), \
+        with tempfile.TemporaryDirectory() as folder,patch.object(speech_inventory,'route',return_value=(regions,Path('pcm'))),patch.object(worker,'check_cancelled'), \
                 patch.object(worker,'update_job'),patch.object(worker,'save_asr_trace'), \
                 patch.object(worker,'release_cloud_gpu_memory'), \
-                patch.object(dev1_timing,'align_result',side_effect=lambda *args:args[-1]), \
+                patch.object(reader_timing,'align_result',side_effect=lambda *args:args[-1]), \
                 patch.object(worker,'read_language_region',side_effect=read):
-            rows=dev1_inventory.read_inventory(worker,job,Path('original'),models,'cpu',inventory,folder)
+            rows=speech_inventory.read_inventory(worker,job,Path('original'),models,'cpu',inventory,folder)
         self.assertEqual(inventory,original)
         self.assertEqual([(r['source'],r['start'],r['source_language']) for r in rows],
                          [('Hello.',2.,'en'),('Bonjour.',21.,'fr')])
@@ -88,7 +88,7 @@ class InventoryTests(TestCase):
         from contextlib import nullcontext
         from types import SimpleNamespace
         import full_track_whisper
-        from dev1_readers import READERS
+        from language_readers import READERS
         def segment(language,text,start):
             return SimpleNamespace(language=language,language_probability=.95,text=text,
                                    start=start,end=start+1,
@@ -105,8 +105,8 @@ class InventoryTests(TestCase):
         self.assertTrue(models.create_whisper.return_value.transcribe.call_args.kwargs['multilingual'])
 
     def test_unresolved_routing_never_uses_v3_word_times_as_a_fallback(self):
-        with tempfile.TemporaryDirectory() as folder,patch.object(dev1_inventory,'route',side_effect=ValueError('Språket är olöst')), \
+        with tempfile.TemporaryDirectory() as folder,patch.object(speech_inventory,'route',side_effect=ValueError('Språket är olöst')), \
                 patch.object(worker,'read_language_region') as read:
             with self.assertRaisesRegex(ValueError,'olöst'):
-                dev1_inventory.read_inventory(worker,{'id':-1002},Path('original'),Mock(),'cpu',self.inventory(),folder)
+                speech_inventory.read_inventory(worker,{'id':-1002},Path('original'),Mock(),'cpu',self.inventory(),folder)
         read.assert_not_called()

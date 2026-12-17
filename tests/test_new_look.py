@@ -144,34 +144,34 @@ class ModelGroupTests(unittest.TestCase):
               {'name': 'gemma3:12b', 'label': 'Gemma 3', 'kind': 'ollama', 'role': 'translation', 'size_gb': 8.1},
               {'name': 'translategemma:12b', 'label': 'TranslateGemma', 'kind': 'ollama', 'role': 'candidate', 'size_gb': 8.1},
               {'name': 'gemma4:12b', 'label': 'Gemma 4', 'kind': 'ollama', 'role': 'review', 'size_gb': 8.0}]
-    DEV1_MODELS = [dict(MODELS[0], id='whisper-large-v3'), dict(MODELS[1], id='qwen3-asr', role='review'),
+    PIPELINE_MODELS = [dict(MODELS[0], id='whisper-large-v3'), dict(MODELS[1], id='qwen3-asr', role='review'),
                    dict(MODELS[2], id='gemma3-12b'), dict(MODELS[4], id='gemma4-12b')]
 
     def test_each_model_lands_in_the_group_of_its_function(self):
         self.assertEqual([models_card.model_group(m) for m in self.MODELS], ['audio', 'audio', 'translation', 'translation', 'review'])
 
     def test_the_cards_hold_every_model_once_under_a_group_heading(self):
-        html = models_card.render_model_groups(self.MODELS, dev1=False)
+        html = models_card.render_model_groups(self.MODELS, standard=False)
         self.assertEqual(html.count("class='mcard'"), len(self.MODELS))
         for m in self.MODELS:
             self.assertEqual(html.count(f"<small class='muted'>{m['name']}</small>"), 1, m['name'])
         for key in ('models_group_audio', 'models_group_translation', 'models_group_review'):
             self.assertIn(f"<h3>{models_card.t(key, 'sv')}</h3>", html)
-        self.assertEqual(models_card.render_model_groups([], dev1=False), '')
+        self.assertEqual(models_card.render_model_groups([], standard=False), '')
 
-    def test_dev1_cards_use_the_same_groups_as_its_table(self):
-        html = models_card.render_model_groups(self.DEV1_MODELS, dev1=True)
-        self.assertEqual(html.count("class='mcard'"), len(self.DEV1_MODELS))
+    def test_standard_cards_use_the_same_groups_as_its_table(self):
+        html = models_card.render_model_groups(self.PIPELINE_MODELS, standard=True)
+        self.assertEqual(html.count("class='mcard'"), len(self.PIPELINE_MODELS))
         for key in ('models_group_audio', 'models_group_review', 'models_group_translation_review'):
             self.assertIn(f"<h3>{models_card.t(key, 'sv')}</h3>", html)
-        table = models_card._model_table_body(self.DEV1_MODELS, 'sv', True)
+        table = models_card._model_table_body(self.PIPELINE_MODELS, 'sv', True)
         for key in ('models_group_audio', 'models_group_review', 'models_group_translation_review'):
             self.assertIn(models_card.t(key, 'sv'), table)
 
     def test_the_page_keeps_the_table_for_old_school_in_both_versions(self):
-        for env in ({}, {'SUBSYNQ_EXPERIMENT': 'dev1'}):
+        for env in ({}, {'SUBSYNQ_PIPELINE': 'standard'}):
             with patch.dict('os.environ', env):
-                status = {'models': [dict(m, state='present') for m in (self.DEV1_MODELS if env else self.MODELS)], 'source': 'x'}
+                status = {'models': [dict(m, state='present') for m in (self.PIPELINE_MODELS if env else self.MODELS)], 'source': 'x'}
                 html = models_card.render_models_page(status, 'tok')
             self.assertIn("class='models-table'", html)
             self.assertIn("class='model-groups'", html)

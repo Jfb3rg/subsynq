@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import copy
 import sys
 import unittest
@@ -56,6 +57,7 @@ class NumeralScaleTests(unittest.TestCase):
         self.assertEqual(model.call_args.args[2], [other])
         self.assertEqual([r['stage'] for r in records], ['exact_scale', 'repair_reverted'])
 
+    @classic_pipeline
     def test_clean_model_verdict_cannot_waive_a_wrong_scale_even_on_fragment(self):
         import worker
         item = row('500 கோடி,', '500 miljarder.')

@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -90,6 +91,7 @@ class TranslationPatchTests(unittest.TestCase):
         self.assertIn('rejected_patch', json.loads(model.call_args.args[0]['prompt']))
         self.assertIn('ljuset', self.rows[0]['sv'])
 
+    @classic_pipeline
     def test_patch_is_not_approval_and_new_full_review_can_refuse_it(self):
         def audit(rows, **options):
             options['audit'].append({'flags': self.flags})

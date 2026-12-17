@@ -1,4 +1,5 @@
 """Wrong-script tight reads require bounded free context, not a forced language/text."""
+from pipeline_profiles import classic_pipeline
 import copy
 import json
 import sys
@@ -156,6 +157,7 @@ class ForeignContextTests(unittest.TestCase):
                 self.assertEqual(worker.reread_foreign_context(job,Path('/fake.mp4'),sample['rows'],[sample['record']]),{})
             model.assert_not_called()
 
+    @classic_pipeline
     def test_worker_applies_measured_times_only_to_the_target_and_preserves_all_evidence(self):
         sample=fixture();before=copy.deepcopy(sample['rows']);plan=foreign_context_plan(sample['rows'],sample['record'],'en')
         readings=evaluated(sample,plan);result=foreign_context_replacement(sample['record']['current'],plan,readings)

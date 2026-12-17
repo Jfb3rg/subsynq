@@ -101,7 +101,7 @@ class RepairComparisonTests(unittest.TestCase):
         seen={}
         def spy(b,a,ids,**kw):
             seen.update(kw);return b
-        with patch.object(worker,'DEV1_EXPERIMENT',True),patch('repair_comparison.select_repairs',side_effect=spy):
+        with patch.object(worker,'STANDARD_PIPELINE',True),patch('repair_comparison.select_repairs',side_effect=spy):
             worker.compare_repair_proposal({'id':1},before,proposed,{1,2},refused={1,2})
         self.assertEqual(seen['refused'],{1})
 
@@ -183,7 +183,7 @@ class RepairComparisonTests(unittest.TestCase):
 
     def test_worker_uses_same_reviewer_and_keeps_the_model_loaded_on_cpu(self):
         before=[row(1)];after=[{**before[0],'sv':'Ny text.'}]
-        with patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'REVIEW_MODEL_NAME','reviewer'),\
+        with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'REVIEW_MODEL_NAME','reviewer'),\
              patch.object(worker,'shown_model_name',return_value='reviewer'),\
              patch.object(worker,'repair_flagged_translation',return_value=after),\
              patch.object(worker,'check_cancelled'),patch.object(worker,'MODEL_JOB') as state,\
@@ -199,15 +199,15 @@ class RepairComparisonTests(unittest.TestCase):
 
     def test_unresolved_source_is_not_given_a_comparison_approval(self):
         before=[{**row(1),'source_unclear':True}];after=[{**before[0],'sv':'Ny text.'}];records=[]
-        with patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'call_ollama') as model:
+        with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'call_ollama') as model:
             result=worker.compare_repair_proposal({},before,after,{1},record=records.append)
         model.assert_not_called();self.assertEqual(result,after)
         self.assertTrue(result[0]['source_unclear']);self.assertFalse(records[0]['approves_subtitle'])
         self.assertEqual(records[0]['status'],'source_unclear')
 
-    def test_ordinary_dev_does_not_run_the_comparison(self):
+    def test_ordinary_pipeline_does_not_run_the_comparison(self):
         before=[row(1)];after=[{**before[0],'sv':'Ny text.'}]
-        with patch.object(worker,'DEV1_EXPERIMENT',False),patch.object(worker,'call_ollama') as model:
+        with patch.object(worker,'STANDARD_PIPELINE',False),patch.object(worker,'call_ollama') as model:
             self.assertEqual(worker.compare_repair_proposal({},before,after,{1}),after)
         model.assert_not_called()
 
@@ -221,7 +221,7 @@ class RepairComparisonTests(unittest.TestCase):
                  'reason':'A real target defect remains.'}
             audit.append({'ids':[0],'bad_ids':[0],'flags':[bad]});history.append(1)
         with tempfile.TemporaryDirectory() as folder,patch.object(worker,'QUALITY_REPORTS',Path(folder)),\
-             patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'DEV1_LIGHT_REVIEW',False),patch.object(worker,'check_cancelled'),\
+             patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'LIGHT_REVIEW',False),patch.object(worker,'check_cancelled'),\
              patch.object(worker,'release_language_model_before_asr'),\
              patch.object(worker,'shown_model_name',side_effect=lambda name:name),\
              patch.object(worker,'assess_translation_quality',side_effect=assess),\

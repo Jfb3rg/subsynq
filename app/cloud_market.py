@@ -107,7 +107,7 @@ def cloud_auto_models(vram_gb):
 def review_model_label(vram_gb):
     """Short text for the offer list: which reviewer the card gets under "auto"."""
     models = cloud_auto_models(vram_gb)
-    who = 'översättare och granskare' if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1' else 'granskare'
+    who = 'översättare och granskare' if os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard' else 'granskare'
     return f'{who} {models[1].split(":")[1].upper()}' if models else ''
 
 

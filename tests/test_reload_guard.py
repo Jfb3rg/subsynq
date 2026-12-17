@@ -10,7 +10,7 @@ PAGE = Path(server.__file__).with_name("index.html").read_text(encoding="utf-8")
 
 
 class ReloadGuardTests(unittest.TestCase):
-    """Real log, dev 2026-10-14: after a scan the page reloaded itself about every 3.7 s for 80 s. Every
+    """Real log, pipeline 2026-10-14: after a scan the page reloaded itself about every 3.7 s for 80 s. Every
     automatic reload now passes autoReload, which pauses a tab that reloads too often (checked in node)."""
 
     def test_only_the_guard_and_its_button_call_location_reload(self):
@@ -34,7 +34,7 @@ class ReloadGuardTests(unittest.TestCase):
         self.assertIn("sessionStorage.removeItem(reloadPauseKey)", PAGE)
 
     def test_a_tap_on_a_link_or_a_submit_blocks_automatic_reloads(self):
-        """Real log, dev 2026-10-14: the user tapped "Kö" while a job ran; the page's own reload replaced the tap."""
+        """Real log, pipeline 2026-10-14: the user tapped "Kö" while a job ran; the page's own reload replaced the tap."""
         guard = PAGE[PAGE.index("// <reload-guard>"):PAGE.index("// </reload-guard>")]
         self.assertIn("document.addEventListener('pointerdown'", guard)
         self.assertIn("noteNavigation(3000)", guard)

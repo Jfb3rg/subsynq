@@ -8,7 +8,7 @@ for _path in ('/app', '/ai', str(_ROOT / 'app'), str(_ROOT / 'ai')):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-import dev_swedish
+import swedish_grammar
 from speech_timing import checked_layout, pad_reading_time, redivide, redivide_with_reasons
 
 
@@ -17,53 +17,53 @@ class SwedishDeterminerTests(unittest.TestCase):
         return [{'id': index, 'sv': text} for index, text in enumerate(texts)]
 
     def test_lexicon_is_versioned(self):
-        self.assertEqual(dev_swedish.LEXICON_VERSION, 'sv-noun-0.8.545.1')
-        self.assertEqual(len(dev_swedish.LEXICON_SHA256), 64)
+        self.assertEqual(swedish_grammar.LEXICON_VERSION, 'sv-noun-0.8.545.1')
+        self.assertEqual(len(swedish_grammar.LEXICON_SHA256), 64)
 
     def test_en_troll_and_den_trollet(self):
         rows = self.rows('Jag såg en troll i skogen.', 'Den trollet var stort.', 'Hej hopp.')
-        self.assertEqual(dev_swedish.proposals(rows), {0: 'Jag såg ett troll i skogen.', 1: 'Det trollet var stort.'})
+        self.assertEqual(swedish_grammar.proposals(rows), {0: 'Jag såg ett troll i skogen.', 1: 'Det trollet var stort.'})
 
     def test_correct_text_and_greeting_unchanged(self):
         rows = self.rows('Hej hopp.', 'Jag såg ett troll.', 'Det trollet sov.', 'Är du där?', 'Min bok.')
-        self.assertEqual(dev_swedish.proposals(rows), {})
+        self.assertEqual(swedish_grammar.proposals(rows), {})
 
     def test_possessive(self):
-        self.assertEqual(dev_swedish.proposals(self.rows('Det här är mitt bok.')), {0: 'Det här är min bok.'})
+        self.assertEqual(swedish_grammar.proposals(self.rows('Det här är mitt bok.')), {0: 'Det här är min bok.'})
 
     def test_numerus_ambiguity_abstains(self):
-        self.assertEqual(dev_swedish.proposals(self.rows('Det är min troll.')), {})
+        self.assertEqual(swedish_grammar.proposals(self.rows('Det är min troll.')), {})
 
     def test_pronoun_reading_abstains(self):
-        self.assertEqual(dev_swedish.proposals(self.rows('Ge den trollet mat.')), {})
-        self.assertEqual(dev_swedish.proposals(self.rows('Det boken säger stämmer.')), {})
+        self.assertEqual(swedish_grammar.proposals(self.rows('Ge den trollet mat.')), {})
+        self.assertEqual(swedish_grammar.proposals(self.rows('Det boken säger stämmer.')), {})
 
     def test_names_quotes_unknown_adjectives_and_multiple_abstain(self):
         rows = self.rows('Jag såg en Troll.', 'Han sa "en troll".', 'Jag såg en glimz.', 'Jag såg en stort troll.',
                          'En troll och ett bok.', 'Jag har 2 troll.')
-        self.assertEqual(dev_swedish.proposals(rows), {})
+        self.assertEqual(swedish_grammar.proposals(rows), {})
 
     def test_protected_rows_and_other_keys(self):
         rows = [{'id': 0, 'sv': 'Jag såg en troll.', 'protected': True}, {'id': 1, 'sv': None}, {'id': 2}]
-        self.assertEqual(dev_swedish.proposals(rows), {})
-        self.assertEqual(dev_swedish.proposals([{'id': 0, 'nb': 'en troll'}], target_key='nb'), {0: 'ett troll'})
+        self.assertEqual(swedish_grammar.proposals(rows), {})
+        self.assertEqual(swedish_grammar.proposals([{'id': 0, 'nb': 'en troll'}], target_key='nb'), {0: 'ett troll'})
 
     def test_case_and_spacing_preserved(self):
-        self.assertEqual(dev_swedish.proposals(self.rows('En  troll\nkom.')), {0: 'Ett  troll\nkom.'})
+        self.assertEqual(swedish_grammar.proposals(self.rows('En  troll\nkom.')), {0: 'Ett  troll\nkom.'})
 
     def test_safe(self):
-        self.assertTrue(dev_swedish.safe('Jag såg en troll.', 'Jag såg ett troll.'))
-        self.assertFalse(dev_swedish.safe('Jag såg en troll.', 'Jag såg ett troll!'))
-        self.assertFalse(dev_swedish.safe('Jag såg en troll.', 'Vi såg ett troll.'))
-        self.assertFalse(dev_swedish.safe('Jag såg en troll.', 'Jag såg trollet.'))
-        self.assertFalse(dev_swedish.safe('Jag såg ett troll.', 'Jag såg en troll.'))
-        self.assertFalse(dev_swedish.safe('Hej hopp.', 'Hej hopp.'))
-        self.assertFalse(dev_swedish.safe(None, 'x'))
+        self.assertTrue(swedish_grammar.safe('Jag såg en troll.', 'Jag såg ett troll.'))
+        self.assertFalse(swedish_grammar.safe('Jag såg en troll.', 'Jag såg ett troll!'))
+        self.assertFalse(swedish_grammar.safe('Jag såg en troll.', 'Vi såg ett troll.'))
+        self.assertFalse(swedish_grammar.safe('Jag såg en troll.', 'Jag såg trollet.'))
+        self.assertFalse(swedish_grammar.safe('Jag såg ett troll.', 'Jag såg en troll.'))
+        self.assertFalse(swedish_grammar.safe('Hej hopp.', 'Hej hopp.'))
+        self.assertFalse(swedish_grammar.safe(None, 'x'))
 
     def test_input_not_mutated(self):
         rows = self.rows('Jag såg en troll.')
         snapshot = copy.deepcopy(rows)
-        dev_swedish.proposals(rows)
+        swedish_grammar.proposals(rows)
         self.assertEqual(rows, snapshot)
 
 

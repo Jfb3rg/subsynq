@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import copy
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -137,7 +138,7 @@ class WorkerLanguageMapTests(unittest.TestCase):
         reader.transcribe.return_value=(iter(segments),SimpleNamespace(duration=38.,language='en',language_probability=.99))
         return source,models,reader
 
-    def test_dev_pause_map_survives_whole_track_scan_and_cache(self):
+    def test_pipeline_pause_map_survives_whole_track_scan_and_cache(self):
         with tempfile.TemporaryDirectory() as folder:
             source, models, reader = self.setup_reader(folder)
             job = {'id': -991}
@@ -149,7 +150,7 @@ class WorkerLanguageMapTests(unittest.TestCase):
                 self.assertEqual(saved['status'], 'awaiting_vad')
                 self.assertEqual(saved['languages'], ['en', 'fr'])
                 return [{'start': 2., 'end': 8.}]
-            with patch.object(worker, 'DEV1_EXPERIMENT', True), patch.object(worker, 'routing_speech_spans', side_effect=measure) as vad:
+            with patch.object(worker, 'STANDARD_PIPELINE', True), patch.object(worker, 'routing_speech_spans', side_effect=measure) as vad:
                 result, _ = self.run_map(source, folder, job, models)
                 cached, _ = self.run_map(source, folder, job, models)
             self.assertEqual(cached, result)
@@ -158,6 +159,7 @@ class WorkerLanguageMapTests(unittest.TestCase):
             self.assertEqual(result['pause_map']['audio_sha256'], result['audio_sha256'])
             self.assertFalse(reader.transcribe.call_args.kwargs['vad_filter'])
 
+    @classic_pipeline
     def test_entire_selected_track_is_extracted_once_and_transcribed_once_before_complete(self):
         with tempfile.TemporaryDirectory() as folder:
             source,models,reader=self.setup_reader(folder);job={'id':-991,'audio_choice':{'index':2},'audio_stream':2}
@@ -181,6 +183,7 @@ class WorkerLanguageMapTests(unittest.TestCase):
             self.assertEqual(result['native_duration_seconds'],38.)
             self.assertEqual(json.loads((Path(folder)/'reports/job--991.json').read_text())['status'],'complete')
 
+    @classic_pipeline
     def test_old_clipped_map_is_invalidated_even_with_same_media_fingerprint(self):
         with tempfile.TemporaryDirectory() as folder:
             source,models,reader=self.setup_reader(folder);job={'id':-992,'audio_choice':{'index':1}}
@@ -191,6 +194,7 @@ class WorkerLanguageMapTests(unittest.TestCase):
             self.run_map(source,folder,job,models)
             self.assertEqual(reader.transcribe.call_count,2)
 
+    @classic_pipeline
     def test_previous_prompt_profile_is_not_reused_for_the_same_complete_audio(self):
         with tempfile.TemporaryDirectory() as folder:
             source,models,reader=self.setup_reader(folder);job={'id':-990}
@@ -203,6 +207,7 @@ class WorkerLanguageMapTests(unittest.TestCase):
             self.assertEqual(reader.transcribe.call_count,2)
             self.assertTrue(again['condition_on_previous_text'])
 
+    @classic_pipeline
     def test_failure_after_partial_native_output_remains_incomplete_and_saves_evidence(self):
         with tempfile.TemporaryDirectory() as folder:
             source,models,reader=self.setup_reader(folder);job={'id':-993}
@@ -223,6 +228,7 @@ class WorkerLanguageMapTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'hela det valda ljudspårets längd'):
                 self.run_map(source,folder,{'id':-994},models)
 
+    @classic_pipeline
     def test_selected_pcm_not_longer_container_defines_entire_track_duration(self):
         for container_seconds in (129.173, 150.):
             with self.subTest(container=container_seconds), tempfile.TemporaryDirectory() as folder:
@@ -276,9 +282,9 @@ class WorkerLanguageMapTests(unittest.TestCase):
             with patch.object(worker.subprocess,'run',side_effect=self.write_pcm),patch.object(worker,'update_job'), \
                     patch.object(worker,'check_cancelled'),patch.object(worker,'select_audio_track'), \
                     patch.object(worker,'release_cloud_gpu_memory'),patch.object(worker,'save_asr_trace'), \
-                    patch('dev1_timing.align_result',side_effect=lambda *args:args[-1]), \
+                    patch('reader_timing.align_result',side_effect=lambda *args:args[-1]), \
                     patch.object(worker,'read_language_region',side_effect=specialist), \
-                    patch('dev1_inventory.route',side_effect=routing), \
+                    patch('speech_inventory.route',side_effect=routing), \
                     patch.object(full_track_whisper,'capture_segment_languages',return_value=nullcontext()), \
                     patch.object(worker,'Path',wraps=Path) as paths:
                 paths.side_effect=lambda p:Path(folder)/'reports' if p=='/config/language-maps' else Path(p)
@@ -287,8 +293,9 @@ class WorkerLanguageMapTests(unittest.TestCase):
             self.assertEqual([r['source'] for r in rows],['Hello.','Bonjour.'])
             reader.transcribe.assert_called_once()
 
+    @classic_pipeline
     def test_cloud_execution_sends_the_whole_track_only_to_remote_whisper(self):
-        with patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'DEV1_LANGUAGE_READERS',True), \
+        with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'LANGUAGE_READERS',True), \
                 patch.object(worker,'gpu_health') as probe:
             self.assertEqual(worker.select_job_hardware({},'cloud-vast'),(None,False))
             self.assertEqual(worker.select_job_hardware({},'cpu'),(None,False))

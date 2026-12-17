@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import subprocess
 import sys
 import unittest
@@ -83,6 +84,7 @@ class SelectAudioTrackTests(unittest.TestCase):
             choice = worker.select_audio_track(job, Path('film.mkv'), Mock(), 60.0, '/tmp')
         return choice, listened
 
+    @classic_pipeline
     def test_sample_gamma_picks_the_english_original_over_the_german_dub(self):
         job = {'id': 48}
         choice, listened = self.select([track(0), track(1)], job, {0: 'de', 1: 'en'})
@@ -92,6 +94,7 @@ class SelectAudioTrackTests(unittest.TestCase):
         self.assertEqual(listened, [0, 1])
         self.assertIn('readings', job['audio_choice'])
 
+    @classic_pipeline
     def test_swedish_audio_is_chosen_over_english(self):
         job = {'id': 7}
         choice, listened = self.select([track(0, 'eng'), track(1, 'swe')], job, {0: 'en', 1: 'sv'})
@@ -116,6 +119,7 @@ class SelectAudioTrackTests(unittest.TestCase):
             self.assertIsNone(worker.select_audio_track(job, Path('film.mkv'), Mock(), 60.0, '/tmp'))
         self.assertEqual(worker.audio_map(job), '0:a:0')
 
+    @classic_pipeline
     def test_a_job_chooses_only_once(self):
         job = {'id': 48}
         first, _ = self.select([track(0), track(1)], job, {0: 'de', 1: 'en'})

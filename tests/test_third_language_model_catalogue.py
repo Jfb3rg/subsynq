@@ -15,7 +15,7 @@ class ModelsPageTests(TestCase):
 
     def test_it_sits_in_the_audio_analysis_group_next_to_the_other_language_check(self):
         qwen = {'id': 'qwen3-asr', 'kind': 'hf', 'name': 'Qwen/Qwen3-ASR-1.7B', 'label': 'Qwen3-ASR', 'size_gb': 4.4, 'state': 'present'}
-        with patch.dict('os.environ', {'SUBSYNQ_EXPERIMENT': 'dev1'}):
+        with patch.dict('os.environ', {'SUBSYNQ_PIPELINE': 'standard'}):
             html = models_card.render_model_groups([qwen, self.MODEL], 'sv')
         audio = i18n.t('models_group_audio', 'sv')
         self.assertIn(f'<h3>{audio}</h3>', html)
@@ -26,20 +26,20 @@ class ModelsPageTests(TestCase):
     def test_it_has_a_function_text_in_both_languages(self):
         for lang in ('sv', 'en'):
             self.assertIn('språk' if lang == 'sv' else 'language', i18n.t('models_function_third_language_check', lang).lower())
-        with patch.dict('os.environ', {'SUBSYNQ_EXPERIMENT': 'dev1'}):
-            self.assertEqual(models_card._dev1_function(self.MODEL)[:2], (0, 3))
+        with patch.dict('os.environ', {'SUBSYNQ_PIPELINE': 'standard'}):
+            self.assertEqual(models_card._standard_function(self.MODEL)[:2], (0, 3))
 
 
 class ProvisioningTests(TestCase):
-    def test_the_dev1_preparation_adds_the_model_with_its_five_pinned_files_once(self):
+    def test_the_standard_preparation_adds_the_model_with_its_five_pinned_files_once(self):
         found = None
-        for candidate in (Path('/tools/prepare_dev1.py'), Path('/app/tools/prepare_dev1.py'), Path(__file__).resolve().parents[1]/'tools'/'prepare_dev1.py'):
+        for candidate in (Path('/tools/prepare_catalogue.py'), Path('/app/tools/prepare_catalogue.py'), Path(__file__).resolve().parents[1]/'tools'/'prepare_catalogue.py'):
             if candidate.is_file():
                 found = candidate
         if found is None:
             self.skipTest('tools/ is not mounted in this test environment')
         import importlib.util
-        spec = importlib.util.spec_from_file_location('prepare_dev1', found)
+        spec = importlib.util.spec_from_file_location('prepare_catalogue', found)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         with tempfile.TemporaryDirectory() as folder:
@@ -48,7 +48,7 @@ class ProvisioningTests(TestCase):
             (root/'app'/'models.json').write_text((found.parents[1]/'app'/'models.json').read_text())
             module.prepare(root)
             module.prepare(root)
-            models = json.loads((root/'data'/'dev1'/'config'/'models.json').read_text())['models']
+            models = json.loads((root/'data'/'standard'/'config'/'models.json').read_text())['models']
         ours = [m for m in models if m['id'] == 'voxlingua107-lid']
         self.assertEqual(len(ours), 1)
         self.assertEqual((ours[0]['kind'], ours[0]['name'], ours[0]['used_by']), ('hf-files', 'speechbrain/lang-id-voxlingua107-ecapa', 'qwen-asr'))

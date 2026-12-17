@@ -10,12 +10,12 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app', '/ai']
-import dev1_generalist
-import dev1_readers
-import dev1_timing
+import generalist_reader
+import language_readers
+import reader_timing
 import language_regions
 import worker
-from dev1_readers import GENERALIST, READERS, timed_rows
+from language_readers import GENERALIST, READERS, timed_rows
 
 
 def unit(start, end, status='candidate', language='en', **extra):
@@ -114,13 +114,13 @@ class GeneralistRowTests(TestCase):
 
     def test_the_generalist_is_never_a_specialist(self):
         self.assertNotIn(GENERALIST['id'], [reader['id'] for reader in READERS.values()])
-        self.assertIsNone(dev1_readers.reader_for('en', GENERALIST['id']))
+        self.assertIsNone(language_readers.reader_for('en', GENERALIST['id']))
         for reader in READERS.values():
             self.assertNotIn(reader['name'], ('large-v3', 'large-v2'))
 
     def test_the_timing_step_leaves_a_generalist_reading_alone(self):
         reading = dict(self.READING)
-        self.assertIs(dev1_timing.align_result(Mock(), {}, Mock(), 'cpu', {**self.REGION, 'language': 'fr'}, Path('x.wav'), reading), reading)
+        self.assertIs(reader_timing.align_result(Mock(), {}, Mock(), 'cpu', {**self.REGION, 'language': 'fr'}, Path('x.wav'), reading), reading)
 
 
 def word(text, start, end):
@@ -154,9 +154,9 @@ class ReadTests(TestCase):
             audio = Path(folder) / 'whole.wav'
             wav(audio, total)
             region = {'start': start, 'end': end, 'language': language, 'reader': dict(GENERALIST)}
-            with patch.object(worker, 'require_active_model'), patch.object(dev1_generalist, 'capture_segment_languages', side_effect=lambda m: nullcontext()), \
-                    patch.object(dev1_generalist, 'CONTEXT_SECONDS', dev1_generalist.CONTEXT_SECONDS if context is None else context):
-                result = dev1_generalist.read(worker, {'id': -1}, Path('media.mkv'), models, device, region, Path(folder) / 'clip.wav', audio)
+            with patch.object(worker, 'require_active_model'), patch.object(generalist_reader, 'capture_segment_languages', side_effect=lambda m: nullcontext()), \
+                    patch.object(generalist_reader, 'CONTEXT_SECONDS', generalist_reader.CONTEXT_SECONDS if context is None else context):
+                result = generalist_reader.read(worker, {'id': -1}, Path('media.mkv'), models, device, region, Path(folder) / 'clip.wav', audio)
             return result, model, models
 
     SEGMENTS = [segment([word('Before', 3.5, 3.9), word('Hey,', 4.2, 4.5), word('Guillaume.', 4.5, 5.2)]),
@@ -180,7 +180,7 @@ class ReadTests(TestCase):
         self.assertAlmostEqual(model.window_seconds, 18.0, places=2)
 
     def test_the_context_is_eight_seconds(self):
-        self.assertEqual(dev1_generalist.CONTEXT_SECONDS, 8.)
+        self.assertEqual(generalist_reader.CONTEXT_SECONDS, 8.)
 
     def test_the_window_stops_at_the_ends_of_the_file(self):
         _, model, _ = self.read([segment([word('Hi.', .3, .6)])], start=1., end=2., total=3.)
@@ -218,8 +218,8 @@ class ReadTests(TestCase):
                 audio = Path(folder) / 'whole.wav'
                 wav(audio, 30.)
                 region = {'start': 10., 'end': 12., 'language': 'en', 'reader': dict(GENERALIST), **({'allowed_languages': allowed} if allowed else {})}
-                with patch.object(worker, 'require_active_model'), patch.object(dev1_generalist, 'capture_segment_languages', side_effect=lambda m: nullcontext()), patch.object(dev1_generalist, 'CONTEXT_SECONDS', 4.):
-                    return dev1_generalist.read(worker, {'id': -1}, Path('m'), models, 'cpu', region, Path(folder) / 'c.wav', audio)['items']
+                with patch.object(worker, 'require_active_model'), patch.object(generalist_reader, 'capture_segment_languages', side_effect=lambda m: nullcontext()), patch.object(generalist_reader, 'CONTEXT_SECONDS', 4.):
+                    return generalist_reader.read(worker, {'id': -1}, Path('m'), models, 'cpu', region, Path(folder) / 'c.wav', audio)['items']
         self.assertEqual(read(.5, ['en', 'fr']), [])
         self.assertEqual(read(None, ['en', 'fr']), [])
         self.assertEqual(len(read(.9, ['en', 'fr'])), 2)
@@ -250,7 +250,7 @@ class ReadTests(TestCase):
             audio = Path(folder) / 'whole.wav'
             wav(audio, 30.)
             with patch.object(worker, 'require_active_model'), self.assertRaises(worker.JobCancelled):
-                dev1_generalist.read(worker, {'id': -1}, Path('m'), models, 'cpu', {'start': 10., 'end': 12., 'language': 'en', 'reader': dict(GENERALIST)}, Path(folder) / 'c.wav', audio)
+                generalist_reader.read(worker, {'id': -1}, Path('m'), models, 'cpu', {'start': 10., 'end': 12., 'language': 'en', 'reader': dict(GENERALIST)}, Path(folder) / 'c.wav', audio)
 
 
 class WorkerTests(TestCase):
@@ -259,8 +259,8 @@ class WorkerTests(TestCase):
             audio = Path(folder) / 'whole.wav'
             wav(audio, 30.)
             region = {'start': 10., 'end': 12., 'language': 'en', 'reader': dict(GENERALIST), 'generalist': True}
-            with patch.object(worker, 'require_dev1_device'), patch.object(worker, 'require_active_model'), \
-                    patch.object(dev1_generalist, 'read', return_value={'text': '', 'items': []}) as read:
+            with patch.object(worker, 'require_standard_device'), patch.object(worker, 'require_active_model'), \
+                    patch.object(generalist_reader, 'read', return_value={'text': '', 'items': []}) as read:
                 result = worker.read_language_region({}, Path('media'), Mock(), 'cpu', region, Path(folder) / 'clip.wav', pcm_source=audio)
             self.assertEqual(result, {'text': '', 'items': []})
             self.assertEqual(read.call_args.args[6], Path(folder) / 'clip.wav')

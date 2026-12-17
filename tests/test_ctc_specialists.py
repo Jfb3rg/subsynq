@@ -14,9 +14,9 @@ from unittest.mock import Mock,patch
 from urllib.parse import urlencode
 import aligned_source
 import ctc_specialists
-import dev1_inventory
-import dev1_readers
-import dev1_timing
+import speech_inventory
+import language_readers
+import reader_timing
 import jobs
 import language_inventory
 import models_card
@@ -72,21 +72,21 @@ class CTCSpecialistTests(TestCase):
         self.assertEqual(' '.join(i['text'] for i in aligned_source.source_items(text,items,include_marks=True)),text)
         with self.assertRaises(ValueError):aligned_source.source_items(text,[{**items[0],'text':'கி'},items[1]],include_marks=True)
     def test_tamil_pipeline_calls_its_ctc_aligner_and_never_qwen_forced_aligner(self):
-        job={'id':-1201};models=Mock();text='கா கி';region={'start':0.,'end':2.,'language':'ta','reader':dev1_readers.READERS['ta']}
+        job={'id':-1201};models=Mock();text='கா கி';region={'start':0.,'end':2.,'language':'ta','reader':language_readers.READERS['ta']}
         result={'items':[{'text':'கா','start':.1,'end':.4},{'text':'கி','start':.5,'end':.9}]}
         def qwen(method,clip,source,device):
             self.assertIs(method,worker.ctc_align_tamil);self.assertEqual(source,text);return result
         models.qwen.side_effect=qwen
         with patch.object(worker,'update_job'),patch.object(worker,'check_cancelled'),patch.object(worker,'release_cloud_gpu_memory'):
-            timed=dev1_timing.align_result(worker,job,models,'cpu',region,Path('original'),{'text':text,'items':[]})
+            timed=reader_timing.align_result(worker,job,models,'cpu',region,Path('original'),{'text':text,'items':[]})
         self.assertEqual(timed['text'],text);self.assertEqual(timed['alignment'],'vakyansh-ctc')
-        self.assertEqual(dev1_readers.timed_rows(timed,region)[0]['source'],text)
+        self.assertEqual(language_readers.timed_rows(timed,region)[0]['source'],text)
     def test_spanish_specialists_are_both_selected_automatically_after_complete_inventory(self):
         inventory={'status':'complete','method':language_inventory.METHOD,'generator_exhausted':True,
                    'transcribe_calls':1,'languages':['es'],'duration_seconds':10.,'audio_sha256':'0'*64}
         self.assertEqual([r['id'] for r in language_inventory.readers(inventory)],['whisper-spanish','ctc-spanish-mx'])
-        self.assertEqual(dev1_readers.reader_for('es','ctc-spanish-mx')['id'],'ctc-spanish-mx')
-        self.assertIsNone(dev1_readers.reader_for('es','unknown'))
+        self.assertEqual(language_readers.reader_for('es','ctc-spanish-mx')['id'],'ctc-spanish-mx')
+        self.assertIsNone(language_readers.reader_for('es','unknown'))
         with self.assertRaises(ValueError):language_inventory.readers({**inventory,'generator_exhausted':False})
         self.assertEqual([r['id'] for r in language_inventory.readers({**inventory,'languages':['en']})],['parakeet-en-v2'])
     def test_both_spanish_readers_get_original_on_every_device_and_ignore_legacy_preference(self):
@@ -101,10 +101,10 @@ class CTCSpecialistTests(TestCase):
                     seen.append((region['reader']['id'],actual));self.assertEqual((region['start'],region['end']),(0.,10.))
                     return {'text':'hola','items':[{'text':'hola','start':1.,'end':2.}]}
                 regions=[fixture_region('es',0.,10.),fixture_region('es',0.,10.,'ctc-spanish-mx',alternative_only=True)]
-                with tempfile.TemporaryDirectory() as folder,patch.object(dev1_inventory,'route',return_value=(regions,Path('pcm'))),patch.object(worker,'read_language_region',side_effect=read), \
+                with tempfile.TemporaryDirectory() as folder,patch.object(speech_inventory,'route',return_value=(regions,Path('pcm'))),patch.object(worker,'read_language_region',side_effect=read), \
                         patch.object(worker,'check_cancelled'),patch.object(worker,'update_job'),patch.object(worker,'save_asr_trace'), \
-                        patch.object(worker,'release_cloud_gpu_memory'),patch.object(dev1_timing,'align_result',side_effect=lambda *args:args[-1]):
-                    rows=dev1_inventory.read_inventory(worker,job,Path('original'),models,device,inventory,folder)
+                        patch.object(worker,'release_cloud_gpu_memory'),patch.object(reader_timing,'align_result',side_effect=lambda *args:args[-1]):
+                    rows=speech_inventory.read_inventory(worker,job,Path('original'),models,device,inventory,folder)
                 self.assertEqual(seen,[('whisper-spanish',device),('ctc-spanish-mx',device)])
                 self.assertEqual(rows[0]['source_reader'],'whisper-spanish');self.assertNotIn('alternatives',rows[0])
                 self.assertEqual(len(job['language_reader_plan']['spanish_alternative_rows']),1)
@@ -122,10 +122,10 @@ class CTCSpecialistTests(TestCase):
             text='Hello' if region['language']=='en' else 'hola';a=1. if text=='Hello' else 2.
             return {'text':text,'items':[{'text':text,'start':a,'end':a+1}]}
         regions=[fixture_region('en',0.,3.),fixture_region('es',3.,10.),fixture_region('es',3.,10.,'ctc-spanish-mx',alternative_only=True)]
-        with tempfile.TemporaryDirectory() as folder,patch.object(dev1_inventory,'route',return_value=(regions,Path('pcm'))),patch.object(worker,'read_language_region',side_effect=read), \
+        with tempfile.TemporaryDirectory() as folder,patch.object(speech_inventory,'route',return_value=(regions,Path('pcm'))),patch.object(worker,'read_language_region',side_effect=read), \
                 patch.object(worker,'check_cancelled'),patch.object(worker,'update_job'),patch.object(worker,'save_asr_trace'), \
-                patch.object(worker,'release_cloud_gpu_memory'),patch.object(dev1_timing,'align_result',side_effect=lambda *args:args[-1]):
-            rows=dev1_inventory.read_inventory(worker,job,Path('original'),models,'cpu',inventory,folder)
+                patch.object(worker,'release_cloud_gpu_memory'),patch.object(reader_timing,'align_result',side_effect=lambda *args:args[-1]):
+            rows=speech_inventory.read_inventory(worker,job,Path('original'),models,'cpu',inventory,folder)
         self.assertEqual(seen,['parakeet-en-v2','whisper-spanish','ctc-spanish-mx'])
         self.assertEqual([r['source'] for r in rows],['Hello','hola'])
         self.assertEqual([r['source_reader'] for r in rows],['parakeet-en-v2','whisper-spanish'])
@@ -138,23 +138,23 @@ class CTCSpecialistTests(TestCase):
             clip.write_bytes(b'original PCM')
             return {'text':'','items':[]} if region['reader']['id']=='whisper-spanish' else {'text':'hola','items':[{'text':'hola','start':1.,'end':2.}]}
         regions=[fixture_region('es',0.,10.),fixture_region('es',0.,10.,'ctc-spanish-mx',alternative_only=True)]
-        with tempfile.TemporaryDirectory() as folder,patch.object(dev1_inventory,'route',return_value=(regions,Path('pcm'))),patch.object(worker,'read_language_region',side_effect=read), \
+        with tempfile.TemporaryDirectory() as folder,patch.object(speech_inventory,'route',return_value=(regions,Path('pcm'))),patch.object(worker,'read_language_region',side_effect=read), \
                 patch.object(worker,'check_cancelled'),patch.object(worker,'update_job'),patch.object(worker,'save_asr_trace'), \
-                patch.object(worker,'release_cloud_gpu_memory'),patch.object(dev1_timing,'align_result',side_effect=lambda *args:args[-1]):
-            rows=dev1_inventory.read_inventory(worker,job,Path('original'),Mock(),'cpu',inventory,folder)
+                patch.object(worker,'release_cloud_gpu_memory'),patch.object(reader_timing,'align_result',side_effect=lambda *args:args[-1]):
+            rows=speech_inventory.read_inventory(worker,job,Path('original'),Mock(),'cpu',inventory,folder)
         self.assertEqual(rows[0]['source'],'hola');self.assertEqual(rows[0]['source_reader'],'ctc-spanish-mx')
         self.assertEqual(rows[0]['asr_source_sha256'],hashlib.sha256(b'hola').hexdigest())
 
     def test_mexican_language_evidence_requires_current_source_hash_and_actual_reader_id(self):
         source='hola';row={'id':0,'source':source,'source_language':'es','source_reader':'ctc-spanish-mx',
                              'asr_source_sha256':hashlib.sha256(source.encode()).hexdigest()}
-        with patch.object(worker,'DEV1_EXPERIMENT',True):
+        with patch.object(worker,'STANDARD_PIPELINE',True):
             self.assertEqual(worker.source_audit_language_context({},[row])['verified_local_languages'],{'0':'es'})
             self.assertIsNone(worker.source_audit_language_context({},[{**row,'source_reader':None}]))
             self.assertIsNone(worker.source_audit_language_context({},[{**row,'source':'changed'}]))
 
     def test_changed_tamil_vowel_is_not_an_agreeing_specialist_reread(self):
-        from dev1_reread import unresolved_specialist_rows
+        from specialist_reread import unresolved_specialist_rows
         row={'id':1,'source':'கா','source_language':'ta','source_reader':'qwen-tamil'}
         record={'id':1,'current':'கா','reader':'qwen-tamil','native_rows':[{'source':'கி'}],
                 'readings':[{'name':'qwen-tamil','text':'கி'}]}
@@ -163,7 +163,7 @@ class CTCSpecialistTests(TestCase):
 
 class AutomaticSpanishGUITests(TestCase):
     def test_new_jobs_have_no_dialect_preference_and_never_read_legacy_file(self):
-        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'SUBSYNQ_EXPERIMENT':'dev1'}):
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'SUBSYNQ_PIPELINE':'standard'}):
             database=Path(folder)/'subsynq.db';jobs.initialize_jobs(database)
             with sqlite3.connect(database) as db:db.execute('CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
             (Path(folder)/'reader-preferences.json').write_text('invalid legacy preference')
@@ -173,12 +173,12 @@ class AutomaticSpanishGUITests(TestCase):
                 row=db.execute('SELECT id,audio_track,execution_mode FROM subtitle_jobs').fetchone()
             self.assertEqual(row,(first,2,'auto'))
     def test_gui_has_model_and_pause_buttons_but_no_spanish_selector_even_with_legacy_status(self):
-        with patch.dict(os.environ,{'SUBSYNQ_EXPERIMENT':'dev1'}):
+        with patch.dict(os.environ,{'SUBSYNQ_PIPELINE':'standard'}):
             html=models_card.render_models_page({'models':[{'id':'ctc-spanish-mx','name':'Mexico','label':'CIEMPIESS/UNAM','state':'present'}],'spanish_variant':'mexican'},'test-token')
         self.assertNotIn('/models/spanish-reader',html);self.assertNotIn('spanish_variant',html)
         self.assertIn('CIEMPIESS/UNAM',html);self.assertIn("action='/models/pause'",html)
     def test_removed_route_cannot_save_a_hidden_dialect_preference(self):
-        with tempfile.TemporaryDirectory() as folder,patch.object(server,'CONFIG',Path(folder)),patch.object(server,'auth_settings',return_value=('','')),patch.dict(os.environ,{'SUBSYNQ_EXPERIMENT':'dev1'}):
+        with tempfile.TemporaryDirectory() as folder,patch.object(server,'CONFIG',Path(folder)),patch.object(server,'auth_settings',return_value=('','')),patch.dict(os.environ,{'SUBSYNQ_PIPELINE':'standard'}):
             httpd=ThreadingHTTPServer(('127.0.0.1',0),server.Handler);thread=threading.Thread(target=httpd.serve_forever,daemon=True);thread.start()
             try:
                 client=http.client.HTTPConnection('127.0.0.1',httpd.server_port)

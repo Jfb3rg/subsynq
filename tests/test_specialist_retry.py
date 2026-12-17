@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app', '/ai']
-from dev1_specialist_retry import proposal, review
+from specialist_retry import proposal, review
 
 
 def clips(language='no'):

@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import io
 import json
 import sys
@@ -71,12 +72,14 @@ class TruncatedAnswerTests(unittest.TestCase):
         with patch.object(worker.urllib.request, 'urlopen', return_value=body), patch.object(worker, 'log_model_timing'):
             return worker.call_ollama({'model': 'x', 'prompt': 'y'})
 
+    @classic_pipeline
     def test_an_answer_cut_off_at_the_token_limit_is_its_own_kind_of_error(self):
         with self.assertRaises(worker.OutputTruncated) as raised:
             self.ask('length')
         self.assertIsInstance(raised.exception, RuntimeError)
         self.assertIn('avslutades inte normalt', str(raised.exception))
 
+    @classic_pipeline
     def test_other_unfinished_answers_stay_plain_errors_and_a_finished_one_is_returned(self):
         with self.assertRaises(RuntimeError) as raised:
             self.ask('load')

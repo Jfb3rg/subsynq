@@ -598,10 +598,11 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
     files["/root/bootstrap.sh"] = bootstrap
     # Ship the complete tar in XZ format; Python is already required by the chain.
     # Initial extraction runs in the background so provider readiness is never blocked.
-    # File ordering affects compression only. Retain both the original order
-    # and a small-files-first order; every member's bytes/mode stay identical.
+    # File ordering affects compression only. Try the original order
+    # and both orders by size; every member's bytes/mode stay identical.
     candidates = []
-    for entries in (list(files.items()), sorted(files.items(), key=lambda item:len(item[1].encode('utf-8')))):
+    for entries in (list(files.items()), sorted(files.items(), key=lambda item:len(item[1].encode('utf-8'))),
+                    sorted(files.items(), key=lambda item: -len(item[1].encode('utf-8')))):
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w") as bundle:
             for path, source in entries:
@@ -609,7 +610,8 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
                 info = tarfile.TarInfo(name=path.rsplit('/', 1)[1])
                 info.size, info.mode, info.mtime = len(data), 0o600, 0
                 bundle.addfile(info, io.BytesIO(data))
-        raw = archive.getvalue()
+        # Keep the tar end marker, omit padding to the next 10 KiB record.
+        raw = archive.getvalue()[:bundle.offset + 1024]
         candidates.extend((lzma.compress(raw, preset=9 | lzma.PRESET_EXTREME),
                            lzma.compress(raw, filters=[{'id': lzma.FILTER_LZMA2, 'preset': 9 | lzma.PRESET_EXTREME,
                                                         'lc': 3, 'lp': 0, 'pb': 0}]),
@@ -618,9 +620,9 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
     packed = min(candidates, key=len)
     encoded = base64.b85encode(packed).decode('ascii') + '\n'
     launch = ("set -e\n"
-              "command -v python3 >/dev/null || { apt-get update;apt-get install -y --no-install-recommends python3; }\n"
-              "python3 - <<'X'\n" + BUNDLE_UNPACK + "X\n"
-              "rm -f b\nexec bash bootstrap.sh\n")
+              "type python3 || { apt-get update;apt-get install -y --no-install-recommends python3; }\n"
+              "python3 <<X\n" + BUNDLE_UNPACK + "X\n"
+              "rm b\nexec bash bootstrap.sh\n")
     parts = ["cd /root || exit\numask 077\n",
              f"cat >b <<'SUBSYNQ_BUNDLE_EOF'\n{encoded}SUBSYNQ_BUNDLE_EOF\n",
              f"nohup bash -c {shlex.quote(launch)} >bootstrap.log 2>&1 &\ndisown\n",

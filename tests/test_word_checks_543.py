@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app','/ai']
 import worker as w
-import dev1_word_check as c
+import word_check as c
 import doubtful_report as dr
 
 
@@ -59,7 +59,7 @@ class Safety(unittest.TestCase):
 
     def test_no_reread_when_disabled_or_paused(self):
         for mode,paused,enabled in [('off',False,True),('apply',True,True),('report',False,False)]:
-            worker=Mock(DEV1_EXPERIMENT=True,REREAD_ENABLED=enabled)
+            worker=Mock(STANDARD_PIPELINE=True,REREAD_ENABLED=enabled)
             worker.review_paused.return_value=paused
             with patch.object(c,'MODE',mode):
                 c.prepare(worker,{},'cpu',None,[],{},'.',100)
@@ -70,7 +70,7 @@ class Safety(unittest.TestCase):
         job=dict(id=7,language_routing=dict(audio_sha256=hashlib.sha256(b'').hexdigest(),strict_speech=[dict(start=4,end=5)]))
         plan=dict(audio_sha256=hashlib.sha256(b'').hexdigest())
         remote=bool(base)
-        worker=Mock(DEV1_EXPERIMENT=True,QWEN_ASR_URL=base+'/qwen' if remote else 'http://local/qwen',
+        worker=Mock(STANDARD_PIPELINE=True,QWEN_ASR_URL=base+'/qwen' if remote else 'http://local/qwen',
                     JobCancelled=w.JobCancelled,is_cloud_cpu=w.is_cloud_cpu,QWEN_TO_WHISPER=w.QWEN_TO_WHISPER)
         worker.cloud_base_url.return_value=base
         worker.review_paused.return_value=False
@@ -190,7 +190,7 @@ class Integration(unittest.TestCase):
             pass
         for enabled,language in [(False,'sv'),(True,'sv'),(True,'en')]:
             row = dict(cue(), sv='Blåval.', en='Blue whale.')
-            with patch.object(w,'DEV1_EXPERIMENT',True), patch.object(w,'FOCUSED_REVIEW',True), \
+            with patch.object(w,'STANDARD_PIPELINE',True), patch.object(w,'FOCUSED_REVIEW',True), \
                  patch.object(c,'SV_REVIEW',enabled), patch.object(w,'call_ollama',side_effect=Captured) as ask:
                 with self.assertRaises(Captured):
                     w.assess_translation_quality([row],target_key=language,whole_file=True,shape_checks=False)
@@ -201,8 +201,8 @@ class Integration(unittest.TestCase):
 
     def test_cloud_clip_evidence_is_required(self):
         import cloud_runtime
-        with tempfile.TemporaryDirectory() as d,patch.object(w,'DEV1_EXPERIMENT',True), \
-             patch.object(w,'DEV1_LANGUAGE_READERS',True),patch.object(w.RemoteCloudWhisperModel,'ensure_runtime'), \
+        with tempfile.TemporaryDirectory() as d,patch.object(w,'STANDARD_PIPELINE',True), \
+             patch.object(w,'LANGUAGE_READERS',True),patch.object(w.RemoteCloudWhisperModel,'ensure_runtime'), \
              patch.object(cloud_runtime,'request') as remote,patch.object(w,'WhisperModel') as local:
             clip=Path(d)/'word.wav'
             clip.write_bytes(b'abc')
@@ -229,7 +229,7 @@ class Integration(unittest.TestCase):
 
     def test_report_does_not_change_display_but_apply_protects_gap(self):
         context=dict(duration=4,spans=[dict(start=1,end=1.4)])
-        with patch.object(c,'READABLE',True),patch.object(w,'DEV1_EXPERIMENT',True):
+        with patch.object(c,'READABLE',True),patch.object(w,'STANDARD_PIPELINE',True):
             for mode in ('report','apply'):
                 job=dict(language_reader_plan=dict(weak_checks=[dict(start=1.8,end=2.3,mode=mode,status='unresolved')]))
                 padded,_=w.display_times(job,[dict(id=1,start=1.,end=1.4,sv='Ja.')],context,'sv')
@@ -237,7 +237,7 @@ class Integration(unittest.TestCase):
 
     def test_export_counts_the_actual_file(self):
         import sqlite3
-        with tempfile.TemporaryDirectory() as d,patch.object(c,'READABLE',True),patch.object(w,'DEV1_EXPERIMENT',True), \
+        with tempfile.TemporaryDirectory() as d,patch.object(c,'READABLE',True),patch.object(w,'STANDARD_PIPELINE',True), \
              patch.object(w,'DATABASE',Path(d)/'db'),patch.object(w,'update_job'), \
              patch.object(w,'subtitle_candidates',return_value=[Path(d)/'out.srt']):
             with sqlite3.connect(w.DATABASE) as db:

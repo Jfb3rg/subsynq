@@ -6,6 +6,13 @@ De äldre posterna nedan beskriver läget vid respektive version. Senare
 rättelser gäller framför äldre slutsatser. Detta är inte en fullständig lista
 över varje version; mellanliggande ändringar finns i Git-historiken.
 
+## 0.8.546
+
+- Modellsidan grupperar modeller efter uppgift. Pausa och återuppta modeller och hantera språkpaketen i samma vy.
+- Språkkartläggning och specialister är aktiva från start. Gemma 4 används för både översättning och granskning.
+- Korta undertexter får mer lästid. Ljud- och prestandarapporter ingår i jobbvyn.
+- Ordinarie undertextnamn och hämtning via OpenSubtitles fungerar även med det nya arbetsflödet.
+
 ## 0.8.545
 
 - Grundmodeller och valbara språkpaket visas separat. I modellvyn ser du hur mycket utrymme modellerna använder.

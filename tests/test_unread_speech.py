@@ -6,9 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app', '/ai']
-import dev1_unread_speech
+import unread_speech
 import worker as real_worker
-from dev1_readers import GENERALIST, READERS
+from language_readers import GENERALIST, READERS
 from language_regions import fitting_rows, unread_speech_regions
 
 
@@ -134,9 +134,9 @@ class ReadTests(unittest.TestCase):
         timed = Mock(return_value=decoded if decoded is not None else [])
         if error:
             timed.side_effect = error
-        with tempfile.TemporaryDirectory() as folder, patch.object(dev1_unread_speech, 'timed_rows', timed), \
-                patch.object(dev1_unread_speech, 'align_result', side_effect=lambda *args: args[-1]):
-            summary = dev1_unread_speech.read_unread_speech(worker, job, Path('m.mkv'), models, 'cpu', Path('whole.wav'), units, rows_, plan, folder, 3566.)
+        with tempfile.TemporaryDirectory() as folder, patch.object(unread_speech, 'timed_rows', timed), \
+                patch.object(unread_speech, 'align_result', side_effect=lambda *args: args[-1]):
+            summary = unread_speech.read_unread_speech(worker, job, Path('m.mkv'), models, 'cpu', Path('whole.wav'), units, rows_, plan, folder, 3566.)
         return summary, worker, models, plan
 
     def test_what_the_generalist_reads_is_added_in_time_order(self):
@@ -182,7 +182,7 @@ class ReadTests(unittest.TestCase):
         worker.read_language_region.side_effect = [empty, recovered, short]
         rows = []
         with tempfile.TemporaryDirectory() as folder:
-            summary = dev1_unread_speech.read_unread_speech(
+            summary = unread_speech.read_unread_speech(
                 worker, {'id': 1}, Path('m'), Mock(), 'cpu', Path('w'),
                 [unit(10., 11., 'en'), unit(30., 31., 'en')], rows, {'readings': []}, folder, 60.)
         self.assertEqual([r['source'] for r in rows], ['Inside.', 'Good.'])
@@ -200,13 +200,13 @@ class ReadTests(unittest.TestCase):
                     {'text': ' '.join(text for text, _, _ in longer),
                      'items': [{'text': text, 'start': a, 'end': b} for text, a, b in longer]}]
                 rows = []
-                summary = dev1_unread_speech.read_unread_speech(
+                summary = unread_speech.read_unread_speech(
                     worker, {'id': 1}, Path('m'), Mock(), 'cpu', Path('w'),
                     [unit(10., 11., 'en')], rows, {'readings': []}, folder, 60.)
                 self.assertEqual([r['source'] for r in rows], [expected])
                 self.assertEqual(summary['long_retries'], 1)
                 self.assertEqual(summary['long_recovered'], int(longer is good))
-                with patch.object(real_worker, 'DEV1_EXPERIMENT', True):
+                with patch.object(real_worker, 'STANDARD_PIPELINE', True):
                     report = real_worker.collect_doubtful_rows({}, [{**rows[0], 'id': 0}])
                 self.assertEqual([r['source_cut_off'] for r in report], [True] if longer is different else [])
 
@@ -227,11 +227,11 @@ class ReadTests(unittest.TestCase):
         worker = Mock()
         worker.check_cancelled.side_effect = KeyboardInterrupt
         with tempfile.TemporaryDirectory() as folder, self.assertRaises(KeyboardInterrupt):
-            dev1_unread_speech.read_unread_speech(worker, {'id': 1}, Path('m'), Mock(), 'cpu', Path('w'), [unit(826.2, 827.3)], [], {'readings': []}, folder, 3566.)
+            unread_speech.read_unread_speech(worker, {'id': 1}, Path('m'), Mock(), 'cpu', Path('w'), [unit(826.2, 827.3)], [], {'readings': []}, folder, 3566.)
 
     def test_nothing_unread_means_no_reading_at_all(self):
         worker = Mock()
-        summary = dev1_unread_speech.read_unread_speech(worker, {'id': 1}, Path('m'), Mock(), 'cpu', Path('w'), [unit(1., 2.)], [row(1., 2.)], {'readings': []}, '/tmp', 100.)
+        summary = unread_speech.read_unread_speech(worker, {'id': 1}, Path('m'), Mock(), 'cpu', Path('w'), [unit(1., 2.)], [row(1., 2.)], {'readings': []}, '/tmp', 100.)
         worker.read_language_region.assert_not_called()
         self.assertEqual(summary['regions'], 0)
 

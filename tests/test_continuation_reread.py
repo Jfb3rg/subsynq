@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import copy
 import sys
 import unittest
@@ -83,6 +84,7 @@ class ContinuationTests(unittest.TestCase):
         right = dict(rows()[2], start=1050.6)
         self.assertIsNone(self.continuation(right=right))
 
+    @classic_pipeline
     def test_the_reread_changes_both_rows(self):
         job, data = {'id': 72, 'media_path': '/dev/null'}, rows()
         with patch.object(worker, 'REREAD_ENABLED', True), patch.object(worker, 'local_language_override', return_value=None), \

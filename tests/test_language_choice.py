@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import os
 import sys
@@ -49,12 +50,12 @@ class FakeBackend:
 
 
 class ShippedCatalogueTests(unittest.TestCase):
-    def specs(self, experiment="dev1"):
-        with mock.patch.dict(os.environ, {"SUBSYNQ_EXPERIMENT": experiment}):
+    def specs(self, experiment="standard"):
+        with mock.patch.dict(os.environ, {"SUBSYNQ_PIPELINE": experiment}):
             return parse_catalogue(json.loads(SHIPPED.read_text(encoding="utf-8")))
 
     def test_every_language_reader_is_an_optional_pack_with_its_language(self):
-        for experiment in ("dev1", ""):
+        for experiment in ("standard", ""):
             with self.subTest(experiment=experiment):
                 packs = {}
                 for item in self.specs(experiment):
@@ -67,8 +68,8 @@ class ShippedCatalogueTests(unittest.TestCase):
         self.assertTrue(CORE <= required, CORE - required)
         self.assertFalse(required & set().union(*PACKS.values()))
 
-    def test_swedish_and_norwegian_are_no_longer_forced_on_in_dev1(self):
-        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"SUBSYNQ_EXPERIMENT": "dev1"}):
+    def test_swedish_and_norwegian_are_no_longer_forced_on_in_standard(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"SUBSYNQ_PIPELINE": "standard"}):
             self.assertEqual(enabled_packs(folder), set())
             self.assertEqual(mm.required_language_models(), frozenset())
 
@@ -180,7 +181,7 @@ def page_status():
          "state": "pending", "optional": True, "language": "ja", "enabled": False}]}
 
 
-class Dev1PageOrderTests(unittest.TestCase):
+class StandardPageOrderTests(unittest.TestCase):
     def status(self):
         rows = [("whisper-large-v3", "Whisper large-v3", False, "", True, "present"), ("silero-vad", "Silero VAD", False, "", True, "present"),
                 ("qwen3-asr", "Qwen3-ASR 1.7B", False, "", True, "present"),
@@ -196,7 +197,7 @@ class Dev1PageOrderTests(unittest.TestCase):
                             "enabled": enabled, "state": state} for i, label, optional, language, enabled, state in rows]}
 
     def page(self):
-        with mock.patch.dict(os.environ, {"SUBSYNQ_EXPERIMENT": "dev1"}):
+        with mock.patch.dict(os.environ, {"SUBSYNQ_PIPELINE": "standard"}):
             return models_card.render_models_page(self.status(), "tok", "sv")
 
     def test_every_model_is_in_the_function_table_in_its_old_place(self):
@@ -210,7 +211,7 @@ class Dev1PageOrderTests(unittest.TestCase):
         timing = table.index(models_card.t("models_group_timing", "sv"))
         self.assertTrue(asr < table.index("Parakeet TDT v2") < timing < table.index("Vakyansh CTC"))
 
-    def test_no_separate_language_card_in_dev(self):
+    def test_no_separate_language_card_in_pipeline(self):
         self.assertNotIn(models_card.t("models_packs_heading", "sv"), self.page())
 
     def test_a_language_reader_switches_its_language_in_its_own_row(self):
@@ -232,7 +233,7 @@ class Dev1PageOrderTests(unittest.TestCase):
         self.assertIn("/models/pause", core)
 
     def test_the_buttons_of_a_model_sit_side_by_side_and_wrap_only_when_they_must(self):
-        with mock.patch.dict(os.environ, {"SUBSYNQ_EXPERIMENT": "dev1"}):
+        with mock.patch.dict(os.environ, {"SUBSYNQ_PIPELINE": "standard"}):
             cards = models_card.render_model_groups(self.status()["models"], "sv", True, "tok")
             table = models_card.render_models_page(self.status(), "tok", "sv")
         for html in (cards, table):
@@ -249,7 +250,7 @@ class Dev1PageOrderTests(unittest.TestCase):
         self.assertIn("flex-wrap: wrap", rule)
 
     def test_the_card_view_has_the_same_switch(self):
-        with mock.patch.dict(os.environ, {"SUBSYNQ_EXPERIMENT": "dev1"}):
+        with mock.patch.dict(os.environ, {"SUBSYNQ_PIPELINE": "standard"}):
             cards = models_card.render_model_groups(self.status()["models"], "sv", True, "tok")
         self.assertIn("name='language' value='fr'", cards)
 
@@ -307,6 +308,7 @@ class PageTests(unittest.TestCase):
         self.assertIn("Whisper large-v3", html)
         self.assertIn("osäker", html)
 
+    @classic_pipeline
     def test_the_main_table_holds_only_the_core(self):
         page = models_card.render_models_page(page_status(), "tok")
         main = page.split(models_card.t("models_packs_heading", "sv"))[0]
@@ -315,19 +317,19 @@ class PageTests(unittest.TestCase):
 
 
 class PreparationToolTests(unittest.TestCase):
-    def test_an_existing_dev_list_gets_its_language_readers_made_optional_once(self):
+    def test_an_existing_pipeline_list_gets_its_language_readers_made_optional_once(self):
         import importlib.util
-        tool = next((path for path in (Path('/tools/prepare_dev1.py'), Path(__file__).resolve().parents[1] / 'tools' / 'prepare_dev1.py') if path.is_file()), None)
+        tool = next((path for path in (Path('/tools/prepare_catalogue.py'), Path(__file__).resolve().parents[1] / 'tools' / 'prepare_catalogue.py') if path.is_file()), None)
         if tool is None:
             self.skipTest('tools/ is not mounted here')
-        loader = importlib.util.spec_from_file_location('prepare_dev1_choice', tool)
+        loader = importlib.util.spec_from_file_location('prepare_catalogue_choice', tool)
         module = importlib.util.module_from_spec(loader)
         loader.loader.exec_module(module)
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / 'app').mkdir()
             (root / 'app' / 'models.json').write_text(SHIPPED.read_text(encoding='utf-8'))
-            config = root / 'data' / 'dev1' / 'config'
+            config = root / 'data' / 'standard' / 'config'
             config.mkdir(parents=True)
             old = json.loads(SHIPPED.read_text(encoding='utf-8'))
             for entry in old['models']:

@@ -8,7 +8,7 @@ import unicodedata
 import wave
 
 from aligned_source import source_items
-from dev1_readers import timed_rows
+from language_readers import timed_rows
 from asr_windows import validate_episode_segments
 
 LCODES={'en':'eng','sv':'swe','no':'nob','fr':'fra','de':'deu','es':'spa',

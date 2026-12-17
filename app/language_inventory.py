@@ -13,7 +13,7 @@ def add_language(languages, language, probability):
 
 
 def readers(inventory):
-    from dev1_readers import READERS, SPANISH_MEXICAN, reader_for
+    from language_readers import READERS, SPANISH_MEXICAN, reader_for
     if (inventory.get('status') != 'complete' or inventory.get('method') != METHOD
             or inventory.get('generator_exhausted') is not True
             or inventory.get('transcribe_calls') != 1):

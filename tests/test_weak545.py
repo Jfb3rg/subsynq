@@ -9,23 +9,23 @@ import unittest
 from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), '/app', '/ai']
-import dev1_weak
-from dev1_readers import reader_for
-from test_dev1_weak import WORDS, Fake
+import weak_speech
+from language_readers import reader_for
+from test_weak_speech import WORDS, Fake
 
 
 def gap_fake(folder, *, language='sv', reason='empty_transcript', strict=((3.5, 4.8),), mild=(),
              observations=None, **kwargs):
     fake = Fake(folder, language=language, observations=observations, **kwargs)
     fake.plan['readings'][0]['status'] = 'empty'
-    dev1_weak.record_empty(fake.plan, 2.5, 5.5, language, reader_for(language)['id'], reason)
+    weak_speech.record_empty(fake.plan, 2.5, 5.5, language, reader_for(language)['id'], reason)
     fake.routing['strict_speech'] = [{'start': a, 'end': b} for a, b in strict]
     fake.routing['speech'] = [{'start': a, 'end': b} for a, b in mild]
     return fake
 
 
 def run(fake, mode='apply', guard=True, **kwargs):
-    return dev1_weak.recover(fake.worker, fake.job, Path('media'), fake.models, fake.device, fake.audio,
+    return weak_speech.recover(fake.worker, fake.job, Path('media'), fake.models, fake.device, fake.audio,
                              fake.routing, fake.rows, fake.plan, fake.folder, fake.total, mode=mode,
                              gap_guard=guard, **kwargs)
 
@@ -46,30 +46,30 @@ class GapGuardTests(unittest.TestCase):
         self.folder = directory.name
 
     def test_guard_is_read_once_and_only_exact_one_turns_it_on(self):
-        self.assertIsInstance(dev1_weak.GAP_GUARD, bool)
+        self.assertIsInstance(weak_speech.GAP_GUARD, bool)
         for value, expected, warns in ((None, False, False), ('', False, False), ('0', False, False),
                                        ('1', True, False), (' 1 ', True, False), ('yes', False, True),
                                        ('apply', False, True)):
             with self.subTest(value=value), redirect_stderr(io.StringIO()) as warning:
-                self.assertIs(dev1_weak.configured_guard(value), expected)
+                self.assertIs(weak_speech.configured_guard(value), expected)
                 self.assertEqual(bool(warning.getvalue()), warns)
 
     def test_record_empty_keeps_interval_and_cause(self):
         plan = {}
-        for reason in dev1_weak.EMPTY_REASONS:
-            self.assertEqual(dev1_weak.record_empty(plan, 1, 2.5, 'sv', 'kb-swedish', reason)['reason'], reason)
-        self.assertEqual(dev1_weak.record_empty(plan, 3, 4, 'sv', 'kb-swedish', 'odd')['reason'], 'unknown')
+        for reason in weak_speech.EMPTY_REASONS:
+            self.assertEqual(weak_speech.record_empty(plan, 1, 2.5, 'sv', 'kb-swedish', reason)['reason'], reason)
+        self.assertEqual(weak_speech.record_empty(plan, 3, 4, 'sv', 'kb-swedish', 'odd')['reason'], 'unknown')
         for start, end in ((2, 2), (3, 1), (-1, 2), (None, 2), (True, 3)):
-            self.assertIsNone(dev1_weak.record_empty(plan, start, end, 'sv', 'kb-swedish', 'silence'))
-        self.assertEqual(len(plan['empty_readings']), len(dev1_weak.EMPTY_REASONS)+1)
+            self.assertIsNone(weak_speech.record_empty(plan, start, end, 'sv', 'kb-swedish', 'silence'))
+        self.assertEqual(len(plan['empty_readings']), len(weak_speech.EMPTY_REASONS)+1)
 
     def test_rows_and_earlier_checks_are_subtracted_from_gaps(self):
         plan = {'short_gap_checks': [{'start': 4., 'end': 4.6}]}
-        dev1_weak.record_empty(plan, 0., 9., 'sv', 'kb-swedish', 'empty_transcript')
+        weak_speech.record_empty(plan, 0., 9., 'sv', 'kb-swedish', 'empty_transcript')
         rows = [{'start': 1., 'end': 2.}, {'start': 6., 'end': 7.}]
-        parts = [(p['start'], p['end']) for p in dev1_weak.uncovered(plan, rows, 8.5)]
+        parts = [(p['start'], p['end']) for p in weak_speech.uncovered(plan, rows, 8.5)]
         self.assertEqual(parts, [(0., .92), (2.08, 4.), (4.6, 5.92), (7.08, 8.5)])
-        self.assertTrue(all(p['empty_reason'] == 'empty_transcript' for p in dev1_weak.uncovered(plan, rows, 8.5)))
+        self.assertTrue(all(p['empty_reason'] == 'empty_transcript' for p in weak_speech.uncovered(plan, rows, 8.5)))
 
     def test_interrupted_or_failed_request_cannot_become_dialogue(self):
         for reason in ('interrupted','service_error','source_rejected','silence'):
@@ -156,7 +156,7 @@ class GapGuardTests(unittest.TestCase):
     def test_norwegian_uses_the_piano_witness_only_with_the_guard(self):
         text = ' '.join(t for t, _, _ in WORDS)
         module, calls = piano({'text': text, 'language': 'no'})
-        with patch.dict(sys.modules, {'dev_piano': module}):
+        with patch.dict(sys.modules, {'pianissimo_reader': module}):
             with tempfile.TemporaryDirectory() as folder:
                 plain = gap_fake(folder, language='no', vad_reads=lambda region: WORDS)
                 plain.plan['readings'][0]['status'] = 'timed'
@@ -168,7 +168,7 @@ class GapGuardTests(unittest.TestCase):
         self.assertEqual((check['status'], check['reason']), ('applied', 'independent_agreement'))
         self.assertEqual(calls, [(7, 'cpu', 'weak-0-0.wav')])
         self.assertEqual(fake.witness_calls, [])
-        self.assertEqual(fake.plan['weak_evidence'][0]['witness_reader'], 'dev_piano')
+        self.assertEqual(fake.plan['weak_evidence'][0]['witness_reader'], 'pianissimo_reader')
         self.assertEqual((fake.rows[2]['start'], fake.rows[2]['end']), (3.6, 4.78))
 
     def test_piano_failures_stay_unresolved(self):
@@ -181,7 +181,7 @@ class GapGuardTests(unittest.TestCase):
         for answer, reason in cases:
             with self.subTest(answer=answer), tempfile.TemporaryDirectory() as folder:
                 module, _ = piano(answer)
-                with patch.dict(sys.modules, {'dev_piano': module}):
+                with patch.dict(sys.modules, {'pianissimo_reader': module}):
                     fake = gap_fake(folder, language='no', vad_reads=lambda region: WORDS)
                     check, = run(fake)
                 self.assertEqual((check['status'], check['reason']), ('unresolved', reason))
@@ -189,7 +189,7 @@ class GapGuardTests(unittest.TestCase):
                 self.assertEqual(fake.plan['gap_warnings'][0]['reason'], reason)
 
     def test_missing_piano_module_is_a_visible_reason(self):
-        with patch.dict(sys.modules, {'dev_piano': None}):
+        with patch.dict(sys.modules, {'pianissimo_reader': None}):
             fake = gap_fake(self.folder, language='no', vad_reads=lambda region: WORDS)
             check, = run(fake)
         self.assertEqual((check['status'], check['reason']), ('unresolved', 'witness_unavailable'))
@@ -197,7 +197,7 @@ class GapGuardTests(unittest.TestCase):
     def test_gap_beside_an_existing_candidate_is_not_checked_twice(self):
         fake = Fake(self.folder, vad_reads=lambda region: WORDS)
         fake.routing['strict_speech'] = [{'start': 3.5, 'end': 4.8}]
-        dev1_weak.record_empty(fake.plan, 2.5, 5.5, 'sv', 'kb-swedish', 'silence')
+        weak_speech.record_empty(fake.plan, 2.5, 5.5, 'sv', 'kb-swedish', 'silence')
         checks = run(fake)
         self.assertEqual([c.get('origin') for c in checks], [None])
         self.assertEqual(checks[0]['status'], 'applied')

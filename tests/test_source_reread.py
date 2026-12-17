@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import sys
 import json
 import tempfile
@@ -14,6 +15,7 @@ def rows(count):
 
 
 class SourceRereadTests(unittest.TestCase):
+    @classic_pipeline
     def test_contradictory_choice_still_needs_normal_acoustic_agreement_to_change_source(self):
         for texts, expected in ((['Highly unlikely.'] * 3, 'Highly unlikely.'),
                                 (["I'm an athlete.", 'I got lucky.', 'Highly unlikely.'], 'I know, likely.')):
@@ -70,6 +72,7 @@ class SourceRereadTests(unittest.TestCase):
         worker.choose_between_readings(job, [{'id': 0, 'source': 'A clean source.'}])
         self.assertEqual(job['source_choices'], [])
 
+    @classic_pipeline
     def test_rejected_source_choice_is_not_forgotten_by_two_clean_audits(self):
         sample = rows(14)
         sample[0]['source'] = 'stjel kjølet!'
@@ -102,6 +105,7 @@ class SourceRereadTests(unittest.TestCase):
                         {'choice': 'A'}, {'choice': None}, {'choice': 'G'}, {'to': valid['from']}):
             self.assertEqual(worker.unresolved_source_choice_ids(sample, [{**valid, **changes}]), [])
 
+    @classic_pipeline
     def test_acoustically_replaced_choice_is_cleared_and_union_keeps_stop_limit(self):
         sample = rows(6)
         choices = [{'id': i, 'from': sample[i]['source'], 'to': 'other words',
@@ -140,6 +144,7 @@ class SourceRereadTests(unittest.TestCase):
         self.assertEqual(reread.call_args.args[2], [5])
         self.assertEqual(job['source_reread']['still_unclear'], [5])
 
+    @classic_pipeline
     def test_a_single_bad_row_can_be_fixed_without_having_to_fail_the_file_first(self):
         result, job, reread = self.run_audit([([5], False, 'trasigt'), ([], False, '')], reread_changes=[5], count=51)
         self.assertEqual(result, [])
@@ -176,6 +181,7 @@ class SourceRereadTests(unittest.TestCase):
         self.assertEqual(reread.call_args.args[2], [4, 5, 8, 12])
         self.assertEqual(job['source_reread']['still_unclear'], [4, 5, 8, 12])
 
+    @classic_pipeline
     def test_rows_the_reread_fixed_are_no_longer_reported(self):
         verdicts = [([4, 5, 8, 12], False, 'trasigt'), ([4], False, 'trasigt')]
         result, job, _ = self.run_audit(verdicts, reread_changes=[5, 8, 12])

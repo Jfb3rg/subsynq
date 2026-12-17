@@ -96,7 +96,7 @@ def load_profile(raw):
 
 def cloud_models_note(vram):
     models = cloud_auto_models(vram)
-    who = 'översättaren och granskaren' if os.environ.get('SUBSYNQ_EXPERIMENT') == 'dev1' else 'granskaren'
+    who = 'översättaren och granskaren' if os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard' else 'granskaren'
     if not vram:
         models_note = ''
     elif models and models[1] == 'gemma4:31b':

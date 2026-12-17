@@ -8,11 +8,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app', '/ai']
-import dev1_generalist
+import generalist_reader
 import language_evidence as le
 import language_regions
 import worker
-from dev1_readers import GENERALIST, READERS
+from language_readers import GENERALIST, READERS
 
 
 def unit(start, end, language='no', status='candidate', **extra):
@@ -72,7 +72,7 @@ class ReadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             audio = Path(folder) / 'whole.wav'
             wav(audio, 30.)
-            with patch.object(worker, 'require_dev1_device'), patch.object(worker, 'require_active_model'):
+            with patch.object(worker, 'require_standard_device'), patch.object(worker, 'require_active_model'):
                 worker.read_language_region({}, Path('m'), models, 'cpu', region, Path(folder) / 'clip.wav', pcm_source=audio)
         return model.transcribe.call_args.kwargs
 
@@ -94,8 +94,8 @@ class GeneralistTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             audio = Path(folder) / 'whole.wav'
             wav(audio, 30.)
-            with patch.object(worker, 'require_active_model'), patch.object(dev1_generalist, 'capture_segment_languages', side_effect=lambda m: nullcontext()), patch.object(dev1_generalist, 'CONTEXT_SECONDS', 4.):
-                dev1_generalist.read(worker, {'id': -1}, Path('m'), models, 'cpu', {'start': 10., 'end': 12., 'language': 'no', 'reader': dict(GENERALIST)}, Path(folder) / 'c.wav', audio)
+            with patch.object(worker, 'require_active_model'), patch.object(generalist_reader, 'capture_segment_languages', side_effect=lambda m: nullcontext()), patch.object(generalist_reader, 'CONTEXT_SECONDS', 4.):
+                generalist_reader.read(worker, {'id': -1}, Path('m'), models, 'cpu', {'start': 10., 'end': 12., 'language': 'no', 'reader': dict(GENERALIST)}, Path(folder) / 'c.wav', audio)
         self.assertFalse(model.transcribe.call_args.kwargs['vad_filter'])
 
 
@@ -117,8 +117,8 @@ class UnreliableLanguageTests(unittest.TestCase):
             audio = Path(folder) / 'whole.wav'
             wav(audio, 30.)
             region = {'start': 10., 'end': 12., 'language': language, 'reader': dict(GENERALIST), 'allowed_languages': list(allowed)}
-            with patch.object(worker, 'require_active_model'), patch.object(dev1_generalist, 'capture_segment_languages', side_effect=lambda m: nullcontext()), patch.object(dev1_generalist, 'CONTEXT_SECONDS', 4.):
-                result = dev1_generalist.read(worker, {'id': -1}, Path('m'), models, 'cpu', region, Path(folder) / 'c.wav', audio)
+            with patch.object(worker, 'require_active_model'), patch.object(generalist_reader, 'capture_segment_languages', side_effect=lambda m: nullcontext()), patch.object(generalist_reader, 'CONTEXT_SECONDS', 4.):
+                result = generalist_reader.read(worker, {'id': -1}, Path('m'), models, 'cpu', region, Path(folder) / 'c.wav', audio)
         return result['items'], model.transcribe.call_args_list
 
     def test_a_guess_of_a_language_the_file_does_not_have_is_read_again_with_the_neighbours_language(self):
@@ -167,8 +167,8 @@ class SegmentGuardTests(unittest.TestCase):
             audio = Path(folder) / 'whole.wav'
             wav(audio, 30.)
             region = {'start': 10., 'end': 12., 'language': 'no', 'reader': dict(GENERALIST), 'allowed_languages': ['no']}
-            with patch.object(worker, 'require_active_model'), patch.object(dev1_generalist, 'capture_segment_languages', side_effect=lambda m: nullcontext()), patch.object(dev1_generalist, 'CONTEXT_SECONDS', 4.):
-                return dev1_generalist.read(worker, {'id': -1}, Path('m'), models, 'cpu', region, Path(folder) / 'c.wav', audio)['items']
+            with patch.object(worker, 'require_active_model'), patch.object(generalist_reader, 'capture_segment_languages', side_effect=lambda m: nullcontext()), patch.object(generalist_reader, 'CONTEXT_SECONDS', 4.):
+                return generalist_reader.read(worker, {'id': -1}, Path('m'), models, 'cpu', region, Path(folder) / 'c.wav', audio)['items']
 
     def test_a_real_word_of_two_letters_is_kept(self):
         self.assertEqual([i['text'] for i in self.read(['Én...'], nsp=.15, lp=-.63, probability=.85)], ['Én...'])

@@ -41,15 +41,15 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual([s.name for s in specs],
                          ["large-v3", "large-v2", "KBLab/kb-whisper-large", "NbAiLab/nb-whisper-large", "Qwen/Qwen3-ASR-1.7B",
                           "Qwen/Qwen3-ForcedAligner-0.6B", "lemuralabs/tamil-asr-qwen3", "silero_vad_v6.onnx",
-                          "gemma3:12b", "gemma4:12b", "translategemma:12b",
+                          "gemma4:12b", "translategemma:12b",
                           "nvidia/parakeet-tdt-0.6b-v2", "bofenghuang/whisper-large-v3-french", "fuzziness/whisper-large-v3-it-cv16-ct2",
                           "primeline/whisper-large-v3-german",
                           "HiTZ/whisper-large-v3-es", "kotoba-tech/kotoba-whisper-v2.0-faster", "pluttodk/roest-v3-whisper-1.5b-ct2",
                           "Ash8181/whisper-large-v3-russian-ct2", "Harveenchadha/vakyansh-wav2vec2-tamil-tam-250",
                           "carlosdanielhernandezmena/wav2vec2-large-xlsr-53-spanish-ep5-944h", "vasista22/whisper-hindi-large-v2",
-                          "FunAudioLLM/SenseVoiceSmall", "speechbrain/lang-id-voxlingua107-ecapa"])
+                          "FunAudioLLM/SenseVoiceSmall", "speechbrain/lang-id-voxlingua107-ecapa", "audiojs/mrx"])
         self.assertEqual({s.role: s.name for s in specs if s.role},
-                         {"translation": "gemma3:12b", "review": "gemma4:12b", "candidate": "translategemma:12b"})
+                         {"review": "gemma4:12b", "candidate": "translategemma:12b"})
         self.assertEqual({s.kind for s in specs}, {"faster-whisper", "hf", "hf-files", "ollama", "bundled"})
         self.assertEqual(len({s.id for s in specs}), 24)
 
@@ -86,7 +86,7 @@ class CatalogueTests(unittest.TestCase):
         result = load_catalogue([SHIPPED], environ={"SUBSYNQ_TRANSLATION_MODEL": "gemma3:27b"})
         names = {s.role: s.name for s in result.specs if s.role}
         self.assertEqual(names, {"translation": "gemma3:27b", "review": "gemma4:12b", "candidate": "translategemma:12b"})
-        self.assertEqual(configured_name("translation", "x", config_dir="/finns-inte", environ={}), "gemma3:12b")
+        self.assertEqual(configured_name("translation", "x", config_dir="/finns-inte", environ={}), "gemma4:12b")
         self.assertEqual(configured_name("review", "x", config_dir="/finns-inte", environ={}), "gemma4:12b")
         self.assertEqual(configured_name("saknas", "standard", config_dir="/finns-inte", environ={}), "standard")
 

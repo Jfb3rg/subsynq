@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import copy
 import json
 import sys
@@ -116,6 +117,7 @@ class HardGateIntegrationTests(unittest.TestCase):
             report = json.loads((Path(folder) / 'job-152.json').read_text())
         return error, report, repair.call_count
 
+    @classic_pipeline
     def test_unresolved_meaning_still_hard_and_report_explains_audio_conflict(self):
         error, report, repairs = self.run_gate()
         self.assertIn('Motstridiga ljudläsningar vid 26.37 s', str(error))
@@ -125,6 +127,7 @@ class HardGateIntegrationTests(unittest.TestCase):
         self.assertNotIn('doubtful', report)
         self.assertEqual(repairs, 1 + worker.EXTRA_REPAIR_ROUNDS, 'existing repair allowance is unchanged')
 
+    @classic_pipeline
     def test_translation_error_without_audio_conflict_keeps_existing_three_extra_rounds(self):
         error, report, repairs = self.run_gate(disagreement=False)
         self.assertIsNotNone(error)
@@ -132,6 +135,7 @@ class HardGateIntegrationTests(unittest.TestCase):
         self.assertEqual(repairs, 1 + worker.EXTRA_REPAIR_ROUNDS)
         self.assertEqual(report['remaining_findings']['hard'], [6])
 
+    @classic_pipeline
     def test_grammar_error_does_not_become_audio_conflict(self):
         error, report, repairs = self.run_gate(category='grammar')
         self.assertIsNotNone(error)

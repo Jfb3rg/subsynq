@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -61,6 +62,7 @@ class FinalGateTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    @classic_pipeline
     def test_a_real_translation_defect_is_never_kept_not_even_one_in_a_long_file(self):
         for category in ('meaning', 'grammar', 'untranslated', 'transliteration'):
             error, saved, _ = run_review(900, [11], final=True, category=category)
@@ -69,6 +71,7 @@ class FinalGateTests(unittest.TestCase):
             self.assertEqual(saved['remaining_findings'], {'hard': [11], 'soft': []})
             self.assertNotIn('doubtful', saved)
 
+    @classic_pipeline
     def test_a_mix_is_refused_by_its_real_defect_and_the_soft_ones_are_listed_as_such(self):
         rows = rows_of(100)
         job = {'id': 9, 'spoken_swedish_ids': []}
@@ -82,6 +85,7 @@ class FinalGateTests(unittest.TestCase):
             saved = json.loads((Path(folder) / 'job-9.json').read_text(encoding='utf-8'))
         self.assertEqual(saved['remaining_findings'], {'hard': [8], 'soft': [3]})
 
+    @classic_pipeline
     def test_the_last_attempt_repairs_a_defect_again_up_to_two_more_times_before_it_refuses(self):
         rows = rows_of(100)
         job = {'id': 9, 'spoken_swedish_ids': []}
@@ -106,6 +110,7 @@ class FinalGateTests(unittest.TestCase):
         self.assertEqual(len(saved['extra_repair_reviews']), 1)
         self.assertNotIn('doubtful', saved)
 
+    @classic_pipeline
     def test_the_extra_rounds_stop_at_two_and_the_first_attempt_has_none(self):
         error, saved, _ = run_review(100, [8], final=True, category='meaning')
         self.assertIsNotNone(error)
@@ -114,6 +119,7 @@ class FinalGateTests(unittest.TestCase):
         self.assertIsNotNone(error)
         self.assertNotIn('extra_repair_reviews', saved)
 
+    @classic_pipeline
     def test_the_first_attempt_still_fails_on_one_remaining_finding_so_the_retry_happens(self):
         error, saved, job = run_review(53, [11], final=False)
         self.assertIsNotNone(error)
@@ -128,6 +134,7 @@ class FinalGateTests(unittest.TestCase):
         self.assertEqual([item['id'] for item in job['doubtful_rows']], [11])
         self.assertEqual(saved['doubtful'][0]['reason'], 'Betydelsen ändras.')
 
+    @classic_pipeline
     def test_the_last_attempt_still_fails_at_the_limit(self):
         error, saved, _ = run_review(53, [5, 11, 20], final=True)
         self.assertIsNotNone(error, '3 of 53 rows is the limit')
@@ -135,6 +142,7 @@ class FinalGateTests(unittest.TestCase):
         error, _, _ = run_review(22, [4, 9], final=True)
         self.assertIsNotNone(error, 'two of 22 rows is the limit for a short file')
 
+    @classic_pipeline
     def test_two_findings_in_a_long_file_are_tolerated_and_three_are_not(self):
         self.assertIsNone(run_review(53, [5, 11], final=True)[0])
         self.assertIsNotNone(run_review(53, [5, 11, 20], final=True)[0])
@@ -204,6 +212,7 @@ class ReportPageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 doubtful_report.report_path(folder, '../x')
 
+    @classic_pipeline
     def test_the_queue_row_of_a_finished_job_links_to_its_report(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(server, 'CONFIG', Path(folder)):
             (Path(folder) / 'doubtful-lines').mkdir()

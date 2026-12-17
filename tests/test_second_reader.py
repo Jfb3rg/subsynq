@@ -10,8 +10,8 @@ from unittest.mock import Mock, patch
 
 sys.path[:0] = ['/app', '/ai']
 import worker
-import dev1_readers
-import dev1_reread
+import language_readers
+import specialist_reread
 import doubtful_report
 import i18n
 import models_card
@@ -34,7 +34,7 @@ class SecondReaderTests(unittest.TestCase):
     def job(self, media):
         return {'id': -740, 'media_path': str(media), 'language_reader_plan': {'status': 'complete', 'windows': [
             {'start': 0., 'end': 1., 'reader': None, 'skip_nonspeech': True},
-            {'start': 1., 'end': 8., 'language': 'es', 'reader': dict(dev1_readers.READERS['es'])}]}}
+            {'start': 1., 'end': 8., 'language': 'es', 'reader': dict(language_readers.READERS['es'])}]}}
 
     def run_reread(self, *, device='cpu', enabled=True, paused=False, model=None, load_error=None, rows=None):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
@@ -42,12 +42,12 @@ class SecondReaderTests(unittest.TestCase):
             media.touch()
             job, rows = self.job(media), rows or [self.row()]
             before = deepcopy(rows)
-            stack.enter_context(patch.object(worker, 'DEV1_EXPERIMENT', True))
+            stack.enter_context(patch.object(worker, 'STANDARD_PIPELINE', True))
             stack.enter_context(patch.object(worker, 'REREAD_ENABLED', True))
             stack.enter_context(patch.object(worker, 'SECOND_READER_ENABLED', enabled, create=True))
             stack.enter_context(patch.object(worker, 'SOURCE_VOTE_ENABLED', False, create=True))
             stack.enter_context(patch.object(worker.MODEL_JOB, 'device', device, create=True))
-            for name in ('release_language_model_before_asr', 'release_cloud_gpu_memory', 'check_cancelled', 'update_job', 'trim_cpu_allocator', 'require_dev1_device'):
+            for name in ('release_language_model_before_asr', 'release_cloud_gpu_memory', 'check_cancelled', 'update_job', 'trim_cpu_allocator', 'require_standard_device'):
                 stack.enter_context(patch.object(worker, name))
             stack.enter_context(patch.object(worker, 'audio_map', return_value='0:a:0'))
             loader = stack.enter_context(patch.object(worker, 'reread_whisper', side_effect=load_error, return_value=model or FakeModel()))
@@ -83,9 +83,9 @@ class SecondReaderTests(unittest.TestCase):
 
     def test_even_when_it_agrees_the_row_stays_unresolved_for_the_existing_rules(self):
         job, rows, *_ = self.run_reread(model=FakeModel('Palabra.'))
-        self.assertEqual(dev1_reread.unresolved_specialist_rows(rows, job['reread_rows'], [1]), set())
+        self.assertEqual(specialist_reread.unresolved_specialist_rows(rows, job['reread_rows'], [1]), set())
         job2, rows2, *_ = self.run_reread(model=FakeModel('Otra.'))
-        self.assertEqual(dev1_reread.unresolved_specialist_rows(rows2, job2['reread_rows'], [1]), set())
+        self.assertEqual(specialist_reread.unresolved_specialist_rows(rows2, job2['reread_rows'], [1]), set())
 
     def test_a_paused_model_a_rented_cpu_server_a_local_gpu_and_the_switch_all_skip_it(self):
         cases = {'paused': dict(paused=True), 'rented cpu server': dict(device='cloud-cpu-vast'), 'other device': dict(device='local-cuda'), 'switch off': dict(enabled=False)}
@@ -150,10 +150,10 @@ class ReportTests(unittest.TestCase):
 class ModelsPageTests(unittest.TestCase):
     def test_large_v2_is_listed_as_the_second_reader_under_review_and_rereading(self):
         model = {'id': 'whisper-large-v2', 'kind': 'faster-whisper', 'name': 'large-v2', 'label': 'Whisper large-v2 (andra läsare)', 'size_gb': 2.9, 'state': 'present'}
-        self.assertEqual(models_card._dev1_function(model)[0], 4)
+        self.assertEqual(models_card._standard_function(model)[0], 4)
         for lang in ('sv', 'en'):
             self.assertNotEqual(i18n.t('models_function_second_reader', lang), 'models_function_second_reader')
-        with patch.dict('os.environ', {'SUBSYNQ_EXPERIMENT': 'dev1'}):
+        with patch.dict('os.environ', {'SUBSYNQ_PIPELINE': 'standard'}):
             html = models_card.render_model_groups([model], 'sv')
         self.assertIn(i18n.t('models_group_review', 'sv'), html)
         self.assertNotIn(i18n.t('models_group_inactive', 'sv'), html)

@@ -116,7 +116,7 @@ def gap_units(gaps, spans):
 
 
 def admit_gap(unit):
-    from dev1_readers import reader_for
+    from language_readers import reader_for
     whisper, qwen, third = (unit.get(key) or {} for key in ('whisper', 'qwen', 'third'))
     language = whisper.get('language')
     strong = (whisper.get('probability') or 0) >= MIN_LANGUAGE_PROBABILITY
@@ -165,7 +165,7 @@ THIRD_ABSTAINS_BELOW = .5      # a third answer under this certainty is no evide
 
 
 def decide_third(unit, third):
-    from dev1_readers import reader_for
+    from language_readers import reader_for
 
     if unit.get('status') != 'unresolved':
         return unit
@@ -231,7 +231,7 @@ ENGLISH_RETRY_WINDOW_SECONDS = 9.
 
 
 def unread_speech_regions(units, rows, total, fallback_by_language=None):
-    from dev1_readers import GENERALIST, reader_for
+    from language_readers import GENERALIST, reader_for
     spans = [(float(row['start']) - .15, float(row['end']) + .15) for row in rows]
     ordered = sorted(units, key=lambda item: item['start'])
     allowed = sorted({unit['language'] for unit in ordered if unit.get('status') == 'candidate' and unit.get('language')})
@@ -309,7 +309,7 @@ def fitting_rows(new_rows, rows, tolerance=.001):
 
 
 def regions(decisions, total, pack_ready=None, *, allow_empty=False):
-    from dev1_readers import reader_for, SPANISH_MEXICAN, GENERALIST
+    from language_readers import reader_for, SPANISH_MEXICAN, GENERALIST
     from forced_alignment import LANGUAGES
     from specialist_translation import language_code
     pending=[r for r in decisions if r['status']=='unresolved']

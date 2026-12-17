@@ -46,8 +46,9 @@ def require(config,*,model_id=None,name=None):
 
 def overlay(status,config):
     selected=choices(config)
+    defaults={m['id']:m.get('paused',False) for m in catalogue(config)}
     models=[]
     for model in status.get('models',[]):
-        value=selected.get(model['id'],model.get('paused',False))
-        models.append({**model,'paused':value,'enabled':False if value else (True if model['id'] in selected else model.get('enabled',True))})
+        value=selected.get(model['id'],model.get('paused',defaults.get(model['id'],False)))
+        models.append({**model,'paused':value,'enabled':False if value else (True if model['id'] in selected and not model.get('optional') else model.get('enabled',True))})
     return {**status,'models':models}

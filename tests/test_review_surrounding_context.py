@@ -22,13 +22,13 @@ def verdict(sample):
 class SurroundingReviewTests(unittest.TestCase):
     def run_audit(self, data, callback, **kwargs):
         history=[]
-        with patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'FOCUSED_REVIEW',True), \
+        with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'FOCUSED_REVIEW',True), \
                 patch.object(worker,'release_language_model_before_asr'), \
                 patch.object(worker,'call_ollama',side_effect=callback):
             worker.assess_translation_quality(data,audit=history,**kwargs)
         return history
 
-    def test_dev1_removes_canonical_translation_bias_without_discarding_a_real_flag(self):
+    def test_standard_removes_canonical_translation_bias_without_discarding_a_real_flag(self):
         data = [
             {'id':0,'start':0.,'end':.8,'source':'What sort of help?','sv':'Vad för hjälp?'},
             {'id':1,'start':1.,'end':1.8,'source':'How about a mechanic?','sv':'En mekaniker?'},
@@ -97,7 +97,7 @@ class SurroundingReviewTests(unittest.TestCase):
             answer['flags']=[{'id':neighbor['id'],'category':'meaning','source_quote':neighbor['source'],
                              'target_quote':neighbor['sv'],'reason':'A context-only id must not become a verdict.'}]
             return {'response':json.dumps(answer)}
-        with patch.object(worker,'DEV1_EXPERIMENT',True),patch.object(worker,'FOCUSED_REVIEW',True), \
+        with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'FOCUSED_REVIEW',True), \
                 patch.object(worker,'release_language_model_before_asr'),patch.object(worker,'call_ollama',side_effect=call):
             with self.assertRaises(worker.TranslationReviewResponseError):
                 worker.assess_translation_quality(data,audit=history)

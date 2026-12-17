@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 sys.path[:0] = ['/app','/ai']
 from test_word545 import cue, words
-import dev1_word_check as wc
+import word_check as wc
 import worker
 from doubtful_report import quality_section
 
@@ -29,7 +29,7 @@ class DiagnosticTiming(unittest.TestCase):
         job={}
         answer=dict(language='en',detected='English',text=text,items=items)
         times=words('blue sea')
-        with patch.dict(os.environ, SUBSYNQ_DEV_WORD_TIMING='1' if enabled else '0'), \
+        with patch.dict(os.environ, SUBSYNQ_WORD_TIMING='1' if enabled else '0'), \
                 patch.object(wc,'MODE','apply'), patch.object(wc,'_paused',return_value=paused), \
                 patch.object(wc,'read_witness',return_value=answer) as read:
             wc.guarded(worker,job,None,'cpu',[row],row,rec,'x',('blue sea','en',times if valid else []),

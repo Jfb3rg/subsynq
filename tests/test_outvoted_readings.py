@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import unittest
@@ -135,6 +136,7 @@ class UnresolvedGrammarTests(unittest.TestCase):
 class ShownModelNameTests(unittest.TestCase):
     """D: reports and logs name the model that ran on the rented server, not the home alias."""
 
+    @classic_pipeline
     def test_rented_server_names(self):
         with patch.object(worker, 'MODEL_NAME', 'gemma3:12b'), patch.object(worker, 'REVIEW_MODEL_NAME', 'gemma4:12b'), \
                 patch.object(worker.MODEL_JOB, 'cloud_models', ('gemma3:27b', 'gemma4:26b'), create=True):
@@ -142,6 +144,7 @@ class ShownModelNameTests(unittest.TestCase):
             self.assertEqual(worker.shown_model_name('gemma4:12b'), 'gemma4:26b')
             self.assertEqual(worker.shown_model_name('other'), 'other')
 
+    @classic_pipeline
     def test_home_names_without_a_rented_server(self):
         with patch.object(worker, 'MODEL_NAME', 'gemma3:12b'), patch.object(worker, 'REVIEW_MODEL_NAME', 'gemma4:12b'), \
                 patch.object(worker.MODEL_JOB, 'cloud_models', None, create=True):

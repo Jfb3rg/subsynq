@@ -27,8 +27,8 @@ class CpuTests(unittest.TestCase):
             for i in [1,2]:
                 db.execute("""INSERT INTO subtitle_jobs(id,media_path,media_name,status,created_at,updated_at,execution_mode)
                              VALUES (?,?,?,'queued',?,?, 'auto')""", (i, f'/tv/{i}',str(i), worker.stamp(), worker.stamp()))
-        for ctx in (patch.multiple(worker,DATABASE=self.db,CONFIG=self.root,DEV1_EXPERIMENT=True),
-                    patch.dict(os.environ,SUBSYNQ_EXPERIMENT='dev1',SUBSYNQ_JOB_PERFORMANCE='1')):
+        for ctx in (patch.multiple(worker,DATABASE=self.db,CONFIG=self.root,STANDARD_PIPELINE=True),
+                    patch.dict(os.environ,SUBSYNQ_PIPELINE='standard',SUBSYNQ_JOB_PERFORMANCE='1')):
             ctx.start()
             self.addCleanup(ctx.stop)
         self.addCleanup(p.finish,self.db)

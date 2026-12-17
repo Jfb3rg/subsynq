@@ -15,9 +15,9 @@ import wave
 sys.path[:0] = ['/app', '/ai']
 import worker as w
 import native_whisper
-import dev1_weak
-import dev1_word_check as c
-from dev1_readers import reader_for
+import weak_speech
+import word_check as c
+from language_readers import reader_for
 
 GPU = c.LOCAL_GPU
 QWEN = 'http://qwen-asr:8091'
@@ -134,7 +134,7 @@ class Lab:
                 raise AssertionError(f'{name} must not run in a local GPU job')
             return fail
         for target, name, value in (
-                (w, 'DEV1_EXPERIMENT', True), (w, 'NATIVE_CUDA_ENABLED', True), (w, 'QWEN_ASR_URL', QWEN),
+                (w, 'STANDARD_PIPELINE', True), (w, 'NATIVE_CUDA_ENABLED', True), (w, 'QWEN_ASR_URL', QWEN),
                 (w, 'QWEN_ASR_ENABLED', True), (w, 'REREAD_ENABLED', True), (w, 'SECOND_READER_ENABLED', True),
                 (w, 'SOURCE_VOTE_ENABLED', True), (w, 'TRANSLATE_URL', 'http://translate:11434/api/generate'),
                 (w, 'WhisperModel', fake), (native_whisper, 'WhisperModel', fake),
@@ -168,7 +168,7 @@ class WeakSpeechOnLocalGpu(unittest.TestCase):
         routing = {'speech': [], 'strict_speech': [], 'units': [], 'audio_sha256': lab.sha}
         with lab.environment():
             models = models or w.SequentialASRModels(None)
-            checks = dev1_weak.recover(w, job, Path('media'), models, GPU, lab.audio, routing, rows, plan,
+            checks = weak_speech.recover(w, job, Path('media'), models, GPU, lab.audio, routing, rows, plan,
                                        Path(self.folder), TOTAL, mode=mode, **kwargs)
         return checks, rows, plan, job
 
@@ -216,7 +216,7 @@ class WeakSpeechOnLocalGpu(unittest.TestCase):
             self.assertEqual(c.block_reason(w, GPU), 'device_unsupported')
         models = NS(remote=object())
         with lab.environment():
-            self.assertEqual(dev1_weak._device_block(w, models, GPU), 'device_unsupported')
+            self.assertEqual(weak_speech._device_block(w, models, GPU), 'device_unsupported')
         self.assertEqual(lab.built, [])
 
     def test_reader_that_is_not_on_cuda_stops_before_the_witness(self):
@@ -356,10 +356,10 @@ class SharedGate(unittest.TestCase):
             self.assertEqual(lab.calls and {p for _, p, _ in lab.calls}, {'/health'})
 
     def test_off_is_silent(self):
-        with patch.object(w, 'DEV1_EXPERIMENT', False):
+        with patch.object(w, 'STANDARD_PIPELINE', False):
             self.assertEqual(c.block_reason(w, GPU), 'off')
         plan = {}
-        self.assertEqual(dev1_weak.recover(w, {}, None, None, GPU, None, {}, [], plan, '.', TOTAL,
+        self.assertEqual(weak_speech.recover(w, {}, None, None, GPU, None, {}, [], plan, '.', TOTAL,
                                            mode='report', unavailable='off'), [])
         self.assertEqual(plan, {})
 

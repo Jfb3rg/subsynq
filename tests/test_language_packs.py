@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -54,9 +55,9 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(packs["NbAiLab/nb-whisper-large"], (True, "no"))
         self.assertEqual(len(packs), 15)
         self.assertEqual(sorted(s.name for s in specs if not s.optional),
-                         sorted(["large-v3", "large-v2", "Qwen/Qwen3-ASR-1.7B", "Qwen/Qwen3-ForcedAligner-0.6B", "silero_vad_v6.onnx", "gemma3:12b", "gemma4:12b",
+                         sorted(["large-v3", "large-v2", "Qwen/Qwen3-ASR-1.7B", "Qwen/Qwen3-ForcedAligner-0.6B", "silero_vad_v6.onnx", "audiojs/mrx", "gemma4:12b",
                                  "translategemma:12b", "speechbrain/lang-id-voxlingua107-ecapa"]))
-        self.assertEqual([s.name for s in specs if s.extra], ["lemuralabs/tamil-asr-qwen3", "translategemma:12b"])
+        self.assertEqual([s.name for s in specs if s.extra], ["lemuralabs/tamil-asr-qwen3", "translategemma:12b", "audiojs/mrx"])
 
 
 class PackFileTests(unittest.TestCase):
@@ -181,6 +182,7 @@ def card_status():
 
 
 class CardTests(unittest.TestCase):
+    @classic_pipeline
     def test_the_pack_has_its_own_card_and_is_not_in_the_main_table(self):
         page = models_card.render_models_page(card_status(), "tok")
         self.assertIn("Språk (frivilliga språkpaket)", page)

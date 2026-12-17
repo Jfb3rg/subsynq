@@ -160,7 +160,7 @@ def safe(fn):
 
 
 def enabled():
-    return os.getenv('SUBSYNQ_EXPERIMENT') == 'dev1' and os.getenv('SUBSYNQ_JOB_PERFORMANCE') == '1'
+    return os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard' and os.getenv('SUBSYNQ_JOB_PERFORMANCE', '1') == '1'
 
 
 def folder(config):
@@ -416,7 +416,7 @@ def service_stage():
 def label(model):
     name = str(model).lower()
     # Resolve specialists before substring matching, e.g. French large-v3.
-    from dev1_readers import READERS, SPANISH_MEXICAN
+    from language_readers import READERS, SPANISH_MEXICAN
     for reader in (*READERS.values(), SPANISH_MEXICAN):
         if model and model in (reader.get('name'), reader.get('local_path')):
             code = reader['id'].replace('-', '_')

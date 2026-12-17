@@ -323,10 +323,10 @@ STRINGS = {
         "en": "The worker has not reported model status yet. Wait a minute and reload the page."},
     "models_col_model": {"sv": "Modell", "en": "Model"},
     "models_col_function": {"sv": "Funktion", "en": "Function"},
-    "models_dev1_intro": {
-        "sv": "Modellerna är ordnade efter funktion i Dev.1. Språkkartan styr vilka läsare som läser ljudet. "
+    "models_standard_intro": {
+        "sv": "Modellerna är ordnade efter funktion i SubSynq. Språkkartan styr vilka läsare som läser ljudet. "
               "Gemma 4 översätter deras avskrift och granskar översättningen. CPU-jobb kör lokalt; moln-GPU-jobb kör AI-modellerna på den hyrda GPU:n.",
-        "en": "Models are ordered by function in Dev.1. The language map selects readers for the audio. "
+        "en": "Models are ordered by function in SubSynq. The language map selects readers for the audio. "
               "Gemma 4 translates their transcript and reviews the translation. CPU jobs run locally; cloud GPU jobs run the AI models on the rented GPU."},
     "models_group_audio": {"sv": "Ljudanalys och språkkartläggning", "en": "Audio analysis and language mapping"},
     "models_group_asr": {"sv": "Avskrift per språk", "en": "Transcription by language"},
@@ -350,7 +350,7 @@ STRINGS = {
     "models_pause": {"sv":"Pausa","en":"Pause"},
     "models_resume": {"sv":"Återuppta","en":"Resume"},
     "models_group_inactive": {"sv":"Ingen aktiv uppgift","en":"No active role"},
-    "models_function_inactive": {"sv":"Behålls för senare beslut; används inte i Dev.1","en":"Kept for a later decision; unused in Dev.1"},
+    "models_function_inactive": {"sv":"Alternativ översättare, inaktiv som standard","en":"Alternative translator, inactive by default"},
     "models_function_specialist_vad": {"sv":"Hittar talpartier efter hela Whisper-avläsningen och vid specialistavskrift","en":"Finds speech after the full Whisper pass and during specialist transcription"},
     "models_function_language_check": {"sv":"Kontrollerar språk i ljudpartier; ger inga undertextord","en":"Checks languages in audio passages; supplies no subtitle words"},
     "models_function_language_check": {"sv":"Ljudbaserad språkgranskning av oklara talpartier","en":"Audio language identification for unclear speech"},
@@ -1003,8 +1003,8 @@ def t(key, lang):
     if key == 'pipeline_writing_desc':
         from subtitle_paths import isolated
         if isolated():
-            return ('Writes a dev1 subtitle beside the video' if lang == 'en'
-                    else 'Skriver en dev1-undertext bredvid videon')
+            return ('Writes a separate subtitle beside the video' if lang == 'en'
+                    else 'Skriver en separat undertext bredvid videon')
     entry = STRINGS.get(key)
     if not entry:
         return key

@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -43,6 +44,7 @@ class WholeFileReviewTests(unittest.TestCase):
                 'flags': [flag_for(row) for row in bad]})}
         return answer, calls
 
+    @classic_pipeline
     def test_a_block_with_three_flagged_cues_no_longer_stops_the_file_and_every_block_is_reviewed(self):
         flagged = {85, 87, 89}                      # 3 of the 12 cues 84-95, as in the episode
         answer, calls = self.reviewer(flagged)
@@ -52,18 +54,21 @@ class WholeFileReviewTests(unittest.TestCase):
         self.assertEqual({row_id for entry in audit for flag in entry.get('flags', []) for row_id in [flag['id']]}, flagged)
         self.assertEqual({row_id for call in calls for row_id in call}, set(range(300)), 'every cue was reviewed')
 
+    @classic_pipeline
     def test_the_old_rule_is_unchanged_without_whole_file_for_example_for_the_english_pass(self):
         answer, calls = self.reviewer({85, 87, 89})
         with patch.object(worker, 'call_ollama', side_effect=answer), self.assertRaisesRegex(worker.SourceQualityError, '3 av 12'):
             worker.assess_translation_quality(rows(300), audit=[])
         self.assertLess(max(row_id for call in calls for row_id in call), 100, 'it stopped at the failing block')
 
+    @classic_pipeline
     def test_a_pervasively_broken_file_still_stops_early(self):
         answer, calls = self.reviewer(set(range(0, 300, 2)))     # every other cue
         with patch.object(worker, 'call_ollama', side_effect=answer), self.assertRaisesRegex(worker.SourceQualityError, 'granskade repliker är tydligt trasiga'):
             worker.assess_translation_quality(rows(300), audit=[], whole_file=True)
         self.assertLess(max(row_id for call in calls for row_id in call), 60)
 
+    @classic_pipeline
     def test_a_few_scattered_flags_in_a_long_file_are_not_pervasive(self):
         answer, _ = self.reviewer({3, 90, 200})
         with patch.object(worker, 'call_ollama', side_effect=answer):
@@ -82,18 +87,22 @@ class ReviewOnlyFlaggedWindowsTests(unittest.TestCase):
             result = worker.assess_translation_quality(rows(count), audit=[], whole_file=True, only_ids=only_ids)
         return result, calls
 
+    @classic_pipeline
     def test_a_repaired_cue_is_reviewed_with_its_neighbours_only(self):
         _, calls = self.run_windows({150})
         self.assertEqual(calls, [[149, 150, 151]])
 
+    @classic_pipeline
     def test_separate_windows_are_separate_contiguous_blocks_and_neighbouring_ones_are_joined(self):
         _, calls = self.run_windows({20, 150, 152})
         self.assertEqual(calls, [[19, 20, 21], [149, 150, 151, 152, 153]])
 
+    @classic_pipeline
     def test_the_edges_of_the_file_are_clipped(self):
         _, calls = self.run_windows({0, 299})
         self.assertEqual(calls, [[0, 1], [298, 299]])
 
+    @classic_pipeline
     def test_a_long_run_is_split_into_blocks_of_twelve_with_two_cues_of_overlap(self):
         _, calls = self.run_windows(set(range(40, 60)))
         self.assertEqual(calls, [list(range(39, 51)), list(range(49, 61))])      # cues 39-60: two blocks of twelve, two cues shared
@@ -135,15 +144,18 @@ class FlowTests(unittest.TestCase):
             saved = json.loads((Path(folder) / 'job-9.json').read_text(encoding='utf-8'))
         return error, saved, job, seen, repair
 
+    @classic_pipeline
     def test_a_long_file_is_reviewed_in_full_then_re_reviewed_at_the_flagged_cues_and_then_confirmed_in_full(self):
         _, _, _, seen, repair = self.run_flow(300, [10, 90, 200], [], final=True)
         self.assertEqual([(call['whole_file'], call.get('only_ids')) for call in seen['reviews']], [(True, None), (True, {10, 90, 200}), (True, None)])
         self.assertEqual({flag['id'] for flag in repair.call_args.args[2]}, {10, 90, 200})
 
+    @classic_pipeline
     def test_a_short_file_is_re_reviewed_in_full_straight_away_as_before(self):
         _, _, _, seen, _ = self.run_flow(40, [3], [], final=True)
         self.assertEqual([(call['whole_file'], call.get('only_ids')) for call in seen['reviews']], [(True, None), (True, None)])
 
+    @classic_pipeline
     def test_what_the_quick_check_misses_the_full_confirmation_still_finds(self):
         error, saved, job, seen, _ = self.run_flow(300, [10], [[], [77]], final=False)
         self.assertIsNotNone(error, 'a cue the full review flags after the repair fails the attempt, the quick check was clean')
@@ -153,6 +165,7 @@ class FlowTests(unittest.TestCase):
         self.assertEqual([item['id'] for item in saved['doubtful']], [77], 'in the last attempt a single one is kept and reported')
         self.assertIn('final_review', saved)
 
+    @classic_pipeline
     def test_a_quick_check_that_already_reaches_the_limit_fails_without_the_full_review(self):
         error, _, _, seen, _ = self.run_flow(300, [10], [[100 + 12 * i for i in range(15)]], final=True)
         self.assertIsNotNone(error)
@@ -168,6 +181,7 @@ class FlowTests(unittest.TestCase):
             worker.review_and_save_translation({'id': 9}, source, target_key='en', target_language='English')
         self.assertEqual(calls, [{'target_key': 'en', 'target_language': 'English', 'whole_file': False}])
 
+    @classic_pipeline
     def test_remaining_findings_count_against_the_whole_file_not_a_block(self):
         limit = worker.doubtful_limit(300)
         self.assertEqual(limit, 15)
@@ -179,6 +193,7 @@ class FlowTests(unittest.TestCase):
         error, _, _, _, _ = self.run_flow(300, list(range(10, 100, 7)), [10], final=False, soft=True)
         self.assertIsNotNone(error, 'the first attempt still fails so that the refused wordings get their one new translation')
 
+    @classic_pipeline
     def test_a_cue_with_a_damaged_source_is_not_repaired_but_counts_against_the_limit(self):
         error, saved, _, seen, repair = self.run_flow(300, [10, 50], [], final=True, categories={50: 'source_uncertain'})
         self.assertIsNone(error)
@@ -187,6 +202,7 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(seen['reviews'][1].get('only_ids'), {10})
         self.assertIsNone(seen['reviews'][2].get('only_ids'), 'and the file is confirmed in full')
 
+    @classic_pipeline
     def test_only_damaged_sources_flagged_means_no_repair_and_the_same_limit(self):
         error, saved, _, _, repair = self.run_flow(300, [50], [], final=True, categories={50: 'source_uncertain'})
         self.assertIsNone(error)
@@ -195,6 +211,7 @@ class FlowTests(unittest.TestCase):
         error, _, _, _, _ = self.run_flow(300, [50], [], final=False, categories={50: 'source_uncertain'})
         self.assertIsNotNone(error, 'not the last attempt: the translation gets its one new try first')
 
+    @classic_pipeline
     def test_a_pervasive_failure_in_the_first_review_stops_before_any_repair(self):
         source = rows(60)
 
@@ -262,6 +279,7 @@ class ClusterTests(unittest.TestCase):
             saved = json.loads((Path(folder) / 'job-9.json').read_text(encoding='utf-8'))
         return error, saved, seen, source
 
+    @classic_pipeline
     def test_a_cluster_is_translated_afresh_as_a_block_and_the_file_passes_when_it_is_clean_after_that(self):
         error, saved, seen, source = self.flow([])
         self.assertIsNone(error)
@@ -277,6 +295,7 @@ class ClusterTests(unittest.TestCase):
         self.assertIn('cluster_review', saved)
         self.assertNotIn('doubtful', saved)
 
+    @classic_pipeline
     def test_a_cluster_that_is_still_there_refuses_the_file_even_though_the_count_is_far_below_the_limit(self):
         error, saved, seen, _ = self.flow([10, 11, 12])
         self.assertIsNotNone(error)
@@ -284,6 +303,7 @@ class ClusterTests(unittest.TestCase):
         self.assertIn('också efter att blocket översatts om', str(error))
         self.assertEqual(saved['status'], 'unusable')
 
+    @classic_pipeline
     def test_new_cluster_errors_in_previously_clean_neighbours_are_still_refused(self):
         error, saved, seen, _ = self.flow([13, 14, 15])
         self.assertIsNotNone(error)
@@ -302,6 +322,7 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(refused[34], ['Jag hanterar mycket damm.'])
         self.assertEqual(before, original)
 
+    @classic_pipeline
     def test_a_cluster_of_damaged_sources_cannot_be_helped_by_a_new_translation(self):
         error, saved, seen, _ = self.flow([], categories={10: 'source_uncertain', 11: 'source_uncertain', 12: 'source_uncertain'},
                                           first=[10, 11, 12], full=[10, 11, 12])

@@ -1,4 +1,5 @@
 """Real free readings: language selection is not approval of source words."""
+from pipeline_profiles import classic_pipeline
 import copy
 import json
 import sys
@@ -66,6 +67,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertFalse(f['job']['reread_language_evidence'][0]['source_words_approved'])
         self.assertEqual(f['rows'],before)
 
+    @classic_pipeline
     def test_real_local_english_does_not_license_copying_words_from_the_previous_row(self):
         f=fixture()['german'];before=copy.deepcopy(f['rows'])
         with tempfile.NamedTemporaryFile() as media:

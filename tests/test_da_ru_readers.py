@@ -1,5 +1,5 @@
 import unittest
-import dev1_readers as readers
+import language_readers as readers
 import models_card
 class DanishRussianTests(unittest.TestCase):
  def test_specialists_follow_the_language_map(self):
@@ -19,4 +19,4 @@ class DanishRussianTests(unittest.TestCase):
    reader=readers.READERS[language]
    self.assertTrue(reader['cloud_reader']);self.assertEqual(len(reader['revision']),40)
    self.assertTrue(reader['local_path'].startswith('/models/hf-files/'))
-   self.assertEqual(models_card._dev1_function({'id':id})[0],1)
+   self.assertEqual(models_card._standard_function({'id':id})[0],1)

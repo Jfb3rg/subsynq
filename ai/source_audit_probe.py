@@ -241,7 +241,7 @@ def main():
     parser.add_argument('--expect-clear', action='store_true', help='Fail the diagnostic if the saved source receives any finding.')
     parser.add_argument('--reread', action='store_true', help='Source audit and acoustic reread, output only in /results.')
     parser.add_argument('--ids', nargs='+', type=int, help='Explicit saved row IDs for an acoustic diagnostic, without source audit.')
-    parser.add_argument('--qwen-url', help='Existing Dev Qwen endpoint; no new models or service.')
+    parser.add_argument('--qwen-url', help='Existing SubSynq Qwen endpoint; no new models or service.')
     args = parser.parse_args()
     saved = json.loads(Path(args.report).read_text(encoding='utf-8'))
     if args.cluster_retry_check:

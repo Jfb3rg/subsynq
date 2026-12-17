@@ -139,8 +139,8 @@ class UnraidTemplateTests(unittest.TestCase):
         self.assertIn(f"--memory={self.compose['qwen-asr']['mem_limit']}", load("subsynq-qwen-asr")[0].findtext("ExtraParams"))
         self.assertIn(f"--memory={self.compose['translate-engine']['mem_limit']}",
                       load("subsynq-translate-engine")[0].findtext("ExtraParams"))
-        for name in ("subsynq-qwen-asr", "subsynq-translate-engine"):
-            self.assertIn("--cpus=6", load(name)[0].findtext("ExtraParams"))
+        for service in ("qwen-asr", "translate-engine"):
+            self.assertIn(f"--cpus={self.compose[service]['cpus']}", load("subsynq-" + service)[0].findtext("ExtraParams"))
 
     def test_the_workflow_tests_first_then_publishes_the_three_images_from_main_only(self):
         workflow = self.workflow

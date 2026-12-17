@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import sys
 import tempfile
@@ -309,6 +310,7 @@ class SafetyNetTests(unittest.TestCase):
                 result = error
         return result, job, calls, release, update
 
+    @classic_pipeline
     def test_a_source_that_kb_whisper_read_and_the_checks_refused_is_read_again_with_large_v3(self):
         refused = worker.TranslationQualityError('Undertexten har kvar konkreta fel')
         result, job, calls, release, update = self.run_net(KB_JOB, [refused, 'KLAR'])
@@ -322,10 +324,12 @@ class SafetyNetTests(unittest.TestCase):
         for stale in ('forced_reading_choice',):
             self.assertNotIn(stale, job)
 
+    @classic_pipeline
     def test_a_refused_source_error_is_retried_the_same_way(self):
         result, job, calls, _, _ = self.run_net(KB_JOB, [worker.SourceQualityError('för många trasiga repliker'), 'KLAR'])
         self.assertEqual((result, len(calls)), ('KLAR', 2))
 
+    @classic_pipeline
     def test_the_retry_is_made_once_and_its_own_failure_stands(self):
         second = worker.TranslationQualityError('samma fel igen')
         result, job, calls, _, _ = self.run_net(KB_JOB, [worker.TranslationQualityError('första'), second])

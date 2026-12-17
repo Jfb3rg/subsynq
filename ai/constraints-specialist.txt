@@ -1,4 +1,4 @@
-# Native Parakeet in the isolated Dev.1 ASR image; retain Qwen's Torch/Transformers ABI.
+# Native Parakeet in the isolated SubSynq ASR image; retain Qwen's Torch/Transformers ABI.
 torch==2.9.1
 torchaudio==2.9.1
 transformers==4.57.6

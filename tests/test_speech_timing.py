@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import sys
 import unittest
 import json
@@ -41,6 +42,7 @@ class SpeechTimingTests(unittest.TestCase):
         again, _ = pad_reading_time(fixed, spans, 10.)
         self.assertEqual(again, fixed, 'repeating a review must not add another second')
 
+    @classic_pipeline
     def test_saved_quality_source_and_actual_srt_use_the_same_display_end(self):
         import worker
         row = {'id': 32, 'start': 103.84, 'end': 104.34, 'source': "It's showtime.", 'sv': 'Nu börjar föreställningen.'}
@@ -65,6 +67,7 @@ class SpeechTimingTests(unittest.TestCase):
             self.assertIn('00:01:43,840 --> 00:01:45,140', output.read_text())
             self.assertEqual(quality['reading_time'], job['reading_time']['sv'])
 
+    @classic_pipeline
     def test_padding_does_not_hide_a_failed_quality_verdict(self):
         import worker
         rows = [{'id': 32, 'start': 103.84, 'end': 104.34, 'source': "It's showtime.", 'sv': 'En felaktig mening.'}]

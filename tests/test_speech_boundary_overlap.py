@@ -1,5 +1,5 @@
 import unittest
-import dev1_readers as readers
+import language_readers as readers
 class SpeechBoundaryTests(unittest.TestCase):
  def test_native_word_crossing_detected_onset_retains_exact_text_and_times(self):
   region={'start':0.,'end':40.,'language':'es','reader':readers.READERS['es'],'speech_spans':[{'start':30.,'end':31.812}]}

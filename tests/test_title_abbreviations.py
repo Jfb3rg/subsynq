@@ -2,14 +2,14 @@ import sys
 import unittest
 
 sys.path[:0] = ['/app', '/ai']
-import dev1_readers
-from test_dev1_readers import language_map
+import language_readers
+from test_language_readers import language_map
 
 
 def rows_of(items, text=None):
-    region = dev1_readers.plan(language_map())[0]
+    region = language_readers.plan(language_map())[0]
     text = text or ' '.join(word for word, _, _ in items)
-    return dev1_readers.timed_rows({'text': text, 'items': [{'text': w, 'start': s, 'end': e} for w, s, e in items]}, region)
+    return language_readers.timed_rows({'text': text, 'items': [{'text': w, 'start': s, 'end': e} for w, s, e in items]}, region)
 
 
 class TitleTests(unittest.TestCase):

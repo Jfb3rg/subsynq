@@ -1,3 +1,4 @@
+from pipeline_profiles import classic_pipeline
 import json
 import os
 import sys
@@ -105,6 +106,7 @@ class ParallelReviewTests(unittest.TestCase):
             self.assertTrue(worker.assess_translation_quality(rows(count), audit=audit, whole_file=True))
         return audit, threads
 
+    @classic_pipeline
     def test_three_parts_find_exactly_the_flags_the_one_after_the_other_review_finds(self):
         serial, serial_threads = self.review(1)
         parallel, parallel_threads = self.review(3)
@@ -115,10 +117,12 @@ class ParallelReviewTests(unittest.TestCase):
         self.assertEqual(found(parallel), self.FLAGGED)
         self.assertEqual({row_id for entry in parallel for row_id in entry['ids']}, set(range(300)), 'every cue was reviewed')
 
+    @classic_pipeline
     def test_a_short_file_or_the_quick_re_review_is_not_split(self):
         _, threads = self.review(3, count=100)
         self.assertEqual(len(threads), 1)
 
+    @classic_pipeline
     def test_the_checks_that_need_the_whole_file_run_once_not_per_part(self):
         answer_calls = []
         with patch.object(worker, 'FOCUSED_REVIEW', True), patch.object(worker, 'LLM_PARALLEL', 3), patch.object(worker, 'MODEL_JOB') as state, \
@@ -160,6 +164,7 @@ class ParallelTranslationTests(unittest.TestCase):
             result = worker.translate({'id': -1}, rows(count))
         return result, progress, peak[0]
 
+    @classic_pipeline
     def test_a_long_file_translated_in_parts_gives_the_same_rows_in_the_same_order(self):
         serial, _, serial_peak = self.translate(1)
         parallel, progress, parallel_peak = self.translate(3)
@@ -168,6 +173,7 @@ class ParallelTranslationTests(unittest.TestCase):
         self.assertEqual(serial_peak, 1)
         self.assertGreaterEqual(parallel_peak, 3, 'the three parts were translated at the same time')
 
+    @classic_pipeline
     def test_progress_counts_every_batch_once(self):
         _, progress, _ = self.translate(3)
         parts = [args[3] for args in progress]
@@ -175,6 +181,7 @@ class ParallelTranslationTests(unittest.TestCase):
         self.assertTrue(parts[-1].endswith('del 14 av 14'), parts[-1])
         self.assertEqual([args[2] for args in progress], sorted(args[2] for args in progress), 'the progress only goes forward')
 
+    @classic_pipeline
     def test_the_spoken_swedish_rows_of_every_part_are_all_kept(self):
         def identify(part_rows, call):
             return {row['id'] for row in part_rows if row['id'] % 100 == 0}
