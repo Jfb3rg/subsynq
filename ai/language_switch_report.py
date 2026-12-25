@@ -132,19 +132,23 @@ def route_confirmed_pauses(units, report, strict_speech, check):
                                for span in strict_speech) for start, end in sides)):
             continue
         choices.append((index, at, candidate, sides, [side['language'] for side in candidate['sides']]))
-    return route_verified_splits(units, choices, check, 'verified_pause_language_switch')
+    result = route_verified_splits(units, choices, check, 'verified_pause_language_switch')
+    if 'budget' in report:
+        report['budget']['recovered'] = sum(bool(c.get('used_for_routing')) for c in report['checks']
+                                             if c.get('method') == 'pause')
+    return result
 
 
 def route_verified_splits(units, choices, check, basis):
     from language_map import MIN_LANGUAGE_PROBABILITY
+    from language_regions import language_conflict
 
     requests, eligible = [], []
     for index, at, candidate, sides, languages in choices:
         unit = units[index]
-        if any(obs.get('language') and obs['language'] != language
-               and (obs.get('language_probability') or 0) >= MIN_LANGUAGE_PROBABILITY
-               and min(end, obs['end']) - max(start, obs['start']) >= MIN_LOCAL_SPEECH_SECONDS
-               for (start, end), language in zip(sides, languages) for obs in unit.get('native_observations') or []):
+        # E4/A12: the common conflict rule (risk and audio limit) for every language on each exact side.
+        if any(language_conflict(unit, language, start, end) for (start, end), language in zip(sides, languages)):
+            candidate['switch_rejected'] = 'native_language_conflict'
             continue
         requests.extend({**flank(start, end), 'strict_vad_speech': True, 'vad_speech': True}
                         for start, end in sides)
@@ -179,8 +183,10 @@ def collect(worker, job, audio, units, total, check):
     prepared = []
     flanks = []
     # Check competing language evidence before reporting switches that are already routed.
-    prioritized = sorted(scopes, key=lambda scope: scope['current_boundary'] is not None)
-    for scope in prioritized[:MAX_SCOPES]:
+    from speech_intervals import distribute
+    stats = {}
+    for scope in distribute(scopes, MAX_SCOPES, stats, risk=lambda r: r['current_boundary'] is None):
+        stats['performed'] += 1
         mode, points = probe_points(scope, short_speech(worker, job, audio, scope))
         prepared.append((scope, mode, points))
         for at in points:
@@ -192,4 +198,4 @@ def collect(worker, job, audio, units, total, check):
         checks.append(choose_boundary(scope, mode, points, answers[:count]))
         answers = answers[count:]
     return {'status': 'complete', 'elapsed_seconds': round(monotonic()-started, 2),
-            'available_scopes': len(scopes), 'checks': checks}
+            'available_scopes': len(scopes), 'checks': checks, 'budget': stats}

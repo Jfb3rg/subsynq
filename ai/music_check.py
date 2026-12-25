@@ -40,15 +40,31 @@ def candidate(unit):
     return bool(words)
 
 
-def check(worker, job, audio, decisions, *, path=MODEL, remote=None):
+def check(worker, job, audio, decisions, *, path=MODEL, remote=None, device=None):
     from cloud_runtime import CloudRequestError, music_measurements
-    from model_pause import ModelPaused
-    selected = [(i, u) for i, u in enumerate(decisions) if candidate(u)][:MAX_CHECKS]
-    info = {'model': 'MRX', 'checked': [], 'recognized': 0, 'device': 'cuda' if remote is not None else 'cpu'}
-    if not selected or (remote is None and not path.is_file()):
-        return decisions, info
+    from model_pause import ModelPaused, ModelStatusUnknown
+    from speech_intervals import distribute, skip_selected
+    stats = job.setdefault('language_reader_plan', {}).setdefault('budgets', {})['music'] = {}
+    choices = [dict(u, index=i) for i,u in enumerate(decisions) if candidate(u)]
+    selected = [(u['index'], decisions[u['index']]) for u in distribute(
+        choices, MAX_CHECKS, stats, risk=lambda r: r['end']-r['start'])]
+    device = device or ('cloud-gpu' if remote is not None else 'cpu')
+    cloud = device.startswith('cloud-')
+    info = {'model': 'MRX', 'checked': [], 'recognized': 0, 'device': 'cpu' if device == 'cpu' else 'cuda'}
+    if not selected:
+        return decisions, dict(info, reason='no_candidates')
+    measuring = False
     try:
+        worker.check_cancelled(job['id'])
         worker.require_active_model(model_id=MODEL_ID)
+        if cloud != (remote is not None):
+            raise CloudRequestError('Musikkontrollen saknar anslutning för valt körsätt.')
+        if not cloud and device not in ('cpu', 'nvidia-cuda'):
+            stats['reason'] = 'unsupported_device'
+            return decisions, dict(info, reason='unsupported_device')
+        if not cloud and not path.is_file():
+            stats['reason'] = 'missing_model'
+            return decisions, dict(info, reason='missing_model')
         windows = []
         with wave.open(str(audio), 'rb') as wav:
             if (wav.getframerate(), wav.getsampwidth(), wav.getnchannels()) != (PCM_RATE, 2, 1):
@@ -64,9 +80,17 @@ def check(worker, job, audio, decisions, *, path=MODEL, remote=None):
                     if len(data) != 2 * (right - left):
                         raise ValueError('Musikanalysen fick avbrutet ljud.')
                     windows.append((data, start - left, end - left))
-        if remote is not None:
+        measuring = True
+        stats['performed'] = len(selected)
+        if cloud:
             remote.ensure_runtime()
             scores = music_measurements(remote.base_url, windows)
+            worker.check_cancelled(job['id'])
+        elif device == 'nvidia-cuda':
+            from cloud_mrx import run
+            from cloud_runtime import music_payload, music_scores
+            clips, body = music_payload(windows)
+            scores = music_scores(clips, run(path, body, local=True))
             worker.check_cancelled(job['id'])
         else:
             import onnxruntime as ort
@@ -93,15 +117,25 @@ def check(worker, job, audio, decisions, *, path=MODEL, remote=None):
                 result[i] = {**unit, 'status': 'no_identified_speech', 'basis': UNVERIFIED_DIALOGUE,
                              'music_evidence': record}
                 info['recognized'] += 1
+        stats['recovered'] = info['recognized']
         return result, info
     except worker.JobCancelled:
         raise
     except ModelPaused:
-        info['paused'] = True
-        return decisions, info
+        stats['reason'] = 'paused'
+        return decisions, dict(info, paused=True, reason='paused')
+    except ModelStatusUnknown as error:
+        stats['reason'] = 'unavailable'
+        return decisions, dict(info, reason='unavailable', detail=str(error))
     except Exception as error:
-        if remote is not None:
+        if cloud and (measuring or isinstance(error, CloudRequestError)):
             raise CloudRequestError(f'Moln-GPU: musikkontrollen misslyckades. {error}') from error
         # A local read failure leaves the existing language evidence intact.
-        info.update(error=type(error).__name__, recognized=0)
+        stats['reason'] = 'measurement_failed' if measuring else 'invalid_pcm'
+        info.update(error=type(error).__name__, recognized=0,
+                    reason='measurement_failed' if measuring else 'invalid_pcm', detail=str(error)[:200])
         return decisions, info
+    finally:
+        if not measuring and stats.get('reason'):
+            for _, item in selected:
+                skip_selected(stats, item, stats['reason'])

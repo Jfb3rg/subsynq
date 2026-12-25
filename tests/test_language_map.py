@@ -138,6 +138,45 @@ class WorkerLanguageMapTests(unittest.TestCase):
         reader.transcribe.return_value=(iter(segments),SimpleNamespace(duration=38.,language='en',language_probability=.99))
         return source,models,reader
 
+    def test_deferred_map_identity_on_disk_and_in_memory(self):
+        import language_unit_cache as cache
+        with tempfile.TemporaryDirectory() as folder, patch.object(worker, 'STANDARD_PIPELINE', True), \
+                patch.object(worker, 'defer_primary_model', return_value=True), \
+                patch.object(worker, 'LANGUAGE_MAP_DIR', Path(folder)/'reports'), \
+                patch.object(cache, 'primary_revision', return_value='a'*40) as revision, \
+                patch.object(worker, 'routing_speech_spans', return_value=[]) as vad:
+            source, models, reader = self.setup_reader(folder)
+            job = {'id': -991}
+            first, _ = self.run_map(source, folder, job, models)
+            for next_job in (job, {'id': -992}):
+                saved, extract = self.run_map(source, folder, next_job, models)
+                self.assertEqual(saved, first)
+                extract.assert_not_called()
+            self.assertEqual(vad.call_count, 1)
+            reader.transcribe.assert_called_once()
+            for field, corrupt in [('pause_map', {}), ('audio_timeline', ['x']), ('languages', []),
+                                   ('primary_revision', None), ('inventory_digest', '')]:
+                bad = dict(first, **{field:corrupt})
+                self.assertFalse(cache.matches_primary(bad, 'a'*40, True))
+            self.assertFalse(cache.matches_primary(first, None, True))
+            revision.return_value = 'b'*40
+            # Refresh only the reader to keep the media fingerprint unchanged.
+            reader.reset_mock()
+            reader.transcribe.return_value = (iter([]), SimpleNamespace(duration=38.,language='en',language_probability=.99))
+            changed, extract = self.run_map(source, folder, job, models)
+            self.assertEqual(changed['primary_revision'], 'b'*40)
+            extract.assert_called_once()
+            reader.transcribe.assert_called_once()
+            job['audio_choice'] = dict(index=2)
+            models.create_whisper.side_effect = worker.JobCancelled('stop')
+            with self.assertRaises(worker.JobCancelled):
+                self.run_map(source, folder, job, models)
+            self.assertEqual(job['language_map']['status'], 'incomplete')
+            from model_pause import ModelPaused
+            with patch.object(worker, 'MODEL_JOB', SimpleNamespace()), patch('model_pause.require', side_effect=ModelPaused('paused')):
+                with self.assertRaises(ModelPaused):
+                    self.run_map(source, folder, {'id':-993}, models)
+
     def test_pipeline_pause_map_survives_whole_track_scan_and_cache(self):
         with tempfile.TemporaryDirectory() as folder:
             source, models, reader = self.setup_reader(folder)

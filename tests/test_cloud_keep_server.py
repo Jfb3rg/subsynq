@@ -138,12 +138,14 @@ class UnloadCloudModelsTests(unittest.TestCase):
         sent = []
 
         def urlopen(request, timeout=0):
+            if request.full_url.endswith('/ollama/api/ps'):
+                return self.Reply({'models': []})
             sent.append((request.full_url, request.get_method(), json.loads(request.data)))
             if error:
                 raise error
             return self.Reply(reply if reply is not None else {'done_reason': 'unload'})
         with patch.object(worker, 'install_tls_opener'), patch.object(worker, 'reset_opener') as reset, \
-                patch.object(worker.urllib.request, 'urlopen', side_effect=urlopen):
+                patch.object(worker.MODEL_JOB, 'cloud_loaded', None, create=True), patch.object(worker.urllib.request, 'urlopen', side_effect=urlopen):
             result = worker.unload_cloud_models('https://cloud:41000/token', 'ctx', models)
         reset.assert_called_once_with()
         return result, sent
@@ -493,13 +495,17 @@ class PriceLimitTests(unittest.TestCase):
         self.assertEqual(self.limit({'max_hourly': 0.5}), 0.5)
         self.assertEqual(self.limit({'max_hourly': 5}), worker.CLOUD_MAX_USD_PER_HOUR)
 
-    def test_no_or_unusable_limit_means_the_fixed_ceiling(self):
-        for profile in ({}, {'max_hourly': None}, {'max_hourly': 0}, {'max_hourly': 'abc'}, {'max_hourly': -1}):
-            self.assertEqual(self.limit(profile), worker.CLOUD_MAX_USD_PER_HOUR, profile)
+    def test_only_empty_limits_mean_the_fixed_ceiling(self):
+        for profile in ({}, {'max_hourly': None}):
+            self.assertEqual(self.limit(profile), worker.CLOUD_MAX_USD_PER_HOUR)
+        for invalid in (0, 'abc', -1, True, float('nan'), float('inf')):
+            with self.assertRaises(ValueError):
+                self.limit({'max_hourly': invalid})
 
-    def test_an_unreadable_plan_means_the_fixed_ceiling(self):
+    def test_an_unreadable_plan_stops_the_purchase(self):
         with patch.object(worker, 'load_cloud_profile', side_effect=sqlite3.OperationalError('no table')):
-            self.assertEqual(worker.cloud_price_limit(), worker.CLOUD_MAX_USD_PER_HOUR)
+            with self.assertRaises(RuntimeError):
+                worker.cloud_price_limit()
 
 
 class RentalChoiceTests(KeepServerBase):

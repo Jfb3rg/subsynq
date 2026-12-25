@@ -120,7 +120,8 @@ class ForeignContextTests(unittest.TestCase):
         row['source']='Changed source.'
         self.assertIsNone(worker.reread_row_language({},[row],row))
 
-    def test_actual_context_reader_is_unhinted_bounded_and_never_repeats_a_row(self):
+    @patch('model_pause.choices', return_value={'whisper-large-v2': False})
+    def test_actual_context_reader_is_unhinted_bounded_and_never_repeats_a_row(self, active_v2):
         sample=fixture();record=sample['record']
         next(r for r in record['readings'] if r['name']=='qwen')['language']='English'
         calls=[]

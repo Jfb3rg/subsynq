@@ -351,11 +351,10 @@ def subtitle_text(content):
 
 
 def mark_in_library(database, media_path):
-    """The stored library row of a file that just got a subtitle from OpenSubtitles shows it at once (no scan needed). Never raises:
-    the subtitle is saved either way and the next scan sees it."""
+    import contextlib
     import sqlite3
     try:
-        with sqlite3.connect(database, timeout=10) as db:
+        with contextlib.closing(sqlite3.connect(database, timeout=10)) as connection, connection as db:
             row = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
             if not row:
                 return
@@ -374,12 +373,7 @@ def target_path(media_path):
     return media.with_name(media.stem + SUFFIX)
 
 
-def fetch(config, media_path, user_agent, *, opener=None, speech=None):
-    """Find, download and write the subtitle for exactly this file. Returns {'path', 'how', 'release', 'remaining'}; raises
-    OpenSubtitlesError (with the reason) when nothing safe was found or something failed. Never touches any other subtitle.
-
-    `speech(media) -> (speech intervals, windows)` is the worker's speech detector; without it a file that needs the timing check
-    raises NeedsTimingCheck, so the web server can hand it to the worker."""
+def fetch(config, media_path, user_agent, *, opener=None, speech=None, expected_video=None):
     from subtitle_paths import isolated
     if isolated():
         raise OpenSubtitlesError('SubSynq hanterar bara separat undertexter; OpenSubtitles är inte aktiverat i försöket.')
@@ -389,6 +383,11 @@ def fetch(config, media_path, user_agent, *, opener=None, speech=None):
     media = Path(media_path)
     if not media.is_file():
         raise OpenSubtitlesError('Videofilen finns inte.')
+    from subtitle_publication import locked, video_id
+    from subtitle_paths import ambiguous_target
+    version = video_id(media)
+    if (expected_video and expected_video != version) or ambiguous_target(media, full_name=False):
+        raise OpenSubtitlesError('Videon har ändrats eller delar undertextens filnamn med en annan video.')
     client = Client(settings, user_agent, opener=opener)
     client.login()
     by_hash = client.search(moviehash=movie_hash(media))
@@ -428,9 +427,21 @@ def fetch(config, media_path, user_agent, *, opener=None, speech=None):
         content, remaining = client.download(candidate['file_id'])
         text = subtitle_text(content)
     target = target_path(media)
-    temporary = target.with_name(f'.{target.name}.{os.getpid()}.tmp')
-    temporary.write_text(text, encoding='utf-8')
-    os.replace(temporary, target)
+    import tempfile
+    with locked(target.parent) as directory:
+        if version != video_id(media) or ambiguous_target(media, full_name=False) or os.path.lexists(target):
+            raise OpenSubtitlesError('Videon har ändrats eller undertexten finns redan.')
+        fd, name = tempfile.mkstemp(dir=target.parent, suffix='.part')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                stream.write(text)
+                stream.flush()
+                os.fchmod(fd, 0o664)
+                os.fsync(fd)
+            os.link(name, target)
+            os.fsync(directory)
+        finally:
+            os.unlink(name)
     how = candidate['how']
     if timing and (timing['offset'] or timing['scale'] != 1.0):
         how += f" (flyttad {timing['offset']:+.1f} s" + (f", hastighet {timing['scale']:.3f}" if timing['scale'] != 1.0 else '') + ')'
@@ -510,8 +521,7 @@ def enabled(config):
     return value
 
 
-def render_button(media_path, token, *, return_kind='', return_show=''):
-    """The "Hämta från OpenSubtitles" button for one file (queue history and the library lists)."""
+def render_button(media_path, token, *, return_kind='', return_show='', track_choice=''):
     from html import escape
     return ("<form action='/jobs/opensubtitles' method='post' class='preserve-seasons' "
             "onsubmit=\"return confirm('Hämta en svensk undertext från OpenSubtitles för exakt den här filen? Det räknas mot din "
@@ -520,4 +530,5 @@ def render_button(media_path, token, *, return_kind='', return_show=''):
             f"<input type='hidden' name='media_path' value='{escape(media_path or '', quote=True)}'>"
             + (f"<input type='hidden' name='return_kind' value='{escape(return_kind, quote=True)}'>" if return_kind else '')
             + (f"<input type='hidden' name='return_show' value='{escape(return_show, quote=True)}'>" if return_show else '')
+            + track_choice
             + "<button type='submit' class='small-button'>Hämta från OpenSubtitles</button></form>")

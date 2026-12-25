@@ -49,9 +49,12 @@ class SwitchReportTests(unittest.TestCase):
                 languages = ('en', 'en') if wrong_language else ('en', 'fr')
                 return [{**req, **admitted(lang)} for req,lang in zip(requests,languages)]
 
-            return route_continuous([unit], report, speech, read, verify), report
+            report['budget'] = dict(recovered=0)
+            source = switches.route_confirmed_pauses([unit], report, speech, verify)
+            return route_continuous(source, report, speech, read, verify), report
 
         split, report = replay()
+        self.assertEqual((report['budget']['recovered'], report['word_budget']['recovered']), (0, 1))
         self.assertEqual([(r['reader']['id'],r['start'],r['end']) for r in regions(split,16.)],
                          [('parakeet-en-v2',4.,8.), ('whisper-french',8.,12.)])
         self.assertTrue(all('text' not in unit for unit in split))
@@ -87,7 +90,9 @@ class SwitchReportTests(unittest.TestCase):
             self.assertEqual([(r['context_start'], r['context_end']) for r in requests], [(4., 8.), (8., 12.)])
             return [{**request, **admitted(lang), 'vad_missed': True} for request, lang in zip(requests, ('en', 'fr'))]
 
+        report['budget'] = dict(recovered=0)
         result = switches.route_confirmed_pauses([unit], report, speech, verify)
+        self.assertEqual(report['budget']['recovered'], 1)
         planned = regions(result, 16.)
         self.assertEqual([(r['reader']['id'], r['owner_start'], r['owner_end']) for r in planned],
                          [('parakeet-en-v2', 4., 8.), ('whisper-french', 8., 12.)])
@@ -193,6 +198,7 @@ class SwitchReportTests(unittest.TestCase):
     def test_diagnostic_failure_keeps_completed_specialist_plan(self):
         facade = Mock()
         facade.STANDARD_PIPELINE = True
+        facade.CONFIG = "/config"
         facade.JobCancelled = worker.JobCancelled
         models = Mock()
         models.qwen.return_value = [{'language': 'en'}]
@@ -208,8 +214,12 @@ class SwitchReportTests(unittest.TestCase):
                       'transcribe_calls': 1, 'input_scope': 'entire_selected_audio_track', 'duration_seconds': 6.,
                       'audio_sha256': hashlib.sha256(audio.read_bytes()).hexdigest(),
                       'language_observations': []}
-            with patch.object(switches, 'collect', side_effect=RuntimeError('report only')):
+            with patch.object(switches, 'collect', side_effect=RuntimeError('report only')) as collect:
+                # The ordinary recovery path supplies primary, even when it is empty.
+                route(facade, job, 'test.mkv', models, 'cpu', mapped, folder, primary=[])
+                collect.assert_not_called()
                 regions, _ = route(facade, job, 'test.mkv', models, 'cpu', mapped, folder)
+                collect.assert_called_once()
         self.assertEqual([x['reader']['id'] for x in regions], ['parakeet-en-v2'])
         self.assertEqual(job['language_routing']['status'], 'complete')
         self.assertEqual(job['language_routing']['switch_report']['status'], 'unavailable')

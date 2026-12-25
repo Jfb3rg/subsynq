@@ -14,7 +14,7 @@
   <WebUI/>
   <TemplateURL>https://raw.githubusercontent.com/Jfb3rg/subsynq/main/unraid/subsynq-worker.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/Jfb3rg/subsynq/main/app/icons/whisper.png</Icon>
-  <ExtraParams>--init --user 99:100 --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges:true --no-healthcheck --entrypoint python</ExtraParams>
+  <ExtraParams>--stop-timeout 65 --init --user 99:100 --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges:true --no-healthcheck --entrypoint python</ExtraParams>
   <PostArgs>-u /ai/worker.py</PostArgs>
   <CPUset/>
   <DateInstalled/>

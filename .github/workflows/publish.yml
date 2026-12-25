@@ -45,10 +45,16 @@ jobs:
 
       - name: Kör alla tester i worker-imagen
         run: |
-          mkdir -p app/ai app/tests
-          docker run --rm --entrypoint python -e PYTHONDONTWRITEBYTECODE=1 \
-            -v "$PWD/app:/app:ro" -v "$PWD/ai:/ai:ro" -v "$PWD/ai:/app/ai:ro" -v "$PWD/tests:/app/tests:ro" \
-            -w /app subsynq-ai:ci -m unittest discover -s tests
+          docker run --rm --entrypoint /bin/sh -e PYTHONDONTWRITEBYTECODE=1 \
+            -e PYTHONPATH=/app:/ai:/project/tests:/project/tools \
+            -v "$PWD/app:/app:ro" -v "$PWD/ai:/ai:ro" \
+            -v "$PWD/app:/project/app:ro" -v "$PWD/ai:/project/ai:ro" \
+            -v "$PWD/tools:/project/tools:ro" -v "$PWD/tests:/project/tests:ro" \
+            -w /project subsynq-ai:ci -ec '
+              python tests/synthetic_catalogue.py /tmp/test-models
+              cp /tmp/test-models/*.json /config/
+              exec python -m unittest discover -s tests
+            '
 
   publish:
     name: "SubSynq main: publicera"

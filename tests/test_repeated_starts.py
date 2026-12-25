@@ -68,7 +68,7 @@ class RepeatedStartTests(unittest.TestCase):
 
 class TruncatedAnswerTests(unittest.TestCase):
     def ask(self, done_reason):
-        body = io.BytesIO(json.dumps({'response': '{"rows": [', 'done_reason': done_reason}).encode())
+        body = io.BytesIO(json.dumps({'done': True, 'model': 'x', 'response': '{"rows": [', 'done_reason': done_reason}).encode())
         with patch.object(worker.urllib.request, 'urlopen', return_value=body), patch.object(worker, 'log_model_timing'):
             return worker.call_ollama({'model': 'x', 'prompt': 'y'})
 

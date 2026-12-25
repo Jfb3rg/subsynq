@@ -102,7 +102,8 @@ class LocalLanguageTests(unittest.TestCase):
         self.assertEqual(hints,['tamil','English','German',None])
         self.assertTrue(all(any(r['name']=='qwen' for r in result[i]) for i in range(4)))
 
-    def test_confident_unhinted_code_switch_is_not_voted_away(self):
+    @patch('model_pause.choices', return_value={'whisper-large-v2': False})
+    def test_confident_unhinted_code_switch_is_not_voted_away(self, active_v2):
         class Whisper:
             def __init__(self,*a,**kw):pass
             def transcribe(self,path,language=None,**kw):
@@ -128,7 +129,8 @@ class LocalLanguageTests(unittest.TestCase):
         c['readings']['0'].append(dict(start=19,end=23,whisper_language='en',whisper_text='Another audible English sentence',speech_seconds=3))
         self.assertIsNone(window_language(c,19,22))
 
-    def test_rereaders_get_per_clip_language_and_qwen_full_names_and_continue_after_failure(self):
+    @patch('model_pause.choices', return_value={'whisper-large-v2': False})
+    def test_rereaders_get_per_clip_language_and_qwen_full_names_and_continue_after_failure(self, active_v2):
         heard=[];qwen=[]
         class Whisper:
             def __init__(self,*a,**kw):pass

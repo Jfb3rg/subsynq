@@ -113,12 +113,12 @@ class ChooseReadingsTests(unittest.TestCase):
         result, decisions = judge.choose_readings(rows, answering((0, True, 'A')), 'm')
         self.assertEqual(result[0]['source'], 'His name is Stanislav Koniev.')
 
-    def test_a_minimal_repair_is_allowed_even_when_the_passes_are_split(self):
+    def test_a_negation_is_preserved_when_the_passes_are_split(self):
         # German dub, regression case: Whisper v3 and Qwen read "nicht", only Whisper v2 read "Nichte".
         rows = [row(0, 'Meine nicht. Ich und ihr Vater, wir sind zusammen in den Teams.',
                     [alt('Meine Nichte. Ich und ihr Vater, wir sind zusammen in den Teams.', 1, 2)])]
         result, _ = judge.choose_readings(rows, answering((0, True, 'B')), 'm')
-        self.assertTrue(result[0]['source'].startswith('Meine Nichte.'))
+        self.assertTrue(result[0]['source'].startswith('Meine nicht.'))
 
     def test_a_fluent_rewrite_only_one_engine_heard_is_refused(self):
         rows = [row(0, "anticipated attack on ukraine he's about to jam the door mike i'm in",

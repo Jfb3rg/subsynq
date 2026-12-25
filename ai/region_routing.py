@@ -1,10 +1,12 @@
 import hashlib
+import re
 from pathlib import Path
 import wave
 from language_regions import (METHOD, MIN_LANGUAGE_PROBABILITY, QWEN_LANGUAGES, units, decide, decide_third, expanded, regions,
-                              uncovered_intervals, gap_units, admit_gap)
+                              uncovered_intervals, gap_units, admit_gap, whole_track_decision)
 from language_unit_cache import LanguageUnitCache
-import reader_reuse as nb_reuse
+import reader_reuse as model_reuse
+from model_checks import guard
 
 WHISPER_BATCH = 48
 LID_MODEL = 'speechbrain/lang-id-voxlingua107-ecapa'
@@ -24,6 +26,11 @@ def pcm_clip(source, target, start, end):
     return a/16000,b/16000
 
 
+def clip_sha256(path):
+    with open(path,'rb') as source:
+        return hashlib.file_digest(source,'sha256').hexdigest()
+
+
 def selected_pcm(worker, job, media, device, inventory, folder):
     from language_inventory import METHOD as INVENTORY
     if (inventory.get('method')!=INVENTORY or inventory.get('status')!='complete'
@@ -32,8 +39,8 @@ def selected_pcm(worker, job, media, device, inventory, folder):
     worker.require_standard_device(device)
     folder=Path(folder);audio=folder/'whole-selected-track.wav';total=inventory['duration_seconds']
     if not audio.exists():
-        worker.subprocess.run(['ffmpeg','-v','error','-i',str(media),'-map',worker.audio_map(job),
-                               '-ac','1','-ar','16000','-c:a','pcm_s16le','-y',str(audio)],check=True,timeout=600)
+        from selected_audio import decode_command
+        worker.subprocess.run(decode_command(media,worker.audio_map(job),audio),check=True,timeout=600)
     with wave.open(str(audio)) as wav:
         if ((wav.getnchannels(),wav.getsampwidth(),wav.getframerate())!=(1,2,16000)
                 or wav.getnframes()!=round(total*16000)):
@@ -41,6 +48,8 @@ def selected_pcm(worker, job, media, device, inventory, folder):
     with audio.open('rb') as source:digest=hashlib.file_digest(source,'sha256').hexdigest()
     if digest!=inventory.get('audio_sha256'):
         raise ValueError('Språkkartans ljudhash stämmer inte med det valda originalspåret.')
+    from selected_audio import keep
+    keep(job,audio,digest)
     return audio, total, digest
 
 
@@ -52,19 +61,29 @@ def specialist_regions(worker, device, decisions, total, *, allow_empty=False):
                    allow_empty=allow_empty)
 
 
-def direct_route(worker, job, media, models, device, inventory, folder):
-    from specialist_translation import language_code
+def cache_conditions(worker, job, device):
+    import json
+    from language_unit_cache import DEFAULT_CONDITIONS, primary_revision, reader_revisions
+    try:
+        from language_readers import READERS
+        readers = hashlib.sha256(json.dumps(READERS, sort_keys=True, default=str).encode()).hexdigest()
+    except Exception:  # an unknown reader set never matches a saved one
+        readers = None
+    try:
+        from language_evidence import RULE
+    except Exception:
+        RULE = None
+    return {**DEFAULT_CONDITIONS, 'track': str(worker.audio_map(job)), 'whisper_revision': primary_revision(),
+            'revisions': reader_revisions(device, bool(getattr(worker, 'WORD_EVIDENCE_ENABLED', False))),
+            'readers': readers, 'decoding': 'unhinted-language-batch-v1', 'evidence_rule': RULE,
+            'evidence_models': {'qwen_asr': 'Qwen/Qwen3-ASR-1.7B', 'witness': 'large-v2', 'third': LID_MODEL}}
 
+
+def direct_route(worker, job, media, models, device, inventory, folder):
     audio, total, digest = selected_pcm(worker, job, media, device, inventory, folder)
     decisions = units(inventory, [], [])
     for item in decisions:
-        languages = {obs['language'] for obs in item['native_observations']
-                     if obs['language'] and (obs['language_probability'] or 0.) >= MIN_LANGUAGE_PROBABILITY}
-        language = next(iter(languages)) if len(languages) == 1 else None
-        if language and language_code(language):
-            item.update(status='candidate', language=language, basis=DIRECT_METHOD)
-        else:
-            item.update(status='unconfirmed_gap', language=None, basis='whole_track_language_unconfirmed')
+        item.update({'basis': DIRECT_METHOD, **whole_track_decision(item)})
     primary = specialist_regions(worker, device, decisions, total, allow_empty=True)
     for region in primary:
         region['language_basis'] = DIRECT_METHOD
@@ -78,7 +97,7 @@ def direct_route(worker, job, media, models, device, inventory, folder):
     worker.save_asr_trace(job, {'device': device, 'language_map': inventory,
                                'language_routing': job['language_routing']})
     models.release_whisper()
-    worker.release_cloud_gpu_memory()
+    model_reuse.release_cloud(worker, models)
     return primary, audio
 
 
@@ -89,14 +108,14 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
     # model checks in the recovery pass may only see the audio outside it.
     covered = [{'start': r['owner_start'], 'end': r['owner_end'], 'status': 'unconfirmed_gap'}
                for r in primary or () if not r.get('alternative_only')]
-    recoverable = uncovered_intervals(covered, total) if primary is not None else [(0., total)]
+    recoverable = uncovered_intervals(covered, total, minimum=.4) if primary is not None else [(0., total)]
 
     def outside_primary(spans):
         return [{**span, 'start': start, 'end': end} for span in spans for left, right in recoverable
                 if (start := max(left, span['start'])) < (end := min(right, span['end']))]
 
-    models.release_whisper();models.release_qwen();worker.release_cloud_gpu_memory()
-    cache=LanguageUnitCache(getattr(worker,'LANGUAGE_UNIT_CACHE_DIR',None),digest,device)
+    models.release_whisper();models.release_qwen();model_reuse.release_cloud(worker, models)
+    cache=LanguageUnitCache(getattr(worker,'LANGUAGE_UNIT_CACHE_DIR',None),digest,device,conditions=cache_conditions(worker,job,device))
     state=job['language_routing']={'status':'running','method':METHOD,'execution_device':device,
           'duration_seconds':total,'whole_track_exhausted':True,'audio_sha256':digest,
           'source_words_approved':False,'units':[]}
@@ -119,8 +138,13 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
     def check(items, label):
         paths=cut(items,label)
         # Answers already saved for this audio (an earlier run of the same file) are reused; only missing ones are asked.
-        qwen=[cache.get(item,'qwen') for item in items]
-        whisper=[cache.get(item,'whisper') for item in items]
+        # A07: a saved verdict must name the very clip bytes cut now (source_sha256), else it is asked again.
+        sums=[clip_sha256(path) for path in paths]
+        if items:
+            guard(worker, model_id='qwen3-asr')
+            guard(worker, model_id='whisper-large-v3')
+        qwen=[cache.get(item,'qwen',source_sha256=s) for item,s in zip(items,sums)]
+        whisper=[cache.get(item,'whisper',source_sha256=s) for item,s in zip(items,sums)]
         missing=[i for i,answer in enumerate(qwen) if answer is None]
         try:
             for group in groups(missing,8):
@@ -128,34 +152,36 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
                 done=len(missing)-len([i for i in missing if qwen[i] is None])
                 worker.update_job(job['id'],'transcribing',9,
                     f'Kontrollerar språk i ljudpartier · {min(done+len(group),len(missing))} av {len(missing)}',model='Qwen3-ASR 1.7B · språkstöd')
-                nb_reuse.release_held(models,'qwen')
+                model_reuse.release_held(models,'qwen')  # SUBSYNQ_REUSE_MODELS: never beside Qwen
                 answers=models.qwen(worker.qwen_language_batch,[paths[i] for i in group],device)
                 if len(answers)!=len(group):raise RuntimeError('Språkgranskningen lämnade ofullständiga svar.')
                 for i,answer in zip(group,answers):
                     qwen[i]=answer;cache.put(items[i],'qwen',answer)
                 cache.save()
         finally:
-            models.release_qwen();worker.release_cloud_gpu_memory()
+            models.release_qwen();model_reuse.release_cloud(worker, models)
         missing=[i for i,answer in enumerate(whisper) if answer is None]
         try:
             for group in groups(missing,WHISPER_BATCH):
                 worker.check_cancelled(job['id'])
-                nb_reuse.release_held(models,'language_check')  # before another Whisper start
+                model_reuse.release_held(models,'language_check')  # before another Whisper start
                 answers=worker.whisper_language_batch(models,device,[paths[i] for i in group],job_id=job['id'])
                 if len(answers)!=len(group):raise RuntimeError('Språkgranskningen lämnade ofullständiga svar.')
                 for i,answer in zip(group,answers):
                     whisper[i]=answer;cache.put(items[i],'whisper',answer)
                 cache.save()
         finally:
-            nb_reuse.finish_language_check(models, missing)
-            worker.release_cloud_gpu_memory()
+            model_reuse.finish_language_check(models, missing)
+            model_reuse.release_cloud(worker, models)
         if len(qwen)!=len(items) or len(whisper)!=len(items) or None in qwen or None in whisper:
             raise RuntimeError('Språkgranskningen lämnade ofullständiga svar.')
         return [decide(item,q,w) for item,q,w in zip(items,qwen,whisper)]
 
     def third_answers(items, label):
         paths=cut(items,label)
-        answers=[cache.get(item,'third') for item in items]
+        if items:
+            guard(worker, model_id='voxlingua107-lid')
+        answers=[cache.get(item,'third',source_sha256=clip_sha256(path)) for item,path in zip(items,paths)]
         missing=[k for k,answer in enumerate(answers) if answer is None]
         try:
             for group in groups(missing,8):
@@ -164,14 +190,14 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
                 worker.update_job(job['id'],'transcribing',9,
                     f'Tredje språkkontrollen i osäkra ljudpartier · {min(done+len(group),len(missing))} av {len(missing)}',
                     model='VoxLingua107 · språkkontroll')
-                nb_reuse.release_held(models,'lid')  # before the third language model
+                model_reuse.release_held(models,'lid')  # before the third language model
                 got=models.qwen(worker.lid_language_batch,[paths[k] for k in group],device)
                 if len(got)!=len(group):raise RuntimeError('Den tredje språkkontrollen lämnade ofullständiga svar.')
                 for k,answer in zip(group,got):
                     answers[k]=answer;cache.put(items[k],'third',answer)
                 cache.save()
         finally:
-            models.release_qwen();worker.release_cloud_gpu_memory()
+            models.release_qwen();model_reuse.release_cloud(worker, models)
         return answers
 
     def check_gap_candidates(candidates, label):
@@ -241,23 +267,18 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
                 from reader_language_evidence import resolve
                 resolve(worker,job,media,models,device,audio,state,remaining,cache,folder,pcm_clip,save);save()
             ran=state.get('word_evidence') and 'skipped' not in state['word_evidence']
-            if not ran:
-                from language_regions import WEAK_NO_SPEECH_BASIS
-                for i,r in enumerate(state['units']):
-                    if r['status']=='unresolved' and r.get('basis')==WEAK_NO_SPEECH_BASIS:
-                        state['units'][i]={**r,'status':'no_identified_speech'}
             left=[i for i,r in enumerate(state['units']) if r['status']=='unresolved']
             if left and ran:
                 from language_regions import generalist_fallback
                 reviewed = state['units']
                 fallback_enabled = getattr(worker, 'GENERALIST_FALLBACK_ENABLED', False)
-                if fallback_enabled and (device == 'cpu' or device.startswith('cloud-')):
+                if fallback_enabled and (device in ('cpu', 'nvidia-cuda') or device.startswith('cloud-')):
                     _, budget = generalist_fallback(reviewed, total)
                     if budget.get('refused') == 'too_much_audio':
                         from music_check import check as check_music
                         if device.startswith('cloud-') and models.remote is None:
                             raise RuntimeError('Molnets musikkontroll saknar molnanslutning.')
-                        checked_music, music = check_music(worker, job, audio, reviewed,
+                        checked_music, music = check_music(worker, job, audio, reviewed, device=device,
                                                            remote=models.remote if device.startswith('cloud-') else None)
                         state['music_evidence'] = music
                         if music['recognized']:
@@ -317,3 +338,224 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
     except BaseException as error:
         state.update(status='incomplete',error_type=type(error).__name__)
         save();raise
+
+
+SEAM_MATCH = .25          # E3/A08: the most two readings' midpoints of ONE spoken word may differ (s)
+_SEAM_EPS = 1e-6
+
+
+def _seam_key(text):
+    import unicodedata
+    text = str(text).casefold()
+    text = re.sub(r'(?<=\d)[.,](?=(?:\d{1,2}|\d{4,})(?!\d))', '.', text)
+    out = []
+    for i, c in enumerate(text):
+        before, after = text[i-1:i], text[i+1:i+2]
+        if unicodedata.category(c)[0] in 'LMN' or unicodedata.category(c) == 'Sc' or c in '%‰°':
+            out.append(c)
+        elif c in '-−–+' and not before.isalnum() and re.match(r'[-−–+]\W?\d', text[i:i+3]):
+            out.append('+' if c == '+' else '-')
+        elif before.isdigit() and after.isdigit():
+            out.append('-' if c in '−–' else c)
+    return ''.join(out)
+
+
+def _quantity(word):
+    from sentence_facts import amounts
+    if re.search(r'\d[.,]\d{3}(?!\d)', str(word['text'])):
+        return None                                    # thousands or decimals: never guessed
+    return amounts(str(word['text']), word.get('language')) or None
+
+
+def _compatible(a, b):
+    return ((not a.get('language') or not b.get('language') or a['language'] == b['language'])
+            and (a.get('speaker') is None or b.get('speaker') is None or a['speaker'] == b['speaker']))
+
+
+def _value_rivals(left, right):
+    pairs, used = [], set()
+    for a in left:
+        for b in right:
+            overlap = min(a['end'], b['end']) - max(a['start'], b['start'])
+            if (id(b) not in used and _compatible(a, b) and abs(_mid(a) - _mid(b)) <= SEAM_MATCH
+                    and overlap >= .5 * min(a['end'] - a['start'], b['end'] - b['start']) and overlap > 0
+                    and all(any(c.isdigit() for c in str(w['text'])) or _quantity(w) for w in (a, b))):
+                pairs.append((a, b))
+                used.add(id(b))
+                break
+    return pairs
+
+
+def _seam_words(record):
+    reading = record.get('timed_reading') or record.get('reading') or {}
+    base, words = record['start'], []
+    for item in reading.get('items') or []:
+        start, end, text = item.get('start'), item.get('end'), str(item.get('text') or '').strip()
+        if (not text or isinstance(start, bool) or isinstance(end, bool)
+                or not isinstance(start, (int, float)) or not isinstance(end, (int, float))):
+            continue
+        words.append({'text': text, 'start': base + start, 'end': base + end,
+                      'language': item.get('language') or record.get('language'),
+                      **({'speaker': item['speaker']} if item.get('speaker') is not None else {})})
+    return words
+
+
+def _render(words):
+    return re.sub(r'\s+([,.;:!?…])', r'\1', ' '.join(word['text'] for word in words))
+
+
+def _refresh(row):
+    words = row['asr_words']
+    row['source'] = _render(words)
+    row['start'], row['end'] = round(words[0]['start'], 3), round(words[-1]['end'], 3)
+    row['asr_source_sha256'] = hashlib.sha256(row['source'].encode()).hexdigest()
+
+
+def _same_word(a, b):
+    if not _compatible(a, b) or not _seam_key(a['text']):
+        return False
+    return _seam_key(a['text']) == _seam_key(b['text']) or (_quantity(a) is not None and _quantity(a) == _quantity(b))
+
+
+def _mid(word):
+    return (word['start'] + word['end']) / 2
+
+
+def _pair(left, right):
+    pairs, first = [], 0
+    for word in left:
+        options = [j for j in range(first, len(right)) if _same_word(word, right[j])
+                   and abs(_mid(word) - _mid(right[j])) <= SEAM_MATCH]
+        if options:
+            j = min(options, key=lambda j: abs(_mid(word) - _mid(right[j])))
+            pairs.append((word, right[j]))
+            first = j + 1
+    return pairs
+
+
+def _find(rows, word):
+    for row in rows:
+        for index, item in enumerate(row.get('asr_words') or []):
+            if (_seam_key(item.get('text')) == _seam_key(word['text']) and abs(item['start'] - word['start']) < 1e-3
+                    and abs(item['end'] - word['end']) < 1e-3):
+                return row, index
+    return None, None
+
+
+def _insert(record, rows, word, after_boundary):
+    own = record.get('rows') or []
+    piece = {'text': word['text'], 'start': word['start'], 'end': word['end'],
+             **({'language': word['language']} if any('language' in w for row in own for w in row.get('asr_words') or []) else {})}
+    target, front = None, False
+    if after_boundary:
+        later = [row for row in own if row['start'] >= word['end'] - .0005]
+        if later:
+            row = min(later, key=lambda row: row['start'])
+            if row['start'] - word['end'] < 1.2 and not re.search(r'[.!?…]$', word['text']):
+                target, front = row, True
+    else:
+        earlier = [row for row in own if row['end'] <= word['start'] + .0005]
+        if earlier:
+            row = max(earlier, key=lambda row: row['end'])
+            if word['start'] - row['end'] < 1.2 and not re.search(r'[.!?…]["\'”’»)\]]*$', row['source']):
+                target = row
+    span = (word['start'], word['end'])
+    if any(other is not target and other['start'] < span[1] - .0005 and span[0] + .0005 < other['end'] for other in rows):
+        return 'ordet överlappar en annan replik'
+    if target is None:
+        if word['end'] <= word['start']:
+            return 'ordet saknar mätbar längd för en egen replik'
+        template = own[0] if own else {}
+        row = {key: value for key, value in template.items() if key not in ('asr_words', 'source', 'start', 'end', 'asr_source_sha256', 'id')}
+        row.setdefault('source_reader', record['reader']['id'])
+        row['source_language'] = word.get('language') or record.get('language')
+        row['asr_words'] = [piece]
+        _refresh(row)
+        own.append(row)
+        rows.append(row)
+        record['rows'] = own
+        return None
+    target['asr_words'] = [piece, *target['asr_words']] if front else [*target['asr_words'], piece]
+    _refresh(target)
+    return None
+
+
+def _remove(record, rows, word):
+    row, index = _find(record.get('rows') or [], word)
+    if row is None:
+        return 'förekomsten fanns inte i läsningens rader'
+    del row['asr_words'][index]
+    if row['asr_words']:
+        _refresh(row)
+    else:
+        record['rows'].remove(row)
+        if row in rows:
+            rows.remove(row)
+    return None
+
+
+def _value_conflict(outcomes, seam, owner, word, rival, action='kept', reason=None):
+    row, _ = _find(owner.get('rows') or [], word)
+    if row is not None:
+        row['source_unclear'] = True
+    outcomes.append({**seam, 'text': word['text'], 'status': 'seam_conflict', 'kind': 'value', 'action': action,
+                     'owner': owner['reader']['id'], 'start': word['start'], 'end': word['end'], 'rival': [rival['text']],
+                     'rival_span': [rival['start'], rival['end']], 'reread': True, **({'reason': reason} if reason else {})})
+
+
+def join_seams(records, rows):
+    outcomes = []
+    timed = [record for record in records if record.get('status') == 'timed' and not record.get('alternative_only')
+             and 'owner_start' in record and 'owner_end' in record]
+    for left in timed:
+        for right in timed:
+            if left is right or abs(left['owner_end'] - right['owner_start']) > _SEAM_EPS:
+                continue
+            boundary = left['owner_end']
+            a, b = max(left['start'], right['start']), min(left['end'], right['end'])
+            if b <= a:
+                continue
+            lw = [w for w in _seam_words(left) if a <= _mid(w) < b]
+            rw = [w for w in _seam_words(right) if a <= _mid(w) < b]
+            pairs = _pair(lw, rw)
+            taken = {id(w) for pair in pairs for w in pair}
+            rivals = _value_rivals([w for w in lw if id(w) not in taken], [w for w in rw if id(w) not in taken])
+            values = {id(l) for l, _ in rivals}
+            pairs += rivals
+            matched_left = {id(l) for l, _ in pairs}
+            matched_right = {id(r) for _, r in pairs}
+            seam = {'boundary': boundary, 'left_reader': left['reader']['id'], 'right_reader': right['reader']['id']}
+            for l, r in pairs:
+                kept_left, kept_right = _mid(l) < boundary, _mid(r) >= boundary
+                if kept_left != kept_right:                    # exactly one side kept it: already once
+                    if id(l) in values:
+                        _value_conflict(outcomes, seam, *((left, l, r) if kept_left else (right, r, l)))
+                    continue
+                joint = (_mid(l) + _mid(r)) / 2
+                owner_right = joint >= boundary
+                owner, word = (right, r) if owner_right else (left, l)
+                other, duplicate = (left, l) if owner_right else (right, r)
+                if kept_left:                                  # both kept it: remove the other occurrence
+                    reason = _remove(other, rows, duplicate)
+                    status = 'duplicate_removed'
+                else:                                          # both dropped it: the owner keeps its own reading
+                    reason = _insert(owner, rows, word, owner_right)
+                    status = 'lost_word_kept'
+                if id(l) in values:
+                    _value_conflict(outcomes, seam, owner, word, r if word is l else l, status, reason)
+                    continue
+                outcomes.append({**seam, 'text': word['text'], 'status': 'seam_conflict' if reason else status,
+                                 'owner': owner['reader']['id'], 'start': word['start'], 'end': word['end'],
+                                 'left': [l['start'], l['end']], 'right': [r['start'], r['end']],
+                                 **({'reason': reason} if reason else {})})
+            dropped_left = [w for w in lw if id(w) not in matched_left and _mid(w) >= boundary]
+            dropped_right = [w for w in rw if id(w) not in matched_right and _mid(w) < boundary]
+            for word in dropped_left + dropped_right:
+                rival = [w for w in (dropped_right if word in dropped_left else dropped_left)
+                         if w['start'] < word['end'] and word['start'] < w['end']]
+                outcomes.append({**seam, 'text': word['text'], 'start': word['start'], 'end': word['end'],
+                                 'reader': (left if word in dropped_left else right)['reader']['id'],
+                                 'status': 'seam_conflict' if rival else 'seam_unmatched',
+                                 **({'rival': [w['text'] for w in rival]} if rival else {}),
+                                 'reread': True})
+    return outcomes

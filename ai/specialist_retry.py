@@ -1,9 +1,9 @@
 from pathlib import Path
 
-import reader_reuse as nb_reuse
+import reader_reuse as model_reuse
 from language_readers import reader_for, timed_rows
 from language_evidence import normalized, usable
-from language_regions import MIN_LANGUAGE_PROBABILITY, THIRD_ABSTAINS_BELOW, native_conflict
+from language_regions import MIN_LANGUAGE_PROBABILITY, THIRD_ABSTAINS_BELOW, language_conflict
 
 
 MIN_MAP_SUPPORT = .75
@@ -13,7 +13,7 @@ SECOND_CONTEXT = .35
 
 
 def contradicted(unit, language):
-    if native_conflict(unit, language):
+    if language_conflict(unit, language):
         return True
     witness = (unit.get('word_evidence') or {}).get('witness') or {}
     observations = (
@@ -103,8 +103,9 @@ def review(worker, job, media, models, device, audio, units, folder):
         worker.check_cancelled(job['id'])
         clip = Path(folder) / f'specialist-retry-{index}.wav'
         try:
+            # SUBSYNQ_REUSE_MODELS=retry: a clean end may keep the reader for
             # read_batch(first); otherwise Whisper is released here as before.
-            with nb_reuse.attempt(models, 'retry', job, reader):
+            with model_reuse.attempt(models, 'retry', job, reader):
                 reading = read_window(worker, probe_job, media, models, device, audio, region, clip)
                 rows = timed_rows(reading, region)
                 words = words_in_clip(rows, start, end, language)
@@ -123,7 +124,7 @@ def review(worker, job, media, models, device, audio, units, folder):
             continue
         finally:
             models.release_qwen()
-            worker.release_cloud_gpu_memory()
+            model_reuse.release_cloud(worker, models)
         revised[index] = {**unit, 'status': 'candidate', 'language': language, 'basis': 'specialist_continuity',
                           'vad_missed': True, 'specialist_context': context, 'continuity_reader': reader['id']}
     return revised

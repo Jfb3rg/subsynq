@@ -25,15 +25,26 @@ CLEANUPS = ("unknown", "unused", "confirmed", "failed")
 MEMORY = ("current", "limit", "anon", "file", "peak", "observed", "available", "oom", "oom_kill",
           "before_release", "after_release")
 COUNTERS = ("oom", "oom_kill")  # memory keys that are event counts, not bytes
-METRICS = ("deferred_primary", "http_active_ms", "unique_audio_ms", "comparisons", "missing_spans", "missing_duration", "loads", "reuses", "unloads", "windows", "audio_ms", "repeated", "cache_hits", "map_hits", "calls",
+AUDIT_METRICS = tuple(f"{phase}_{field}" for phase in ("source_audit", "source_recheck", "short_audit", "short_recheck")
+                      for field in ("groups", "rows", "edges"))
+METRICS = AUDIT_METRICS + ("evidence_requested", "evidence_completed", "evidence_failed", "evidence_skipped_checks",
+           "evidence_cached", "evidence_affected_clips", "media_container_ms", "media_track_ms", "model_reuse_gap_verified", "model_reuse_retry_verified",
+           "model_reuse_retry_released_held_ms", "model_reuse_gap_released_held_ms",
+           "deferred_primary", "http_active_ms", "unique_audio_ms", "comparisons", "missing_spans", "missing_duration", "loads", "reuses", "unloads", "windows", "audio_ms", "repeated", "cache_hits", "map_hits", "calls",
            "http", "retries", "timeouts", "load_ms", "prompt_ms", "eval_ms", "eval_tokens", "review_rows",
-           "unique_rows", "repairs", "qwen", "qwen_ms", "raw_ms", "srt_ms", "review_blocks", "http_ms", "reloads", "dispatch_ms",
+           "unique_rows", "repairs", "qwen", "qwen_ms", "raw_ms", "srt_ms", "review_blocks", "review_extra_requests", "http_ms", "reloads", "dispatch_ms",
+
            "llm_load_ms", "prompt_tokens", "ctx_changes", "ctx_raised", "ctx_requested", "ctx_effective",
+           "ctx_budget", "ctx_fits", "ctx_unsupported", "ctx_confirmed", "ctx_unknown", "ctx_invalid", "engine_restarts",
+           "nb_budget_rejected", "nb_owner_rejected", "nb_pressure_unknown", "nb_pressure_changed",
+           "input_confirmed", "input_unknown", "input_invalid", "input_budget", "input_unsupported",
+           "count_exact", "count_mismatch", "count_unknown",
+           "engine_measured", "engine_unverified", "engine_computed_tokens", "engine_computed_ms",
            "llm_stops", "llm_truncated", "llm_errors", "whisper_switches", "llm_releases", "slow_releases", "untracked",
            "piano_loads",
            "piano_load_ms",
            "piano_timeouts",
-           "written_cues",
+           "written_cues", "written_missing_ms", "written_worst_ms",
            "written_under_one_second",
            "written_short",
            "written_fast",
@@ -57,6 +68,7 @@ METRICS = ("deferred_primary", "http_active_ms", "unique_audio_ms", "comparisons
            "nb_reuse_retry_done",
            "nb_reuse_retry_held_ms",
            "nb_reuse_retry_rejected")
+METRICS += tuple(key.replace("nb_reuse_", "model_reuse_") for key in METRICS if key.startswith("nb_reuse_"))
 # Values that are the latest observation, not a sum (shown as plain numbers).
 LATEST = frozenset(("ctx_requested", "ctx_effective"))
 # Dynamic keys written by ai/cpu_performance.stage(): <model>_<kind> and <model>_<phase>_ms.
@@ -65,6 +77,35 @@ MODELS = ("qwen", "nb_whisper", "large_v3", "large_v2", "swedish", "parakeet",
 KINDS = ("loads", "reloads")
 DYNAMIC = re.compile(r"(%s)_(?:(%s)|(%s)_ms)" % ("|".join(MODELS), "|".join(KINDS), "|".join(PHASES)))
 BREAKDOWN = re.compile(r"(%s)_(%s)_(load|decode)_ms" % ("|".join(MODELS), "|".join(PHASES)))
+
+# worker before the 64-event limit. Only keys that exist in the report are shown.
+ML_MODELS = ("whisper", "nb", "parakeet", "qwen", "align", "gemma", "other")
+RELEASES = ("switch", "context", "memory", "speed", "pause", "error", "end", "other")
+LOAD_FIELDS = ("starts", "load_ms", "reused", "rejected", "read_bytes", "cpu_ms", "majflt",
+               "anon_bytes", "file_bytes", "allocated_bytes", "reserved_bytes", "refaults",
+               "scanned", "io_stall_us", "pressure_high", "oom_kill")
+ML_FIELDS = LOAD_FIELDS + tuple("release_" + r for r in RELEASES)
+ML = re.compile(r"ml_(%s)_(%s)" % ("|".join(ML_MODELS), "|".join(ML_FIELDS)))
+# Existing perf_model_* names are reused; only the new groups get their own label.
+ML_NAMES = {"nb": "perf_model_nb_whisper", "parakeet": "perf_model_parakeet", "qwen": "perf_model_qwen"}
+# Shown in their own sections, never again in the generic lists.
+SPECIAL = frozenset(("events_dropped", "load_serial", "comparison_ms"))
+
+# Gemma's per-phase llm_<phase>_load_ms and ml_*_load_ms are already inside these and are never added.
+SERIAL_PARTS = (("svc_parakeet_load_ms", "parakeet"), ("svc_qwen_load_ms", "qwen"), ("load_ms", None))
+# The wait around 97 %: review, repair, comparison and export with elapsed time and known counts.
+# Comparisons run inside the repair phase and have no phase time of their own.
+FINAL = (("review", ("review_blocks", "unique_rows", "review_rows", "review_extra_requests")), ("repair", ("repairs",)),
+         ("compare", ("comparisons",)), ("export", ("written_cues",)))
+
+# ai/cpu_performance per physical request. op_split marks the attempt; older
+# reports lack it and their service totals stay combined (never split afterwards).
+OPERATIONS = ("asr", "lid", "align", "review", "unknown", "combined")
+OP_FIELDS = ("calls", "completed", "failed", "cancelled", "ms", "audio_ms", "requests", "unsent",
+             "unique_audio_ms", "repeat_audio_ms", "untracked_audio_ms", "cache", "worker", "service", "cloud",
+             "service_ms", "loads", "load_ms", "reuses", "load_unknown")
+OP_KEY = re.compile(r"op_(%s)_(?:(%s)|in_(%s)(_ms)?|by_([a-z0-9_]{1,24}))" % (
+    "|".join(OPERATIONS), "|".join(OP_FIELDS), "|".join(PHASES)))
 CODE = re.compile(r"[a-z0-9_]{1,48}")
 VERSION = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}(-[a-z0-9]{1,16})?")
 ISO = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?\+00:00")
@@ -281,6 +322,10 @@ def _timing(attempts, lang):
         rows.append(t("perf_retry_wait", lang).format(time=_or_unknown(_duration(last["queue_ms"]), lang)))
     for attempt in attempts:
         rows.append(t("perf_elapsed", lang).format(number=attempt["number"], time=_duration(attempt["elapsed_ms"])))
+    if len(attempts) == 2:
+        total_time = _duration(sum(a["elapsed_ms"] for a in attempts))
+        if total_time is not None:
+            rows.append(t("perf_total_attempts", lang).format(time=total_time))
     phases = last["phases"]
     total = last["elapsed_ms"]
     shares = []
@@ -334,12 +379,33 @@ def _attempts(attempts, lang):
 
 
 def _metric_value(key, value):
-    if key.startswith("svc_") and key.endswith("_bytes"):
+    if key.endswith("_bytes"):
         return _bytes(value)
     return _duration(value) if key.endswith("_ms") and key not in LATEST else str(value)
 
 
 def _dynamic_label(key, lang):
+    phase = re.fullmatch(r'text_(translate|source|review|repair|comparison|language|other)_(load_ms|eval_ms|computed|input_tokens|output_tokens)',key)
+    if phase:
+        labels = {'translate': ('Översättning','Translation'), 'source': ('Källkontroll','Source'),
+                  'review': ('Granskning','Review'), 'repair': ('Rättning','Repair'),
+                  'comparison': ('Jämförelse','Comparison'), 'language': ('Språk','Language'),
+                  'other': ('Övrigt','Other'), 'load_ms':('laddning','load'),
+                  'eval_ms':('generering','generation'), 'computed':('beräknade token','computed tokens'),
+                  'input_tokens':('inlästa token','input tokens'), 'output_tokens':('genererade token','output tokens')}
+        return ' · '.join(labels[k][lang=='en'] for k in phase.groups())
+    metric = re.fullmatch(r'(en_)?export_(minimum_ms|characters_ms|extreme|blocked|rejected)',key)
+    if metric:
+        labels = {'minimum_ms':('Brist på minsta lästid','Minimum time deficit'),
+                  'characters_ms':('Ytterligare teckenbrist','Additional reading deficit'),
+                  'extreme':('Extremt korta visningar','Very short cues'),
+                  'blocked':('Stoppad export','Blocked export'), 'rejected':('Avvisade visningar','Rejected cues')}
+        return ('EN · ' if metric[1] else '') + labels[metric[2]][lang=='en']
+    if _known('perf_metric_' + key):
+        return t('perf_metric_'+key,lang)
+    for prefix in ('gap_gap_words_', 'gap_unread_'):
+        if key.startswith(prefix) and _known('perf_gap_' + key[len(prefix):]):
+            return t('perf_' + prefix[:-1],lang) + ' · ' + t('perf_gap_' + key[len(prefix):],lang)
     for model in ('qwen', 'parakeet'):
         prefix = 'svc_' + model + '_'
         if key.startswith(prefix):
@@ -347,7 +413,7 @@ def _dynamic_label(key, lang):
     if key.startswith('speed_'):
         return _label('perf_', key, lang)
     for model in MODELS:
-        for unit in ('window_ms', 'audio_ms'):
+        for unit in ('window_ms', 'audio_ms', 'decode_calls'):
             if key == model + '_' + unit:
                 return t('perf_model_' + model, lang) + ' · ' + t('perf_metric_' + unit, lang)
     for phase in PHASES:
@@ -390,9 +456,10 @@ def live(config, job, instance, lang, now=None):
         if a['outcome'] != 'running' or not 0 <= age <= STALE_SECONDS:
             return ''
         items = [_label('perf_phase_', a['phase'], lang), _duration(a['elapsed_ms'])]
-        for k in ('windows', 'review_blocks', 'unique_rows', 'comparisons', 'repairs'):
-            if k in a['metrics']:
-                items.append(f"{t('perf_metric_' + k, lang)} {a['metrics'][k]}")
+        final = _final_parts(a, lang)
+        if 'windows' in a['metrics']:
+            items.append(f"{t('perf_metric_windows', lang)} {a['metrics']['windows']}")
+        items += [', '.join(part) for part in final]
         return ' · '.join(items)
     except (ValueError, KeyError, TypeError, OSError, RecursionError, OverflowError):
         return ''
@@ -427,13 +494,334 @@ def _summary(metrics, lang):
     return f"<p><strong>{_lines(rows)}</strong></p>" if rows else ""
 
 
+def _handled(key):
+    return (key in SPECIAL or bool(ML.fullmatch(key)) or key == "op_split" or bool(OP_KEY.fullmatch(key))
+            or key.startswith(("trial_", "risk_")))
+
+
+
+# Each entry: (key, allowed codes, counters per code). Counters are the worker's own
+# registered uses; a missing counter means no recorded use, never an estimated effect.
+TRIALS = (
+    ("trial_defer", (1, 2), {1: (("deferred_primary", "primary_transferred"),),
+                             2: (("deferred_primary", "primary_transferred"),)}),
+    ("trial_unread", (1, 2, 3), {1: (("unread_reuse_verified",),),
+                                  2: (("unread_reuse_verified",), ("unread_performed",)),
+                                  3: (("unread_performed",),)}),
+    ("trial_service", (1, 2, 3), {1: (("pair_align_reused",), ("pair_identify_reused",)),
+                                  2: (("pair_align_reused",),), 3: (("pair_identify_reused",),)}),
+    ("trial_prefix", (1, 2, 3), {1: (("trial_instructions",),), 2: (("text_prefix_reused",),),
+                                  3: (("text_fixed_passages",),)}),
+    ("trial_review", (1, 2), {1: (("trial_brief",),), 2: (("trial_source",),)}),
+    ("trial_short", (1,), {1: (("trial_short_requested",), ("trial_short_changed",))}),
+    ("trial_gap", (1,), {1: (("gap_index_hits",),)}),
+)
+TRIAL_EXTRA = ("trial_samples", "trial_anon_bytes", "trial_file_bytes", "trial_headroom_bytes",
+               "trial_low_memory", "trial_gap_ms", "trial_brief_saved_chars")
+
+
+def _trial_ms(value):
+    return f"{value} ms" if value < 10_000 else _duration(value)
+
+
+def _trial_row(key, codes, counters, metrics, partial, lang):
+    name = t("perf_" + key, lang)
+    code = metrics.get(key)
+    if code is None:
+        return f"{name}: {t('perf_trial_unknown_missing', lang)}"
+    if code == 0:
+        return f"{name}: {t('perf_trial_off', lang)}"
+    if code not in codes:
+        return f"{name}: {t('perf_trial_unknown_code', lang).format(code=code)}"
+    mode = t(f"perf_{key}_{code}", lang)
+    if partial:
+        return f"{name}: {mode} · {t('perf_trial_unknown_partial', lang)}"
+    found = []
+    for alternatives in counters[code]:
+        source = next((k for k in alternatives if metrics.get(k)), None)
+        if source is not None and metrics[source]:
+            found.append(t("perf_trial_count_" + source, lang).format(count=metrics[source]))
+    if not found:
+        return f"{name}: {mode} · {t('perf_trial_on_unused', lang)}"
+    return f"{name}: {mode} · {', '.join(found)}"
+
+
+def _trial_memory(metrics, partial, lang):
+    rows = []
+    samples = metrics.get("trial_samples")
+    if not samples:
+        return [t("perf_trial_mem_unknown", lang)]
+    rows.append(t("perf_trial_samples", lang).format(count=samples))
+    for key in ("trial_anon_bytes", "trial_file_bytes", "trial_headroom_bytes"):
+        rows.append(f"{t('perf_' + key, lang)}: {_or_unknown(_bytes(metrics[key]) if key in metrics else None, lang)}")
+    low = metrics.get("trial_low_memory")
+    rows.append(t("perf_trial_low_memory_" + ("1" if low == 1 else "0" if low == 0 else "x"), lang))
+    if "trial_gap_ms" in metrics:
+        rows.append(f"{t('perf_trial_gap_ms', lang)}: {_trial_ms(metrics['trial_gap_ms'])}")
+    if partial:
+        rows.append(t("perf_trial_unknown_partial", lang))
+    return rows
+
+
+def _trial_attempt(attempt, lang):
+    metrics = attempt["metrics"]
+    keys = sorted(k for k in metrics if k.startswith("trial_"))
+    if not keys:
+        return ""
+    head = escape(t("perf_attempt", lang).format(number=attempt["number"]))
+    if metrics.get("trial_schema") != 1:
+        raw = [f"{k}: {metrics[k]}" for k in keys]
+        return ("<div class='doubtful-row perf-trial' style='overflow-wrap:anywhere'><p>"
+                f"<strong>{head}</strong><br>{escape(t('perf_trial_schema_unknown', lang))}<br>"
+                f"<small>{_lines(raw)}</small></p></div>")
+    partial = bool(metrics.get("metrics_dropped"))
+    rows = [_trial_row(key, codes, counters, metrics, partial, lang) for key, codes, counters in TRIALS]
+    if metrics.get("trial_review") == 1 and "trial_brief_saved_chars" in metrics:
+        rows.append(t("perf_trial_brief_saved_chars", lang).format(count=metrics["trial_brief_saved_chars"]))
+    memory = _trial_memory(metrics, partial, lang)
+    note = f"<br><small class='muted'>{escape(t('perf_trial_running', lang))}</small>" if attempt["outcome"] == "running" else ""
+    return ("<div class='doubtful-row perf-trial' style='overflow-wrap:anywhere'><p>"
+            f"<strong>{head}</strong>{note}<br>{_lines(rows)}<br>"
+            f"<small class='muted'>{escape(t('perf_trial_memory', lang))}</small><br><small>{_lines(memory)}</small></p></div>")
+
+
+def _risks(attempts, lang):
+    blocks = []
+    for attempt in attempts:
+        metrics = attempt['metrics']
+        if not any(k.startswith('risk_') for k in metrics):
+            continue
+        def count(name):
+            return metrics.get('risk_'+name,'–')
+        head = t('perf_attempt', lang).format(number=attempt['number'])
+        lines = []
+        if count('schema') == 1:
+            for name, keys in (('windows', ('found','hints','selected','windows')),
+                               ('evidence', ('open','inserted','open_fragments','conflicts')),
+                               ('checks', ('reads','confirmed','unverified','rejected','misses')),
+                               ('held', ('occupied','unknown','exhausted')),
+                               ('split', ('split','uncertain','omitted'))):
+                lines.append(t('perf_risk_'+name,lang).format(*(count(k) for k in keys)))
+            for key in ('sv','en'):
+                if not any(k.startswith('risk_'+key+'_') for k in metrics):
+                    continue
+                lines.append(t('perf_risk_export',lang).format(key.upper(), *(
+                    count(key+'_'+k) for k in ('exported','missing','grammar','unresolved','display','balanced','short'))))
+        if count('schema') != 1 or metrics.get('metrics_dropped'):
+            lines.append(t('perf_risk_partial',lang))
+        blocks.append(f"<div class='doubtful-row'><p><strong>{escape(head)}</strong><br>{_lines(lines)}</p></div>")
+    if not blocks:
+        return ''
+    return f"<h2>{escape(t('perf_risk_heading',lang))}</h2>" + ''.join(blocks)
+
+
+def _trials(attempts, lang):
+    blocks = "".join(_trial_attempt(a, lang) for a in attempts)
+    if not blocks:
+        return ""
+    return (f"<h2>{escape(t('perf_trial_heading', lang))}</h2>"
+            f"<p class='muted'>{escape(t('perf_trial_intro', lang))}</p>" + blocks)
+
+
+def _operation_rows(metrics):
+    found = {}
+    for key, value in metrics.items():
+        match = OP_KEY.fullmatch(key)
+        if not match:
+            continue
+        op, field, phase, phase_ms, model = match.groups()
+        entry = found.setdefault(op, {"fields": {}, "phases": {}, "models": {}})
+        if field:
+            entry["fields"][field] = value
+        elif phase:
+            entry["phases"].setdefault(phase, {})["ms" if phase_ms else "calls"] = value
+        else:
+            entry["models"][model] = value
+    return found
+
+
+def _operation_card(op, entry, lang):
+    f = entry["fields"]
+    get = lambda name: f.get(name, 0)
+    lines = [t("perf_ops_calls", lang).format(calls=get("calls"), completed=get("completed"),
+                                              failed=get("failed"), cancelled=get("cancelled"))]
+    if get("unsent"):
+        lines.append(t("perf_ops_unsent", lang).format(count=f["unsent"]))
+    if "requests" in f:
+        lines.append(t("perf_ops_requests", lang).format(count=f["requests"]))
+    if "ms" in f:
+        lines.append(t("perf_ops_ms", lang).format(time=_duration(f["ms"])))
+    if "service_ms" in f:
+        lines.append(t("perf_ops_service_ms", lang).format(time=_duration(f["service_ms"])))
+    if "audio_ms" in f:
+        lines.append(t("perf_ops_audio", lang).format(
+            audio=_duration(f["audio_ms"]), unique=_or_unknown(_duration(f.get("unique_audio_ms")), lang),
+            repeated=_duration(get("repeat_audio_ms"))))
+    if get("untracked_audio_ms"):
+        lines.append(t("perf_ops_untracked", lang).format(time=_duration(f["untracked_audio_ms"])))
+    if "cache" in f:
+        lines.append(t("perf_ops_cache", lang).format(count=f["cache"]))
+    if op == "review" and ("cache" in f or "calls" in f):
+        lines.append(t("perf_ops_logical", lang).format(count=get("calls") + get("cache"), calls=get("calls"),
+                                                        cache=get("cache")))
+    places = [t("perf_ops_" + place, lang).format(count=f[place]) for place in ("worker", "service", "cloud")
+              if f.get(place)]
+    if places:
+        lines.append(t("perf_ops_where", lang).format(places=", ".join(places)))
+    if any(name in f for name in ("loads", "reuses", "load_ms")):
+        lines.append(t("perf_ops_loads", lang).format(loads=get("loads"), time=_duration(get("load_ms")),
+                                                      reused=get("reuses")))
+    if get("load_unknown"):
+        lines.append(t("perf_ops_load_unknown", lang).format(count=f["load_unknown"]))
+    phases = [t("perf_ops_phase", lang).format(phase=_label("perf_phase_", phase, lang),
+                                               calls=entry["phases"][phase].get("calls", 0),
+                                               time=_or_unknown(_duration(entry["phases"][phase].get("ms")), lang))
+              for phase in PHASES if phase in entry["phases"]]
+    if phases:
+        lines.append(t("perf_ops_phases", lang).format(phases="; ".join(phases)))
+    models = [f"{_label('perf_model_', code, lang)} {count}" for code, count in sorted(entry["models"].items())]
+    if models:
+        lines.append(t("perf_ops_models", lang).format(models=", ".join(models)))
+    return ("<div class='doubtful-row perf-operation' style='overflow-wrap:anywhere'><p>"
+            f"<strong>{escape(t('perf_op_' + op, lang))}</strong><br>{_lines(lines)}</p></div>")
+
+
+def _operations(attempt, lang):
+    metrics = attempt["metrics"]
+    split = metrics.get("op_split")
+    found = _operation_rows(metrics)
+    legacy = any(k in metrics for k in ("qwen", "qwen_ms")) or any(k.startswith("svc_") for k in metrics)
+    if not split and not found:
+        if not legacy:
+            return ""
+        return (f"<h2>{escape(t('perf_ops_heading', lang))}</h2>"
+                f"<p class='muted'>{escape(t('perf_ops_legacy', lang))}</p>")
+    body = (f"<h2>{escape(t('perf_ops_heading', lang))}</h2>"
+            f"<p class='muted'>{escape(t('perf_ops_intro', lang))}</p>")
+    if not split:
+        body += f"<p class='muted'>{escape(t('perf_ops_unmarked', lang))}</p>"
+    if metrics.get("metrics_dropped"):
+        body += f"<p><strong>{escape(t('perf_ops_partial', lang))}</strong></p>"
+    if not found:
+        return body + f"<p class='muted'>{escape(t('perf_ops_none', lang))}</p>"
+    body += "".join(_operation_card(op, found[op], lang) for op in OPERATIONS if op in found)
+    notes = [t("perf_ops_no_sum", lang)]
+    if "combined" in found or "unknown" in found:
+        notes.append(t("perf_ops_combined_note", lang))
+    return body + "".join(f"<p class='muted'>{escape(note)}</p>" for note in notes)
+
+
+def _load_parts(attempt, lang):
+    parts = []
+    if "load" in attempt["phases"]:
+        parts.append((t("perf_phase_load", lang), attempt["phases"]["load"]))
+    metrics = attempt["metrics"]
+    for key, model in SERIAL_PARTS:
+        if key in metrics:
+            name = (t("perf_model_" + model, lang) + " · " + t("perf_svc_load_ms", lang) if model
+                    else t("perf_metric_llm_load_ms", lang))
+            parts.append((name, metrics[key]))
+    return parts
+
+
+def _load_total(attempt, lang):
+    parts = _load_parts(attempt, lang)
+    if not parts:
+        return ""
+    listed = _lines(f"{name}: {_duration(ms)}" for name, ms in parts)
+    if (attempt["metrics"].get("load_serial") == 1 and not attempt["metrics"].get("metrics_dropped")
+            and (not attempt["elapsed_ms"] or sum(ms for _, ms in parts) <= attempt["elapsed_ms"])):
+        total, elapsed = sum(ms for _, ms in parts), attempt["elapsed_ms"]
+        share = f"{round(100 * total / elapsed)} %" if elapsed else t("perf_unknown", lang)
+        head = t("perf_load_serial_total", lang).format(time=_duration(total), share=share)
+        return (f"<p><strong>{escape(head)}</strong></p>"
+                f"<p class='muted'>{escape(t('perf_load_serial_parts', lang))}</p><p>{listed}</p>")
+    if len(parts) < 2:
+        return ""
+    return (f"<p class='muted'>{escape(t('perf_load_not_serial', lang))}</p><p>{listed}</p>")
+
+
+def _ml_rows(metrics, lang):
+    found = {}
+    for key, value in metrics.items():
+        match = ML.fullmatch(key)
+        if match:
+            found.setdefault(match.group(1), {})[match.group(2)] = value
+    rows = []
+    for model in ML_MODELS:
+        fields = found.get(model)
+        if not fields:
+            continue
+        name = t(ML_NAMES.get(model, "perf_ml_model_" + model), lang)
+        items = []
+        if model == 'gemma' and 'load_ms' in fields and 'starts' not in fields:
+            items.append(t('perf_gemma_unverified', lang))
+        for field in LOAD_FIELDS:
+            if field in fields:
+                value = _metric_value(field, fields[field])
+                items.append(f"{t('perf_ml_' + field, lang)}: {value}")
+        released = [f"{t('perf_ml_release_' + r, lang)} {fields['release_' + r]}"
+                    for r in RELEASES if "release_" + r in fields]
+        if released:
+            items.append(t("perf_ml_released", lang).format(reasons=", ".join(released)))
+        rows.append(
+            "<div class='doubtful-row perf-model' style='overflow-wrap:anywhere'><p>"
+            f"<strong>{escape(name)}</strong><br>{_lines(items)}</p></div>")
+    return rows
+
+
+def _model_loads(attempt, lang):
+    rows = _ml_rows(attempt["metrics"], lang)
+    total = _load_total(attempt, lang)
+    lost = attempt["metrics"].get("events_dropped")
+    missing = attempt["metrics"].get("metrics_dropped", 0)
+    if not rows and not total and not lost and not missing:
+        return ""
+    body = f"<h2>{escape(t('perf_ml_heading', lang))}</h2>"
+    if missing:
+        body += f"<p>{escape(t('perf_missing_metrics', lang).format(count=missing))}</p>"
+    if lost:
+        body += f"<p class='muted'><strong>{escape(t('perf_events_dropped', lang).format(count=lost))}</strong></p>"
+    if rows:
+        body += f"<p class='muted'>{escape(t('perf_ml_intro', lang))}</p>" + "".join(rows)
+    return body + total
+
+
+def _final_parts(attempt, lang):
+    phases, metrics = attempt["phases"], attempt["metrics"]
+    parts = []
+    for part, counts in FINAL:
+        items = []
+        if part in phases:
+            items.append(f"{_label('perf_phase_', part, lang)} {_duration(phases[part])}")
+        elif part == "compare" and "comparison_ms" in metrics:
+            items.append(t('perf_comparison_measured', lang).format(time=_duration(metrics["comparison_ms"])))
+        elif part == "compare" and "comparisons" in metrics:
+            items.append(f"{t('perf_final_compare', lang)} ({t('perf_final_compare_time', lang)})")
+        items += [f"{t('perf_metric_' + key, lang)} {metrics[key]}" for key in counts if key in metrics]
+        if items:
+            parts.append(items)
+    return parts
+
+
+def _final_wait(attempt, lang):
+    parts = _final_parts(attempt, lang)
+    if not parts:
+        return ""
+    body = (f"<h2>{escape(t('perf_final_heading', lang))}</h2>"
+            f"<p class='muted'>{escape(t('perf_final_intro', lang))}</p>")
+    if attempt["outcome"] == "running":
+        body += f"<p><strong>{escape(t('perf_final_now', lang).format(phase=_label('perf_phase_', attempt['phase'], lang)))}</strong></p>"
+    return body + f"<p>{_lines(' · '.join(items) for items in parts)}</p>"
+
+
 def _models(attempt, lang):
     metrics = attempt["metrics"]
     body = f"<h2>{escape(t('perf_models_heading', lang))}</h2>"
     fixed = [f"{_label('perf_metric_', k, lang)}: {_metric_value(k, metrics[k])}" for k in METRICS if k in metrics]
     dynamic = [f"{_dynamic_label(k, lang)}: {_metric_value(k, metrics[k])}"
-               for k in sorted((k for k in metrics if k not in METRICS), key=_dynamic_order)]
-    if not fixed and not dynamic:
+               for k in sorted((k for k in metrics if k not in METRICS and not _handled(k)), key=_dynamic_order)]
+    if not metrics:
         body += f"<p class='muted'>{escape(t('perf_no_metrics', lang))}</p>"
     body += _summary(metrics, lang)
     details = ratios(metrics, lang)
@@ -445,15 +833,31 @@ def _models(attempt, lang):
         body += f"<p class='muted'>{escape(t('perf_per_model', lang))}</p><p>{_lines(dynamic)}</p>"
     events = attempt["events"]
     if events:
-        lines = [f"{_duration(e['at_ms'])} · {_label('perf_phase_', e['phase'], lang)} · {e['kind']}"
+        lines = [f"{_duration(e['at_ms'])} · {_label('perf_phase_', e['phase'], lang)} · {_label('perf_event_', e['kind'], lang)}"
                  + (f" · {e['model']}" if e["model"] else "") + f" · {_duration(e['ms'])}" for e in events]
         body += (f"<p class='muted'>{escape(t('perf_events', lang).format(count=len(events)))}</p>"
                  f"<p><small>{_lines(lines)}</small></p>")
     return body
 
 
+def _event_totals(attempt, lang):
+    metrics = attempt.get('metrics', {})
+    rows = []
+    for phase in PHASES:
+        count = metrics.get(f'events_{phase}_count')
+        if not count:
+            continue
+        label = escape(_label('perf_phase_', phase, lang))
+        ms = metrics.get(f'events_{phase}_ms')
+        rows.append(f"<li>{label} · {count} · {_duration(ms) or '—'}</li>")
+    if not rows:
+        return ''
+    title = 'Phase events and summed durations' if lang == 'en' else 'Händelser och summerad tid per fas'
+    return f"<details><summary>{title}</summary><ul>{''.join(rows)}</ul></details>"
+
+
 def _cleanup(attempt, lang):
-    return (f"<h2>{escape(t('perf_cleanup_heading', lang))}</h2>"
+    return (_event_totals(attempt, lang) + f"<h2>{escape(t('perf_cleanup_heading', lang))}</h2>"
             f"<p>{escape(_label('perf_cleanup_', attempt['cleanup'], lang))}</p>")
 
 
@@ -467,9 +871,11 @@ def render(report, job=None, lang="sv", now=None):
             + _db_status(job, lang)
             + f"<p>{escape(t('perf_snapshot', lang).format(outcome=_label('perf_outcome_', last['outcome'], lang), phase=_label('perf_phase_', last['phase'], lang), updated=_moment_text(last['updated_at'])))}</p>"
             + _freshness(last, job, now, lang))
-    body = _timing(attempts, lang) + _memory(last, lang) + _attempts(attempts, lang) + _models(last, lang) + _cleanup(last, lang)
+    body = (_timing(attempts, lang) + _final_wait(last, lang) + _memory(last, lang) + _attempts(attempts, lang)
+            + _risks(attempts, lang) + _trials(attempts, lang) + _model_loads(last, lang) + _operations(last, lang) + _models(last, lang) + _cleanup(last, lang))
     if len(attempts) == 2:
         body += (f"<details><summary>{escape(t('perf_previous', lang))}</summary>"
-                 + _timing(attempts[:1], lang) + _memory(attempts[0], lang) + _models(attempts[0], lang)
+                 + _timing(attempts[:1], lang) + _final_wait(attempts[0], lang) + _memory(attempts[0], lang)
+                 + _model_loads(attempts[0], lang) + _operations(attempts[0], lang) + _models(attempts[0], lang)
                  + _cleanup(attempts[0], lang) + "</details>")
     return _card(head + body + f"<p class='muted'>{escape(t('perf_offload_note', lang))}</p>", lang)

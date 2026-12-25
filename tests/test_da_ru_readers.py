@@ -12,7 +12,8 @@ class DanishRussianTests(unittest.TestCase):
    words=text.split();items=[{'text':w,'start':i+.1,'end':i+.8} for i,w in enumerate(words)]
    region={'start':0,'end':10,'language':language,'reader':readers.READERS[language]}
    rows=readers.timed_rows({'text':text,'items':items},region)
-   self.assertEqual(rows[0]['source'],text);self.assertEqual(rows[0]['asr_words'],items)
+   self.assertEqual(rows[0]['source'],text);self.assertTrue(readers.offsets_hold(rows[0]))
+   self.assertEqual([{k:v for k,v in w.items() if k not in ('source_start','source_end')} for w in rows[0]['asr_words']],items)
    with self.assertRaises(ValueError):readers.timed_rows({'text':text,'items':[{**items[0],'end':.1},items[1]]},region)
  def test_same_pinned_cpu_cloud_profile_and_gui_function(self):
   for language,id in [('da','whisper-danish'),('ru','whisper-russian')]:

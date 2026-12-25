@@ -21,7 +21,7 @@ class CallCacheTests(unittest.TestCase):
         def urlopen(message, timeout=0):
             self.sent.append(json.loads(message.data))
             self.answers += 1
-            return io.BytesIO(json.dumps({'done_reason': 'stop', 'response': f'svar {self.answers}', 'eval_count': 7}).encode())
+            return io.BytesIO(json.dumps({'model': self.sent[-1]['model'], 'done': True, 'done_reason': 'stop', 'response': f'svar {self.answers}', 'eval_count': 7}).encode())
         self.stack = []
 
         def start(context):

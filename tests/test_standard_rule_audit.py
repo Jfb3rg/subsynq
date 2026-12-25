@@ -12,8 +12,9 @@ import wave
 
 class TextFindingTests(TestCase):
  def evidence(self):
-  row={'id':1,'source':'Palabra.','source_reader':'whisper-spanish'}
-  record={'id':1,'current':'Palabra.','reader':'whisper-spanish','native_rows':[{'source':'Palabra.'}],
+  row={'id':1,'source':'Palabra.','source_reader':'whisper-spanish','source_language':'es',
+       'start':0.,'end':1.,'asr_words':[dict(text='Palabra.',start=.1,end=.8)]}
+  record={'id':1,'current':'Palabra.','reader':'whisper-spanish','start':0.,'end':1.,'native_rows':[deepcopy(row)],
           'readings':[{'name':'whisper-spanish','text':'Palabra.'}]}
   return row,record
  def test_matching_single_specialist_can_support_withdrawal_without_independent_confirmation(self):
@@ -21,7 +22,7 @@ class TextFindingTests(TestCase):
   self.assertEqual(unresolved_specialist_rows([row],[r],[1]),set());self.assertEqual((row,r),before)
  def test_word_conflict_missing_failed_stale_or_wrong_model_stays_unresolved(self):
   row,r=self.evidence()
-  for records in [[],[{**r,'error':'failed'}],[{**r,'current':'Stale.'}],[{**r,'native_rows':[]}],
+  for records in [[],[{**r,'error':'failed'}],[{**r,'current':'Stale.'}],[{**r,'native_rows':[]}],[{**r,'native_rows':[{'source':'Palabra.'}]}],
    [{**r,'reader':'large-v3'}],[{**r,'readings':[{'name':'whisper-spanish','text':'Otra.'}]}],
    [r,{**r,'error':'other context failed'}]]:
    with self.subTest(records=records):self.assertEqual(unresolved_specialist_rows([row],records,[1]),{1})

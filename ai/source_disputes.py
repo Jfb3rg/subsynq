@@ -3,7 +3,7 @@ import json
 import re
 import sqlite3
 
-from asr_consensus import normalized
+from source_units import comparison as normalized, digest
 
 
 def audio_digest(job):
@@ -39,7 +39,9 @@ def acoustic_votes(job):
 
 def conflicting_witnesses(job):
     for record in reread_records(job):
-        if (record.get('vote') or {}).get('decision') == 'läsarna hörde olika ord':
+        vote = record.get('vote') or {}
+        # A legacy conflict may remain unresolved, but old display text cannot clear it.
+        if vote.get('conflict') == 'words' or ('status' not in vote and vote.get('decision') == 'läsarna hörde olika ord'):
             second, qwen = witness_words(record)
             if second and qwen and second != qwen:
                 yield record
@@ -50,9 +52,16 @@ def confirmations(job):
     for record, candidate in acoustic_votes(job):
         key = cue(record, 'current')
         vote = record['vote']
-        if vote.get('decision') == 'läsningen stämmer med nuvarande text' and candidate == normalized(key[2] or ''):
+        proof = vote.get('verified_support') or {}
+        target = vote.get('after') if vote.get('applied') else key[2]
+        valid = (proof.get('mode') == 'verified' and proof.get('would_apply') is True
+                 and not proof.get('rejected') and not vote.get('report_only') and not record.get('error')
+                 and bool(target) and vote.get('source_hash') == digest(target))
+        if (valid and vote.get('status') == 'confirmed' and vote.get('confirmed') is True
+                and not vote.get('applied') and candidate == normalized(key[2] or '')):
             confirmed.add(key)
-        elif vote.get('decision') == 'ersatt (ordbyte)' and candidate == normalized(vote.get('after') or ''):
+        elif (valid and vote.get('status') == 'corrected' and vote.get('applied') is True
+              and vote.get('before') == key[2] and candidate == normalized(vote.get('after') or '')):
             confirmed.add((*key[:2], vote['after']))
         elif key[2] and candidate != normalized(key[2]):
             disputed.add(key)

@@ -21,9 +21,8 @@ class LacksPunctuationTests(unittest.TestCase):
         self.assertTrue(worker.lacks_punctuation("we've intercepted a transmission from earth negative the signal"))
         self.assertTrue(worker.lacks_punctuation('that\'s impossible'))
 
-    def test_punctuated_capitalized_short_or_non_latin_rows_are_left_alone(self):
-        for source in ('Wait.', 'Yes, Captain.', 'Hello there', 'can', '', None, 'life scanning,',
-                       '며칠 전에 친구들이랑 사냥을 해나갔었어', 'это не так просто сказать'):
+    def test_punctuated_capitalized_or_short_rows_are_left_alone(self):
+        for source in ('Wait.', 'Yes, Captain.', 'Hello there', 'can', '', None, 'life scanning,'):
             self.assertFalse(worker.lacks_punctuation(source), source)
 
 

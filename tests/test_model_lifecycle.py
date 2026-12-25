@@ -177,7 +177,7 @@ class ModelLifecycleTests(unittest.TestCase):
                 }
                 replacements.update({name: Mock() for name in (
                     'wait_for_database', 'gpu_health', 'set_hardware', 'recover_interrupted_jobs',
-                    'cleanup_orphaned_cloud_instances', 'retry_pending_cloud_destroys', 'reset_cloud_session_after_restart', 'prepare_asr_job',
+                    'cleanup_orphaned_cloud_instances', 'retry_pending_cloud_destroys', 'reset_cloud_session_after_restart', 'preflight_job', 'prepare_asr_job',
                     'destroy_cloud_gpu', 'release_language_model_before_asr', 'finish_model_job', 'update_job')})
                 with ExitStack() as stack:
                     for name, replacement in replacements.items():
@@ -239,7 +239,7 @@ class ModelLifecycleTests(unittest.TestCase):
                 patch.object(worker.MODEL_JOB, 'used', False, create=True), \
                 patch.object(worker.MODEL_JOB, 'phase', None, create=True), \
                 patch.object(worker.MODEL_JOB, 'device', None, create=True), \
-                patch.object(worker, 'claim_job', side_effect=[job, KeyboardInterrupt()]), \
+                patch.multiple(worker, preflight_job=Mock(), claim_job=Mock(side_effect=[job, KeyboardInterrupt()])), \
                 patch.object(worker, 'wait_for_database'), patch.object(worker, 'gpu_health'), \
                 patch.object(worker, 'set_hardware'), \
                 patch.object(worker, 'recover_interrupted_jobs'), \
@@ -376,7 +376,7 @@ class ModelLifecycleTests(unittest.TestCase):
     @classic_pipeline
     def test_switch_unloads_previous_model_before_loading_reviewer_and_cleans_reviewer(self):
         responses = [io.BytesIO(b'{"done_reason":"unload"}'),
-                     io.BytesIO(b'{"done_reason":"stop","response":"{}"}'),
+                     io.BytesIO(b'{"done":true,"model":"reviewer","done_reason":"stop","response":"{}"}'),
                      io.BytesIO(b'{"done_reason":"unload"}')]
         with patch.object(worker.MODEL_JOB, 'job_id', 9, create=True), \
                 patch.object(worker.MODEL_JOB, 'used', True, create=True), \
@@ -451,7 +451,7 @@ class ModelLifecycleTests(unittest.TestCase):
 
     @classic_pipeline
     def test_timing_log_has_metrics_and_no_prompt_or_response_text(self):
-        result = {'done_reason': 'stop', 'response': 'PRIVATE_RESPONSE',
+        result = {'done': True, 'model': 'test', 'done_reason': 'stop', 'response': 'PRIVATE_RESPONSE',
                   'load_duration': 1000000000, 'prompt_eval_duration': 2000000000,
                   'eval_duration': 4000000000, 'eval_count': 20}
         with patch.object(worker.MODEL_JOB, 'job_id', 9, create=True), \

@@ -55,7 +55,7 @@ class CacheTests(TestCase):
         first = self.make()
         first.put(ITEM, 'whisper', WHISPER)
         first.save()
-        path = Path(self.folder.name)/'abc123.json'
+        path = Path(self.folder.name)/'abc123.v2.json'   # A07: separate versioned file
         data = json.loads(path.read_text())
         data['version'] = 'old'
         path.write_text(json.dumps(data))

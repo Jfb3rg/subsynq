@@ -35,8 +35,7 @@ def _rank(item):
     return next((index for index, root in enumerate(_ROOT_ORDER) if _under(path, [root])), len(_ROOT_ORDER))
 
 
-def merge_scan(previous, roots, items, scanned_at, everything):
-    """The library result to store after scanning `roots`. A scan of everything replaces the stored result."""
+def merge_scan(previous, roots, items, scanned_at, everything, unread=()):
     previous = previous or {}
     scanned = {}
     kept = []
@@ -46,10 +45,20 @@ def merge_scan(previous, roots, items, scanned_at, everything):
             for root in _ROOT_ORDER:      # results saved before per-library scans only know one common time
                 scanned.setdefault(root, previous["scanned_at"])
         kept = [item for item in previous.get("items", []) if not _under(str(item.get("path", "")), roots)]
+    before = previous.get("scanned") or {}
     for root in roots:
+        if root in unread:
+            earlier = before.get(root) or previous.get("scanned_at")
+            if earlier:
+                scanned[root] = earlier
+            continue
         scanned[root] = scanned_at
     merged = sorted(kept + list(items), key=_rank)      # stable: the order inside each library is kept
-    return {"scanned_at": scanned_at, "scanned": scanned, "items": merged}
+    result = {"scanned_at": scanned_at, "scanned": scanned, "items": merged}
+    waiting = [path for path in previous.get("unread", []) if not everything and not _under(path, roots)] + sorted(unread)
+    if waiting:
+        result["unread"] = waiting
+    return result
 
 
 def scanned_at_for(library, root):

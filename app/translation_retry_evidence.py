@@ -1,10 +1,35 @@
+from copy import deepcopy
+import json
 import re
 
 FIELDS = ('id', 'source', 'start', 'end', 'source_reader', 'source_language', 'asr_source_sha256')
 
 
-def identity(row):
-    return tuple(row.get(key) for key in FIELDS)
+CONTEXT = ('speaker', 'speaker_id', 'source_unclear', 'pause_check', 'pause_words',
+            'source_pause', 'source_warning', 'track', 'audio_track', 'clip_boundary',
+            'break_before', 'break_after', 'words', 'source_revision', 'language',
+            'asr_words', 'speaker_scope', 'speaker_verified', 'reading_parents', 'reading_origin', 'clip_id',
+            'audio_version', 'source_disputed', 'pause_word_uncertain', 'source_language_basis',
+            'source_language_raw', 'track_version', 'source_punctuation')
+
+
+def decision_basis(row, target):
+    origin = (row.get('translation_origins') or {}).get(target) or {}
+    fields = ('source_language','language_basis','kind','target_language','source_sha256')
+    return {**{k:row[k] for k in ('translation_source_language','translation_context') if k in row},
+            **({'translation_origins':{target:{k:origin[k] for k in fields if k in origin}}} if origin else {})}
+
+
+def reviewed_snapshot(row, target):
+    return {**deepcopy(decision_basis(row, target)), **{k: row.get(k) for k in (*FIELDS, target)},
+            **{k: deepcopy(row[k]) for k in CONTEXT if k in row}}
+
+
+def identity(row, target=None):
+    # Include speaker zero and explicit boundaries. JSON survives snapshot
+    # round trips while keeping list/dict evidence hashable.
+    return tuple(row.get(key) for key in FIELDS) + (
+        json.dumps({**(decision_basis(row, target) if target else {}), **{k: row[k] for k in CONTEXT if k in row}}, sort_keys=True, ensure_ascii=False),)
 
 
 def wording(text):
@@ -25,7 +50,7 @@ def review_stages(report):
             for audit in entry if isinstance(entry, list) else [entry]:
                 if not isinstance(audit, dict):
                     raise ValueError('Invalid review entry.')
-                if audit.get('status') in ('reviewer_error', 'split'):
+                if audit.get('status') in ('reviewer_error', 'split', 'source_check_invalid','source_checked','source_check','skipped','pending'):
                     continue
                 yield audit, audit.get('reviewed_rows', fallback)
 
@@ -54,6 +79,8 @@ def rejected_reasons(report):
 
 
 def approved_rows(report, sources, candidates, target_key='sv'):
+    if report.get('target_key', target_key) != target_key:
+        return {}
     saved = report['rows']
     if (not isinstance(saved, list) or len(saved) != len(sources) or len(candidates) != len(sources)
             or len({row['id'] for row in sources}) != len(sources)):
@@ -89,16 +116,22 @@ def approved_rows(report, sources, candidates, target_key='sv'):
             row = by_id[row_id]
             if not isinstance(row.get(target_key), str) or not row[target_key].strip():
                 raise ValueError('Missing reviewed wording.')
-            key = (identity(row), wording(row[target_key]))
+            key = (identity(row, target_key), wording(row[target_key]))
             (rejected if row_id in bad else accepted).add(key)
     # Remaining deterministic/source findings veto reuse even after a clean LLM verdict.
     remaining = report.get('remaining_findings', {})
     veto = set(remaining.get('hard', [])) | set(remaining.get('soft', []))
+    veto.update(f['id'] for f in report.get('open_findings', ()) if isinstance(f, dict) and 'id' in f)
+    veto.update(report.get('context_changed', ()))
     originals = {row['id']: row for row in report.get('original_rows', saved)}
     result = {}
-    for source, candidate, stored in zip(sources, candidates, saved):
-        if identity(source) != identity(candidate) or identity(source) != identity(stored):
-            return {}
+    for pos, (source, candidate, stored) in enumerate(zip(sources, candidates, saved)):
+        if any(identity(sources[i]) != identity(saved[i]) or identity(candidates[i], target_key) != identity(saved[i], target_key)
+               or candidates[i].get(target_key) != saved[i].get(target_key)
+               for i in (pos-1, pos+1) if 0 <= i < len(saved)):
+            continue
+        if identity(source) != identity(candidate) or identity(candidate, target_key) != identity(stored, target_key):
+            continue
         if (bool(source.get('source_unclear')) != bool(stored.get('source_unclear'))
                 or bool(candidate.get('source_unclear')) != bool(stored.get('source_unclear'))):
             continue
@@ -108,7 +141,7 @@ def approved_rows(report, sources, candidates, target_key='sv'):
             original = originals.get(source['id'], {})
             if identity(original) != identity(source) or original.get(target_key) != candidate.get(target_key):
                 continue
-        key = (identity(stored), wording(stored.get(target_key)))
+        key = (identity(stored, target_key), wording(stored.get(target_key)))
         if source['id'] not in veto and key in accepted - rejected:
             result[source['id']] = dict(stored)
     return result

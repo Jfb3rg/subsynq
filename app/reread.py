@@ -1,5 +1,6 @@
 """A second reading of the audio behind a row the review still doubts (the source text is replaced only when two model families agree)."""
 import itertools
+from source_units import comparison
 import math
 import re
 import unicodedata
@@ -206,7 +207,7 @@ def confirmation_words(text, *, english=False):
         text = re.sub(r"(?<![\w'])'cause\b(?!')", 'because', text)
         for spelling, word in _ENGLISH_SPOKEN_SPELLINGS.items():
             text = re.sub(r"(?<![\w'])" + re.escape(spelling) + r"(?![\w'])", word, text)
-    return _normalized(text)
+    return comparison(text)
 
 
 def confirmation_comparison(row, record):
@@ -217,8 +218,8 @@ def confirmation_comparison(row, record):
     times cannot remove anything. Neither source text nor refusal gates change.
     """
     current = row.get('source', '')
-    if (record.get('id') != row.get('id') or record.get('decision') == 'ersatt'
-            or _normalized(str(record.get('current', ''))) != _normalized(current)):
+    if (record.get('id') != row.get('id') or record.get('applied') is True
+            or comparison(str(record.get('current', ''))) != comparison(current)):
         return None
     try:
         start = float(row['start'])
@@ -250,8 +251,8 @@ def confirmation_comparison(row, record):
                         or a < max(0., start-.3)-.02 or b > end+.3+.02 for a, b in times)
                         or any(a[1] > b[0]+.02 for a, b in zip(times, times[1:]))):
                     return None
-                separator = next((sep for sep in ('', ' ') if _normalized(
-                    sep.join(str(w['word']) for w in words)) == _normalized(text)), None)
+                separator = next((sep for sep in ('', ' ') if comparison(
+                    sep.join(str(w['word']) for w in words)) == comparison(text)), None)
                 if separator is None:
                     return None
                 inside = []
@@ -283,9 +284,9 @@ def replacement_confirmation(row, record):
     No trimming, spelling aliases, inferred application or moved audio bounds.
     """
     source = row.get('source', '')
-    if (record.get('id') != row.get('id') or record.get('decision') != 'ersatt'
-            or not _normalized(source)
-            or _normalized(str(record.get('candidate', ''))) != _normalized(source)):
+    if (record.get('id') != row.get('id') or record.get('applied') is not True
+            or not comparison(source)
+            or comparison(str(record.get('candidate', ''))) != comparison(source)):
         return None
     try:
         start = float(row['start'])
@@ -300,7 +301,7 @@ def replacement_confirmation(row, record):
     names = [reading.get('name') for reading in readings]
     if (not {'precision', 'v2', 'qwen'} <= set(names) or len(set(names)) != len(names)
             or len(usable_readings(source, readings)) != len(readings)
-            or any(_normalized(str(reading.get('text', ''))) != _normalized(source) for reading in readings)):
+            or any(comparison(str(reading.get('text', ''))) != comparison(source) for reading in readings)):
         return None
     return dict(id=row['id'], source=source, start=start, end=end,
                 applied_replacement=True, previous_source=record.get('current', ''),
@@ -321,17 +322,17 @@ def confirmed_by_reread(rows, records, ids, *, comparisons=None):
         row_id = record.get('id')
         if row_id not in current:
             continue
-        if record.get('decision') == 'ersatt':
+        if record.get('applied') is True:
             proof = replacement_confirmation(by_id[row_id], record)
             if proof:
                 confirmed.add(row_id)
                 if comparisons is not None:
                     comparisons.append(proof)
             continue
-        if _normalized(str(record.get('current', ''))) != _normalized(str(current[row_id])):
+        if comparison(str(record.get('current', ''))) != comparison(str(current[row_id])):
             continue
         _, verdict = agreed_replacement(current[row_id], record.get('readings') or [])
-        if verdict['decision'] == 'läsningen stämmer med nuvarande text' and verdict.get('same_words'):
+        if verdict.get('same_words') is True:
             confirmed.add(row_id)
         else:
             proof = confirmation_comparison(by_id[row_id], record)
@@ -355,24 +356,22 @@ def conflicting_reread_rows(rows, records, ids):
     for record in records:
         row = sources.get(record.get('id'))
         if (row is None or row['id'] in seen
-                or record.get('decision') == 'ersatt'
-                or _normalized(str(record.get('current', ''))) != _normalized(str(row.get('source', '')))):
+                or record.get('applied') is True
+                or comparison(str(record.get('current', ''))) != comparison(str(row.get('source', '')))):
             continue
         # Recompute rather than trust the number of family labels in a report.
         _, evidence = agreed_replacement(row['source'], record.get('readings') or [])
-        if (record.get('decision') in ('omläsningen innehåller redan skrivna grannord',
-                                      'omläsningen tappar prefix vid klippstart')
-                and evidence.get('decision')=='ersatt'):
-            result.append({**evidence,'decision':record['decision'],'id':row['id'],'start':row['start'],'end':row['end']})
+        if (record.get('blocked') in ('neighbor', 'clipped')
+                and evidence.get('status') == 'replacement'):
+            result.append({**evidence,'decision':record.get('decision',''),'id':row['id'],'start':row['start'],'end':row['end']})
             seen.add(row['id'])
             continue
-        words = {_normalized(r['text']) for r in record.get('readings') or [] if r.get('text')}
+        words = {comparison(r['text']) for r in record.get('readings') or [] if r.get('text')}
         names = {r.get('name') for r in record.get('readings') or []}
-        agreed_other_words = (evidence['decision'] in ('läsningen stämmer med nuvarande text', 'liknande text med olika ord',
-                                                      'nuvarande text passar läsningarna nästan lika bra')
+        agreed_other_words = (evidence.get('status') in ('match', 'similar', 'no_gain')
                               and 'qwen' in names and bool(names & {'precision', 'v2'})
-                              and len(words) == 1 and _normalized(row['source']) not in words)
-        if evidence['decision'] != 'modellfamiljerna läste olika ord' and not agreed_other_words:
+                              and len(words) == 1 and comparison(row['source']) not in words)
+        if evidence.get('status') != 'conflict' and not agreed_other_words:
             continue
         if agreed_other_words:
             evidence['decision'] = 'andra ord hördes men ordtillägget eller bytet är inte bekräftat'
@@ -452,7 +451,7 @@ def agreed_replacement(current, readings, *, minimum_families=MINIMUM_FAMILIES, 
     by_family = {}
     for name, row in usable:
         by_family.setdefault(_family(name), []).append((name, row))
-    record = {'current': current, 'readings': [dict(reading) for reading in readings],
+    record = {'status': 'insufficient', 'applied': False, 'current': current, 'readings': [dict(reading) for reading in readings],
               'families': sorted(by_family)}
     if len(by_family) < minimum_families:
         record['decision'] = 'för få modellfamiljer läste stället'
@@ -462,21 +461,25 @@ def agreed_replacement(current, readings, *, minimum_families=MINIMUM_FAMILIES, 
     pairs = [_similarity(representatives[a][1]['text'], representatives[b][1]['text']) for a, b in itertools.combinations(chosen, 2)]
     group = (sum(pairs) / len(pairs), chosen)
     if group[0] < minimum_agreement:
+        record['status'] = 'conflict'
         record['decision'] = 'modellfamiljerna läste olika ord'
         return None, record
     members = [representatives[family] for family in group[1]]
     _, best = _medoid(members)
     text = best['text']
     record.update(agreed_families=list(group[1]), agreement=round(group[0], 2), candidate=text)
-    if _similarity(text, current) >= SAME_TEXT:
-        record['same_words'] = all(_normalized(r['text']) == _normalized(current) for _, r in members)
+    if comparison(text) == comparison(current) or _similarity(text, current) >= SAME_TEXT:
+        record['same_words'] = all(comparison(r['text']) == comparison(current) for _, r in usable)
+        record['status'] = 'match' if record['same_words'] else 'similar'
         record['decision'] = 'läsningen stämmer med nuvarande text' if record['same_words'] else 'liknande text med olika ord'
         return None, record
     fit = _mean_agreement(current, members)
     record['current_fit'] = round(fit, 2)
     if group[0] < fit + minimum_gain:
+        record['status'] = 'no_gain'
         record['decision'] = 'nuvarande text passar läsningarna nästan lika bra'
         return None, record
+    record['status'] = 'replacement'
     record['decision'] = 'ersatt'
     return text, record
 

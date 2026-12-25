@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
@@ -190,7 +191,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("GPU-tjänsten kräver 16 kHz-ljud")
             with MODEL_LOCK:
                 try:
+                    whisper_cold = whisper_pipe is None
+                    started = time.monotonic_ns()
                     load_whisper()
+                    whisper_ms = (time.monotonic_ns()-started)//1_000_000
                     print(f"Whisper lyssnar på {len(audio) / sample_rate:.1f} sekunder", flush=True)
                     whisper_result = whisper_pipe(
                         {"array": audio, "sampling_rate": sample_rate},
@@ -202,7 +206,10 @@ class Handler(BaseHTTPRequestHandler):
                     # unloaded (not just cache-cleared) before Qwen loads, so only
                     # one model's weights are resident on the card at a time.
                     unload_whisper()
+                    qwen_cold = qwen is None
+                    started = time.monotonic_ns()
                     load_qwen()
+                    qwen_ms = (time.monotonic_ns()-started)//1_000_000
                     verified = qwen_result(audio, sample_rate)
                     verifier_text = verified.text.strip()
                     cues = compact_words(whisper_result.get("chunks", [])) if verifier_text else []
@@ -213,6 +220,7 @@ class Handler(BaseHTTPRequestHandler):
                     unload_whisper()
                     unload_qwen()
             self.respond(200, {"status": "ok", "language": verified.language,
+                               "weight_perf": {"whisper": [whisper_cold, whisper_ms], "qwen": [qwen_cold, qwen_ms]},
                                "whisper_text": whisper_result.get("text", "").strip(),
                                "verifier_text": verifier_text, "segments": cues,
                                "speech_verified": bool(verifier_text),

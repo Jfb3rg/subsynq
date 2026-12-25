@@ -76,7 +76,7 @@ class PackFileTests(unittest.TestCase):
             (Path(folder) / "language-packs.json").write_text("{trasig")
             self.assertEqual(enabled_packs(folder), set())
             (Path(folder) / "language-packs.json").write_text(json.dumps({"enabled": ["a", 5, None]}))
-            self.assertEqual(enabled_packs(folder), {"a"})
+            self.assertEqual(enabled_packs(folder), set())
 
     def test_many_saves_at_once_never_fail(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -106,6 +106,30 @@ class ManagerTests(unittest.TestCase):
 
     def status(self, folder):
         return json.loads((Path(folder) / "models-status.json").read_text(encoding="utf-8"))
+
+    def test_corrupt_choices_or_snapshot_do_not_trigger_install_or_migration(self):
+        for file in ('language-packs.json', 'model-pauses.json', 'models-status.json'):
+            with self.subTest(file=file), tempfile.TemporaryDirectory() as folder:
+                backend = FakeBackend()
+                manager = self.manager(backend, folder, [spec('core'), spec('first', True, 'es')])
+                broken = Path(folder) / file
+                broken.write_text('{')
+                self.assertFalse(manager.run_once())
+                self.assertEqual(backend.downloads, [])
+                self.assertEqual(broken.read_text(), '{')
+                self.assertTrue(manager.waiting_for_core())
+
+    def test_only_a_missing_common_reader_holds_the_local_queue(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manager = self.manager(FakeBackend(), folder, [])
+            status = Path(folder) / "models-status.json"
+            core = dict(id='core', name='core', state='present')
+            extra = dict(id='optional', name='optional', optional=True, enabled=True, state='pending')
+            (Path(folder) / 'models.json').write_text(json.dumps(dict(models=[core, extra])))
+            status.write_text(json.dumps(dict(models=[core, extra])))
+            self.assertFalse(manager.waiting_for_core())
+            status.write_text(json.dumps(dict(models=[dict(core, state='pending'), extra])))
+            self.assertTrue(manager.waiting_for_core())
 
     def test_confirmed_pack_removal_waits_for_idle_and_never_touches_core(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -302,6 +326,12 @@ class PackRouteTests(unittest.TestCase):
             self.assertEqual(enabled_packs(self.config), set())
             (self.config / 'models-status.json').write_text(json.dumps({
                 'models': [{'id': 'whisper-german', 'state': 'present', 'optional': True}]}))
+            self.assertEqual(self.post(language='de', enabled='1')[0], 409)
+            self.assertEqual(enabled_packs(self.config), set())
+            specs = mm.load_catalogue(mm.catalogue_paths(self.config)).specs
+            spec = next(m for m in specs if m.id == 'whisper-german')
+            (self.config / 'models-status.json').write_text(json.dumps({
+                'models': [{'id': spec.id, 'name': spec.name, 'state': 'present', 'optional': True, 'language': 'de'}]}))
             self.assertEqual(self.post(language='de', enabled='1')[0], 303)
             self.assertEqual(self.post(language='de', enabled='0')[0], 303)
             self.assertFalse((self.config / mm.REMOVE_REQUEST_FILE).exists())

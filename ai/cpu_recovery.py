@@ -31,11 +31,13 @@ def prune(db):
                   AND j.status IN ('queued','transcribing','translating','verifying','writing','cancel_requested'))""")
 
 
-def recover(db, now):
+def recover(db, now, deferred=()):
     rows = db.execute("""SELECT j.id,j.status,m.value FROM subtitle_jobs j JOIN metadata m
                          ON m.key='cpu_recovery_state.' || j.id WHERE j.cloud_instance_id IS NULL
                          AND j.status IN ('transcribing','translating','verifying','writing')""").fetchall()
     for job_id, status, marker in rows:
+        if job_id in deferred:
+            continue
         result = 'failed'
         if status == 'writing':
             note = 'Workern avbröts när undertexten sparades. Kontrollera filen innan du kör igen.'

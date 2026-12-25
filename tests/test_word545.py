@@ -64,6 +64,7 @@ class Witness(unittest.TestCase):
         self.assertEqual(c.family('pianissimo'), 'parakeet')
         self.assertNotEqual(c.family('qwen3-asr'), 'whisper')
 
+    @patch.dict('os.environ', SUBSYNQ_PIANO='1')
     def test_norwegian_uses_pianissimo_never_qwen(self):
         with piano({}):
             for lang in ('no', 'nn', 'nb'):
@@ -168,6 +169,10 @@ class Apply(unittest.TestCase):
             self.assertEqual(c.apply(job, [row], {1}), [])
             self.assertEqual((record['status'], row['source']), ('not_applied', 'han kom hjem'))
             record = dict(status='candidate')
+            job = {'_word_proposals': {c.fingerprint(row): (proposal, record)}}
+            self.assertEqual(c.apply(job, [row], set()), [])
+            self.assertEqual(record['status'], 'report_only')
+            record = dict(status='candidate', verified_support={'mode':'verified'})
             job = {'_word_proposals': {c.fingerprint(row): (proposal, record)}}
             self.assertEqual(c.apply(job, [row], set()), [1])
             self.assertEqual((row['source'], row['word_invalidated'], record['status']),

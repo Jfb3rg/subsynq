@@ -153,10 +153,20 @@ class GapGuardTests(unittest.TestCase):
         self.assertEqual(run(guarded)[0]['reason'], 'no_speech_support')
         self.assertEqual(len(guarded.rows), 2)
 
+    def test_disabled_piano_is_never_called_even_if_the_guard_is_enabled(self):
+        import word_check
+        module, calls = piano({})
+        with patch.dict('os.environ', SUBSYNQ_PIANO='0'), patch.dict(sys.modules, {'pianissimo_reader': module}):
+            for language in ('no', 'nn'):
+                self.assertEqual(word_check.choose_witness(None, language), (None, 'witness_disabled'))
+            fake = gap_fake(self.folder, language='no', vad_reads=lambda region: WORDS)
+            self.assertEqual(run(fake)[0]['reason'], 'no_independent_reader')
+        self.assertEqual(calls, [])
+
     def test_norwegian_uses_the_piano_witness_only_with_the_guard(self):
         text = ' '.join(t for t, _, _ in WORDS)
         module, calls = piano({'text': text, 'language': 'no'})
-        with patch.dict(sys.modules, {'pianissimo_reader': module}):
+        with patch.dict('os.environ', SUBSYNQ_PIANO='1'), patch.dict(sys.modules, {'pianissimo_reader': module}):
             with tempfile.TemporaryDirectory() as folder:
                 plain = gap_fake(folder, language='no', vad_reads=lambda region: WORDS)
                 plain.plan['readings'][0]['status'] = 'timed'
@@ -181,7 +191,7 @@ class GapGuardTests(unittest.TestCase):
         for answer, reason in cases:
             with self.subTest(answer=answer), tempfile.TemporaryDirectory() as folder:
                 module, _ = piano(answer)
-                with patch.dict(sys.modules, {'pianissimo_reader': module}):
+                with patch.dict('os.environ', SUBSYNQ_PIANO='1'), patch.dict(sys.modules, {'pianissimo_reader': module}):
                     fake = gap_fake(folder, language='no', vad_reads=lambda region: WORDS)
                     check, = run(fake)
                 self.assertEqual((check['status'], check['reason']), ('unresolved', reason))
@@ -189,7 +199,7 @@ class GapGuardTests(unittest.TestCase):
                 self.assertEqual(fake.plan['gap_warnings'][0]['reason'], reason)
 
     def test_missing_piano_module_is_a_visible_reason(self):
-        with patch.dict(sys.modules, {'pianissimo_reader': None}):
+        with patch.dict('os.environ', SUBSYNQ_PIANO='1'), patch.dict(sys.modules, {'pianissimo_reader': None}):
             fake = gap_fake(self.folder, language='no', vad_reads=lambda region: WORDS)
             check, = run(fake)
         self.assertEqual((check['status'], check['reason']), ('unresolved', 'witness_unavailable'))

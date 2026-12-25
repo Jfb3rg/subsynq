@@ -14,16 +14,16 @@ from reread import agreed_replacement, conflicting_reread_rows
 
 def conflict_fixture():
     row = {'id': 6, 'start': 26.37, 'end': 27.51,
-           'source': 'Come on, you niggas!', 'sv': 'Kom igen, era jävlar!'}
+           'source': 'Come on, team!', 'sv': 'Kom igen, laget!'}
     readings = [{'name': 'precision', 'text': row['source']},
-                {'name': 'v2', 'text': 'Come on, you dickhead! Burn him!'}]
+                {'name': 'v2', 'text': 'Come here, everyone! Try again!'}]
     _, record = agreed_replacement(row['source'], readings)
     record.update(id=6, start=row['start'], end=row['end'])
     return row, record
 
 
 class GrammarIsolationTests(unittest.TestCase):
-    def test_job_152_legitimate_inflection_fix_is_not_rejected_as_commentary(self):
+    def test_legitimate_inflection_fix_is_not_rejected_as_commentary(self):
         row = {'id': 3, 'start': 22.83, 'end': 23.91,
                'source': "He's about to jam the door.", 'sv': 'Han ska precis kilas fast dörren.'}
         flag = {'id': 3, 'category': 'grammar', 'target_quote': row['sv'],
@@ -31,7 +31,7 @@ class GrammarIsolationTests(unittest.TestCase):
         answer = {'response': json.dumps({'rows': [{'id': 3, 'sv': 'Han ska precis kila fast dörren.'}]})}
         original = copy.deepcopy(row)
         with patch.object(worker, 'call_ollama', return_value=answer) as model, patch.object(worker, 'check_cancelled'):
-            result = worker.repair_target_grammar({'id': 152}, [row], {3}, flags=[flag])
+            result = worker.repair_target_grammar({'id': 7152}, [row], {3}, flags=[flag])
         self.assertEqual(result, [{**row, 'sv': 'Han ska precis kila fast dörren.'}])
         self.assertEqual(row, original)
         prompt = json.loads(model.call_args.args[0]['prompt'])
@@ -58,7 +58,7 @@ class GrammarIsolationTests(unittest.TestCase):
 
 
 class AudioConflictEvidenceTests(unittest.TestCase):
-    def test_job_152_conflict_keeps_both_readings_and_does_not_change_source(self):
+    def test_conflict_keeps_both_readings_and_does_not_change_source(self):
         row, record = conflict_fixture()
         original = copy.deepcopy((row, record))
         found = conflicting_reread_rows([row], [record], {6})
@@ -83,7 +83,7 @@ class AudioConflictEvidenceTests(unittest.TestCase):
         row, record = conflict_fixture()
         same = [{'name': 'precision', 'text': row['source']}, {'name': 'v2', 'text': row['source']}]
         self.assertEqual(conflicting_reread_rows([row], [{**record, 'readings': same}], {6}), [])
-        self.assertEqual(conflicting_reread_rows([row], [{**record, 'decision': 'ersatt'}], {6}), [])
+        self.assertEqual(conflicting_reread_rows([row], [{**record, 'decision': 'ersatt', 'applied': True}], {6}), [])
 
     def test_duplicates_do_not_duplicate_the_report(self):
         row, record = conflict_fixture()
@@ -108,13 +108,13 @@ class HardGateIntegrationTests(unittest.TestCase):
                 patch.object(worker, 'assess_translation_quality', side_effect=assess), \
                 patch.object(worker, 'repair_flagged_translation', side_effect=lambda job, rows, flags, **kw: copy.deepcopy(rows)) as repair, \
                 patch.object(worker, 'check_cancelled'), patch('fragment_context_review.review_fragments', return_value=[]):
-            job = {'id': 152, 'reread_rows': [record] if disagreement else []}
+            job = {'id': 7152, 'reread_rows': [record] if disagreement else []}
             try:
                 worker.review_and_save_translation(job, rows, final=True)
                 error = None
             except worker.SourceQualityError as raised:
                 error = raised
-            report = json.loads((Path(folder) / 'job-152.json').read_text())
+            report = json.loads((Path(folder) / 'job-7152.json').read_text())
         return error, report, repair.call_count
 
     @classic_pipeline

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import urllib.request
 import wave
+import cpu_performance as performance
 import sensevoice
 
 
@@ -56,33 +57,64 @@ def read(worker,job,models,device,region,clip):
             raise ValueError('Kinesiska specialisten fick ogiltiga native talintervall.')
         previous=span['end']
     if not spans:return {'text':'','items':[],'language_observations':[]}
-    answer=models.qwen(request,worker,clip,device,spans)
+    # One SenseVoice request reads exactly these native speech spans.
+    with performance.operation('asr',model='sensevoice-chinese',
+                               audio=[{'start':region['start']+s['start']/16000,'end':region['start']+s['end']/16000}
+                                      for s in spans]):
+        answer=models.qwen(request,worker,clip,device,spans)
     plan=job.setdefault('language_reader_plan',{})
     record={'start':region['start'],'end':region['end'],'reader':'sensevoice-chinese',
             'native_reading':answer,'alignments':[]}
     plan.setdefault('sensevoice_readings',[]).append(record)
     items,texts,observations=[],[],[]
-    for index,part in enumerate(answer['segments']):
-        a,b=part['start']/16000,part['end']/16000;language=part['language'];text=part['text']
-        observations.append({'start':a,'end':b,'language':None if language=='nospeech' else language})
-        if language not in ('zh','yue') or not text.strip():continue
-        subclip=Path(str(clip)+f'.chinese-{index}.wav')
-        try:
-            with wave.open(str(subclip),'wb') as wav:
-                wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(16000)
-                wav.writeframes(pcm[part['start']*2:part['end']*2])
-            models.release_qwen();worker.release_cloud_gpu_memory()
-            worker.check_cancelled(job['id'])
-            entry={'language':language,'text':text,'start':a,'end':b,'status':'pending'}
-            record['alignments'].append(entry)
-            aligned=models.qwen(worker.qwen_forced_align,subclip,text,device,language)
-            entry['raw_alignment']=aligned
-            timed={'text':text,'items':source_items(text,aligned['items']),
-                   'alignment':'qwen3-forced-aligner','preserve_word_boundaries':True}
-            timed_rows(timed,{'start':0.,'end':b-a,'language':language,'reader':region['reader']})
-            entry['status']='aligned'
-            items.extend({**word,'start':word['start']+a,'end':word['end']+a,'language':language} for word in timed['items'])
-            texts.append(text)
-        finally:subclip.unlink(missing_ok=True)
+    from pair_client import sequence
+    with sequence(worker, 'align', device) as advance:
+        for index,part in enumerate(answer['segments']):
+            a,b=part['start']/16000,part['end']/16000;language=part['language'];text=part['text']
+            observations.append({'start':a,'end':b,'language':None if language=='nospeech' else language})
+            if language not in ('zh','yue') or not text.strip():continue
+            subclip=Path(str(clip)+f'.chinese-{index}.wav')
+            try:
+                with wave.open(str(subclip),'wb') as wav:
+                    wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(16000)
+                    wav.writeframes(pcm[part['start']*2:part['end']*2])
+                following = answer['segments'][index+1:index+2]
+                target = following[0]['language'] if following and following[0]['text'].strip() else None
+                if not advance(language, target):
+                    models.release_qwen();worker.release_cloud_gpu_memory()
+                worker.check_cancelled(job['id'])
+                entry={'language':language,'text':text,'start':a,'end':b,'status':'pending'}
+                record['alignments'].append(entry)
+                # Each aligner call times only its own sub-clip.
+                with performance.operation('align',model='Qwen/Qwen3-ForcedAligner-0.6B',
+                                           audio={'start':region['start']+a,'end':region['start']+b}):
+                    aligned=models.qwen(worker.qwen_forced_align,subclip,text,device,language)
+                entry['raw_alignment']=aligned
+                timed={'text':text,'items':source_items(text,aligned['items']),
+                       'alignment':'qwen3-forced-aligner','preserve_word_boundaries':True}
+                timed_rows(timed,{'start':0.,'end':b-a,'language':language,'reader':region['reader']})
+                entry['status']='aligned'
+                items.extend({**word,'start':word['start']+a,'end':word['end']+a,'language':language} for word in timed['items'])
+                texts.append(text)
+            finally:subclip.unlink(missing_ok=True)
     return {'text':' '.join(texts),'items':items,'alignment':'qwen3-forced-aligner',
             'preserve_word_boundaries':True,'native_language_items':True,'language_observations':observations}
+
+
+def observed_switches(records):
+    from speech_intervals import speaker
+    seen = set()
+    for r in records:
+        if (r.get('reader') or {}).get('id') != 'sensevoice-chinese':
+            continue
+        for obs in (r.get('reading') or {}).get('language_observations') or []:
+            lang = obs.get('language')
+            if not lang or lang in ('zh', 'yue', 'nospeech'):
+                continue
+            a, b = (round((r['start']+obs[k])*16000)/16000 for k in ('start', 'end'))
+            who = speaker(r)
+            if not r['owner_start'] <= a < b <= r['owner_end'] or (a,b,lang,who) in seen:
+                continue
+            seen.add((a,b,lang,who))
+            yield dict(start=a, end=b, language=lang, previous_language=r['language'], origin='sensevoice-chinese',
+                       **({'speaker': who} if who is not None else {}))

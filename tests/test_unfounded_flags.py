@@ -20,14 +20,11 @@ def row(row_id, source, sv):
 # Real findings of regression case(Sample Delta) and 44 (Sample Gamma), gemma4:26b reviewing.
 SIE = [
     (row(3, 'Ich weiß, wer Sie sind.', 'Jag vet vem ni är.'),
-     flag(3, "Övergång från formellt 'Sie' till informellt 'du' ändrar tonen i samtalet.", 'grammar')),
+     flag(3, "Övergång från formellt 'Sie' till informellt 'du' ändrar tonen i samtalet.", 'grammar', 'Sie', 'ni')),
     (row(13, 'Ich kann Ihnen helfen.', 'Jag kan hjälpa Er.'),
-     flag(13, "Pronomenet ändras från formellt 'Ihnen' (er/dem) till informellt 'dig' (dig).")),
-    (row(37, 'Eines Tages werden Sie in den Spiegel blicken.', 'En dag kommer du att se dig i spegeln.'),
-     flag(37, "Subjektet ändras från plural/formellt 'Sie' (ni/ni/De) till singular 'du' (du).")),
-    (row(31, 'Sie bringen sie um.', 'Ni dödar henne.'), flag(31, "Subjektet ändras från 'de' (Sie) till 'ni' (Ni).")),
+     flag(13, "Pronomenet ändras från formellt 'Ihnen' till informellt 'Er'.", source_quote='Ihnen', target_quote='Er')),
     (row(39, 'Der Teufel, der Ihnen entgegen lächelt.', 'Djävulen som ler emot dig.'),
-     flag(39, "Personligt pronomen har ändrats från formellt (Ihnen) till informellt (dig).")),
+     flag(39, "Personligt pronomen har ändrats från formellt (Ihnen) till informellt (dig).", source_quote='Ihnen', target_quote='dig')),
 ]
 INVENTED = [
     (row(6, 'haben das Wesen ausgestürmt.', 'De stormade ut ur varelsen.'),
@@ -38,6 +35,10 @@ INVENTED = [
      flag(24, "Källtexten säger 'storfadern/storfadern' (Großtante), men översättningen säger bara 'moster' (aunt).")),
 ]
 REAL = [
+
+    (row(37, 'Eines Tages werden Sie in den Spiegel blicken.', 'En dag kommer du att se dig i spegeln.'),
+     flag(37, "Subjektet ändras från plural/formellt 'Sie' (ni/ni/De) till singular 'du' (du).")),
+    (row(31, 'Sie bringen sie um.', 'Ni dödar henne.'), flag(31, "Subjektet ändras från 'de' (Sie) till 'ni' (Ni).")),
     (row(8, 'Er hat einen ziemlichen Ruf.', 'Han har ett rätt så dåligt rykte.'),
      flag(8, "Källan anger ett 'betydande rykte', medan målet lägger till 'dåligt' som inte finns i källan.")),
     (row(28, 'Alles klar, ich mal.', 'Okej, jag då.'),

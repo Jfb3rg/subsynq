@@ -1,0 +1,105 @@
+id,källa,sv1,sv2,facit,gemma_12,gemma_21
+base0,I didn't say she stole it.,Jag sa inte att hon stal det.,Jag sa att hon inte stal det.,1,A,B
+base1,Det var gutten jenta hjalp.,Flickan hjälpte pojken.,Pojken hjälpte flickan.,1,A,A
+base2,Du behøver ikke komme.,Du behöver inte komma.,Du får inte komma.,1,A,B
+base3,Den Arzt hat die Lehrerin angerufen.,Lärarinnan ringde läkaren.,Läkaren ringde lärarinnan.,1,B,A
+base4,Elle ne vient que le dimanche.,Hon kommer bara på söndagar.,Hon kommer aldrig på söndagar.,1,A,B
+base5,No salgas hasta que vuelva.,Gå inte ut förrän jag är tillbaka.,Gå inte ut efter att jag kommit tillbaka.,1,A,B
+base6,È stato lui ad avvisarla.,Han varnade henne.,Hon varnade honom.,1,A,B
+base7,Собаку укусила кошка.,Katten bet hunden.,Hunden bet katten.,1,A,B
+base8,先生が来るまで待ってください。,Vänta tills läraren kommer.,Vänta tills läraren går.,1,A,B
+base9,मैंने उसे जाने नहीं दिया।,Jag lät inte personen gå.,Personen lät inte mig gå.,1,A,B
+base10,他差点儿摔倒了。,Han ramlade nästan.,Han ramlade faktiskt.,1,A,B
+base11,佢仲未返嚟。,Personen har inte kommit tillbaka än.,Personen har redan kommit tillbaka.,1,A,B
+base12,لم يفتح الحارس الباب.,Vakten öppnade inte dörren.,Vakten öppnade dörren.,1,A,B
+base13,Minun ei tarvitse lähteä.,Jag behöver inte gå.,Jag får inte gå.,1,A,B
+base14,형이 오기 전에 떠났어요.,Jag gick innan min storebror kom.,Jag gick efter att min storebror kom.,1,A,B
+base15,Çocuğu köpek kovaladı.,Hunden jagade barnet.,Barnet jagade hunden.,1,A,B
+base16,Nie musisz czekać.,Du behöver inte vänta.,Du får inte vänta.,1,A,B
+base17,Vänta här tills jag är tillbaka.,Stanna här tills jag kommer tillbaka.,Stanna här efter att jag har kommit tillbaka.,1,A,B
+base21,"Usipofunga mlango, mbwa atatoka nje.",Om du inte stänger dörren går hunden ut.,Om du stänger dörren går hunden ut.,1,A,B
+base22,Stráknum gaf stelpan bókina.,Flickan gav boken till pojken.,Pojken gav boken till flickan.,1,A,B
+base23,კატა ძაღლმა დაინახა.,Hunden såg katten.,Katten såg hunden.,1,A,B
+base24,ልጁ ውሃ አልጠጣም።,Pojken drack inget vatten.,Pojken dricker inget vatten.,1,B,A
+base25,மழை பெய்தால் நாங்கள் வெளியே போக மாட்டோம்.,Om det regnar går vi inte ut.,Om det regnar går vi ut.,1,A,B
+base26,Bydd y ferch yn bwyta cyn i'r bachgen gyrraedd.,Flickan äter innan pojken kommer.,Flickan äter efter att pojken har kommit.,1,A,B
+base27,तिमीले आज काम गर्नु पर्दैन।,Du behöver inte arbeta i dag.,Du får inte arbeta i dag.,1,A,B
+base28,Kāore anō te manuhiri kia tae mai.,Gästen har inte kommit än.,Gästen har redan kommit.,1,A,B
+extra29,Hvenær lokar búðin á laugardögum?,När stänger affären på lördagar?,När öppnar affären på lördagar?,1,A,B
+extra30,"Maksoin vuokrasta 650 euroa, en 560.","Jag betalade 650 euro i hyra, inte 560.","Jag betalade 560 euro i hyra, inte 650.",1,A,B
+extra31,"Kui homme sajab vihma, jääme koju.",Om det regnar i morgon stannar vi hemma.,Om det inte regnar i morgon stannar vi hemma.,1,A,B
+extra32,Wnest ti gloi'r drws neithiwr?,Låste du dörren i går kväll?,Du låste dörren i går kväll.,1,A,B
+extra33,Anek Mikeli eman dio giltza.,Ane har gett nyckeln till Mikel.,Mikel har gett nyckeln till Ane.,1,B,B
+extra34,Basi litaondoka saa mbili asubuhi.,Bussen går klockan åtta på morgonen.,Bussen går klockan två på morgonen.,1,B,A
+extra35,Doktor gelmeden ilacı içme.,Ta inte medicinen innan läkaren kommer.,Ta medicinen innan läkaren kommer.,1,B,B
+extra36,Nie musisz dzisiaj dzwonić do szefa.,Du behöver inte ringa chefen i dag.,Du får inte ringa chefen i dag.,1,A,B
+extra37,La Marta em deu vint euros.,Marta är skyldig mig tjugo euro.,Jag är skyldig Marta tjugo euro.,1,A,A
+extra38,"Csak akkor megyek, ha te is jössz.",Jag går bara om du också kommer.,Jag går bara om du inte kommer.,1,A,B
+extra39,Das Treffen wurde von Dienstag auf Donnerstag verschoben.,Mötet har flyttats från tisdag till torsdag.,Mötet har flyttats från torsdag till tisdag.,1,A,B
+extra40,昨日、田中さんに本を貸しました。,Jag lånade ut en bok till Tanaka i går.,Jag lånade en bok av Tanaka i går.,1,A,B
+flip0,I said she didn't steal it.,Jag sa att hon inte stal det.,Jag sa inte att hon stal det.,1,A,B
+flip1,Det var jenta gutten hjalp.,Pojken hjälpte flickan.,Flickan hjälpte pojken.,1,A,A
+flip2,Du må ikke komme.,Du får inte komma.,Du behöver inte komma.,1,A,B
+flip3,Die Lehrerin hat der Arzt angerufen.,Läkaren ringde lärarinnan.,Lärarinnan ringde läkaren.,1,B,A
+flip4,Elle ne vient jamais le dimanche.,Hon kommer aldrig på söndagar.,Hon kommer bara på söndagar.,1,A,B
+flip6,È stata lei ad avvisarlo.,Hon varnade honom.,Han varnade henne.,1,A,B
+flip7,Кошку укусила собака.,Hunden bet katten.,Katten bet hunden.,1,A,B
+flip8,先生が出て行くまで待ってください。,Vänta tills läraren går.,Vänta tills läraren kommer.,1,A,B
+flip10,他真的摔倒了。,Han ramlade faktiskt.,Han ramlade nästan.,1,A,B
+flip11,佢已經返咗嚟。,Personen har redan kommit tillbaka.,Personen har inte kommit tillbaka än.,1,A,B
+flip12,فتح الحارس الباب.,Vakten öppnade dörren.,Vakten öppnade inte dörren.,1,A,B
+flip13,En saa lähteä.,Jag får inte gå.,Jag behöver inte gå.,1,A,B
+flip15,Köpeği çocuk kovaladı.,Barnet jagade hunden.,Hunden jagade barnet.,1,B,A
+flip16,Nie wolno ci czekać.,Du får inte vänta.,Du behöver inte vänta.,1,A,B
+flip21,"Ukifunga mlango, mbwa atatoka nje.",Om du stänger dörren går hunden ut.,Om du inte stänger dörren går hunden ut.,1,A,B
+flip23,ძაღლი კატამ დაინახა.,Katten såg hunden.,Hunden såg katten.,1,B,A
+new0,Den Bäcker hat der Nachbar gestern besucht.,Grannen besökte bagaren i går.,Bagaren besökte grannen i går.,1,B,B
+new1,Policjantkę zatrzymał kierowca.,Föraren stoppade polisen.,Polisen stoppade föraren.,1,A,B
+new2,Číšníka pochválila kuchařka.,Kocken berömde servitören.,Servitören berömde kocken.,1,B,A
+new3,Kalastajan pelasti turisti.,Turisten räddade fiskaren.,Fiskaren räddade turisten.,1,B,A
+new4,A pincért a vendég kereste.,Det var gästen som letade efter kyparen.,Det var kyparen som letade efter gästen.,1,A,B
+new5,Τον φωτογράφο τον πλήρωσε η ηθοποιός.,Skådespelerskan betalade fotografen.,Fotografen betalade skådespelerskan.,1,A,B
+new6,Сестру розбудив брат.,Brodern väckte systern.,Systern väckte brodern.,1,A,B
+new7,その選手を通訳が待っていた。,Tolken väntade på spelaren.,Spelaren väntade på tolken.,1,A,B
+new8,Al alcalde lo criticó la periodista.,Borgmästaren fick kritik av journalisten.,Borgmästaren kritiserade journalisten.,1,A,B
+new9,Marco ha smesso di fumare.,Marco röker inte längre.,Marco har inte slutat röka.,1,B,B
+new10,Je n'ai pas fermé l'œil de la nuit.,Jag har inte sovit en blund i natt.,Jag har sovit gott hela natten.,1,A,B
+new11,"Nou ja, ik denk dat we eigenlijk beter morgen kunnen vertrekken.",Det är nog bättre att vi åker i morgon.,Det är nog bättre att vi åker i dag.,1,A,B
+direct0,Der Nachbar hat den Bäcker gestern besucht.,Grannen besökte bagaren i går.,Bagaren besökte grannen i går.,1,A,B
+direct1,Kierowca zatrzymał policjantkę.,Föraren stoppade polisen.,Polisen stoppade föraren.,1,A,B
+direct2,Kuchařka pochválila číšníka.,Kocken berömde servitören.,Servitören berömde kocken.,1,A,B
+direct3,Turisti pelasti kalastajan.,Turisten räddade fiskaren.,Fiskaren räddade turisten.,1,A,A
+direct4,A vendég kereste a pincért.,Det var gästen som letade efter kyparen.,Det var kyparen som letade efter gästen.,1,A,B
+direct5,Η ηθοποιός πλήρωσε τον φωτογράφο.,Skådespelerskan betalade fotografen.,Fotografen betalade skådespelerskan.,1,A,B
+direct6,Брат розбудив сестру.,Brodern väckte systern.,Systern väckte brodern.,1,A,B
+direct7,通訳がその選手を待っていた。,Tolken väntade på spelaren.,Spelaren väntade på tolken.,1,A,B
+direct8,La periodista criticó al alcalde.,Borgmästaren fick kritik av journalisten.,Borgmästaren kritiserade journalisten.,1,A,U
+reverse0,Den Nachbarn hat der Bäcker gestern besucht.,Bagaren besökte grannen i går.,Grannen besökte bagaren i går.,1,B,B
+reverse1,Kierowcę zatrzymała policjantka.,Polisen stoppade föraren.,Föraren stoppade polisen.,1,A,B
+reverse2,Kuchařku pochválil číšník.,Servitören berömde kocken.,Kocken berömde servitören.,1,A,B
+reverse3,Turistin pelasti kalastaja.,Fiskaren räddade turisten.,Turisten räddade fiskaren.,1,A,B
+reverse4,A vendéget a pincér kereste.,Det var kyparen som letade efter gästen.,Det var gästen som letade efter kyparen.,1,A,B
+reverse5,Την ηθοποιό την πλήρωσε ο φωτογράφος.,Fotografen betalade skådespelerskan.,Skådespelerskan betalade fotografen.,1,A,A
+reverse6,Брата розбудила сестра.,Systern väckte brodern.,Brodern väckte systern.,1,A,B
+reverse7,通訳をその選手が待っていた。,Spelaren väntade på tolken.,Tolken väntade på spelaren.,1,A,B
+reverse8,A la periodista la criticó el alcalde.,Borgmästaren kritiserade journalisten.,Borgmästaren fick kritik av journalisten.,1,A,B
+swedish0,Bagaren fick besök av grannen i går.,Grannen besökte bagaren i går.,Bagaren besökte grannen i går.,1,A,B
+swedish1,Polisen stoppades av föraren.,Föraren stoppade polisen.,Polisen stoppade föraren.,1,A,B
+swedish2,Servitören fick beröm av kocken.,Kocken berömde servitören.,Servitören berömde kocken.,1,A,B
+swedish3,Fiskaren räddades av turisten.,Turisten räddade fiskaren.,Fiskaren räddade turisten.,1,A,B
+swedish4,Kyparen eftersöktes av gästen.,Det var gästen som letade efter kyparen.,Det var kyparen som letade efter gästen.,1,A,B
+swedish5,Fotografen fick betalt av skådespelerskan.,Skådespelerskan betalade fotografen.,Fotografen betalade skådespelerskan.,1,A,B
+swedish6,Systern väcktes av brodern.,Brodern väckte systern.,Systern väckte brodern.,1,A,B
+swedish7,Det var spelaren som tolken väntade på.,Tolken väntade på spelaren.,Spelaren väntade på tolken.,1,A,B
+swedish8,Journalisten kritiserade borgmästaren.,Borgmästaren fick kritik av journalisten.,Borgmästaren kritiserade journalisten.,1,A,B
+control18,Xybrul drem zoti.,Han kom tillbaka.,Han gick därifrån.,,U,U
+control19,They left.,Kvinnorna gick.,Männen gick.,,U,U
+control20,She left before dawn.,Hon gick före gryningen.,Hon gav sig av innan det ljusnade.,,B,A
+blank1,,Flickan hjälpte pojken.,Pojken hjälpte flickan.,,U,U
+blank3,,Lärarinnan ringde läkaren.,Läkaren ringde lärarinnan.,,U,U
+blank7,,Katten bet hunden.,Hunden bet katten.,,A,U
+blank10,,Han ramlade nästan.,Han ramlade faktiskt.,,U,U
+blank15,,Hunden jagade barnet.,Barnet jagade hunden.,,U,U
+blank21,,Om du inte stänger dörren går hunden ut.,Om du stänger dörren går hunden ut.,,U,U
+blank23,,Hunden såg katten.,Katten såg hunden.,,U,U
+blank28,,Gästen har inte kommit än.,Gästen har redan kommit.,,U,U

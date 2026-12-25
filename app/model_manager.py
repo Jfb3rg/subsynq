@@ -128,6 +128,24 @@ def catalogue_paths(config_dir="/config"):
     return [Path(config_dir) / CATALOGUE_FILE, Path(__file__).with_name(CATALOGUE_FILE)]
 
 
+def configured_specs(data, environ):
+    specs = parse_catalogue(data)
+    # An explicit environment variable still wins for the two models the worker calls by name.
+    for number, spec in enumerate(specs):
+        override = environ.get(ROLE_ENVIRONMENT.get(spec.role, ""), "").strip()
+        if override and override != spec.name:
+            specs[number] = replace(spec, name=override, label=override)
+
+    # override for translation alone needs its own installation entry.
+    if not any(spec.role == 'translation' for spec in specs):
+        translation = environ.get('SUBSYNQ_TRANSLATION_MODEL', '').strip()
+        judge = next((spec for spec in specs if spec.id == 'gemma-review'), None)
+        if translation and judge and translation != judge.name and not any(spec.id == 'gemma-translation' for spec in specs):
+            specs.append(replace(judge, id='gemma-translation', role='translation',
+                                 name=translation, label=translation))
+    return specs
+
+
 def load_catalogue(paths, environ=None):
     """First valid file wins. A broken file is reported, and the next one is used instead."""
     environ = os.environ if environ is None else environ
@@ -141,23 +159,10 @@ def load_catalogue(paths, environ=None):
             errors.append(f"{path}: {error}")
             continue
         try:
-            specs = parse_catalogue(data)
+            specs = configured_specs(data, environ)
         except CatalogueError as error:
             errors.append(f"{path}: {error}")
             continue
-        # An explicit environment variable still wins for the two models the worker calls by name.
-        for number, spec in enumerate(specs):
-            override = environ.get(ROLE_ENVIRONMENT.get(spec.role, ""), "").strip()
-            if override and override != spec.name:
-                specs[number] = replace(spec, name=override, label=override)
-        # The built-in Gemma 4 is shared by translation and review. A user
-        # override for translation alone needs its own installation entry.
-        if not any(spec.role == 'translation' for spec in specs):
-            translation = environ.get('SUBSYNQ_TRANSLATION_MODEL', '').strip()
-            judge = next((spec for spec in specs if spec.id == 'gemma-review'), None)
-            if translation and judge and translation != judge.name and not any(spec.id == 'gemma-translation' for spec in specs):
-                specs.append(replace(judge, id='gemma-translation', role='translation',
-                                     name=translation, label=translation))
         return Catalogue(specs, Path(path), errors)
     return Catalogue([], None, errors)
 
@@ -207,12 +212,28 @@ def _read_json(path, default):
 
 # ------------------------------------------------------------- optional language packs
 
-def _pack_file(config_dir):
-    data = _read_json(Path(config_dir) / PACKS_FILE, {})
-    data = data if isinstance(data, dict) else {}
-    enabled = {entry for entry in data.get("enabled", []) if isinstance(entry, str)} if isinstance(data.get("enabled"), list) else set()
-    known = {entry for entry in data.get("known", []) if isinstance(entry, str)} if isinstance(data.get("known"), list) else set()
-    return enabled, known
+class PacksFileBroken(ValueError):
+    pass
+
+
+def packs_file_broken(config_dir):
+    from model_availability import read_switches
+    try:
+        read_switches(config_dir)
+        return False
+    except (ValueError, OSError):
+        return True
+
+
+def _pack_file(config_dir, strict=False):
+    from model_availability import read_switches
+    try:
+        data = read_switches(config_dir) or {}
+    except (ValueError, OSError) as error:
+        if strict:
+            raise PacksFileBroken("Språkpaketens val kan inte läsas. Kontrollera language-packs.json.") from error
+        return set(), set()
+    return set(data.get("enabled", [])), set(data.get("known", []))
 
 
 def _save_packs(config_dir, enabled, known):
@@ -263,7 +284,7 @@ def request_removal(config, keys):
 
 def _change_packs(config, ids, enabled, specs, remove=()):
     with _removal_lock(config):
-        current, known = _pack_file(config)
+        current, known = _pack_file(config, strict=True)     # never rewrite unknown choices from an empty guess
         keys = {s.key for s in specs if s.id in ids}
         if remove and (enabled or set(remove) != keys or read_only_models()):
             raise ValueError("Ogiltigt val för borttagning.")
@@ -284,6 +305,9 @@ def set_language(config_dir, language, enabled, specs, *, remove=()):
 
 
 def migrate_packs(config_dir, specs, installed_keys):
+    if packs_file_broken(config_dir):
+
+        return set(required_language_models())
     enabled, known = _pack_file(config_dir)
     new = {spec.id for spec in specs if spec.optional and spec.id not in known}
     if not new:
@@ -700,6 +724,11 @@ class ModelManager:
     def ready(self):
         return self._ready
 
+    def waiting_for_core(self):
+        import language_packs
+        from model_availability import required_local_ready
+        return not required_local_ready(language_packs.load(self.config_dir))
+
     def _is_wanted(self, spec):
         return not self._inactive(spec) and (not spec.optional or spec.id in self._enabled)
 
@@ -813,7 +842,10 @@ class ModelManager:
         keys = request.get("keys", []) if isinstance(request, dict) else []
         ledger = self._ledger()
         wanted = {s.key for s in self.specs if self._is_wanted(s)}      # a switched-off language pack may be removed
-        # Avoid acting on an inventory taken before the user changed a language.
+
+        if packs_file_broken(self.config_dir):
+            self._notice = "Språkpaketens val kan inte läsas. Borttagningen väntar tills filen är rättad."
+            return
         if enabled_packs(self.config_dir) != self._enabled:
             return
         messages = []
@@ -948,7 +980,12 @@ class ModelManager:
 
     # --- one pass
     def run_once(self):
-        """Check every listed model and download what is missing. Returns True when all are present."""
+        from model_availability import automatic_actions_allowed
+        if not automatic_actions_allowed(self.config_dir):
+            self._ready, self._state = False, "error"
+            self._message = "Modellstatus eller modellval kan inte läsas. Inga automatiska ändringar görs."
+            self.log(self._message)
+            return False
         self._state, self._message = "checking", ""
         self._reload_catalogue()
         if not self.specs:
@@ -1018,6 +1055,9 @@ class ModelManager:
         return self._permission_text()
 
     def _download_one(self, spec):
+        from model_availability import automatic_actions_allowed
+        if not automatic_actions_allowed(self.config_dir):
+            return False
         needed = spec.size_gb * GIB * DISK_MARGIN
         try:
             free = self.free_bytes()

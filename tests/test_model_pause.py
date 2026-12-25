@@ -68,26 +68,27 @@ class ModelPauseTests(TestCase):
    finally:httpd.shutdown();httpd.server_close();thread.join()
  def test_every_model_role_is_checked_without_launching_another_model(self):
   require=model_pause.require
-  with patch.object(worker,'STANDARD_PIPELINE',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.MODEL_JOB,'model_pause_error',None,create=True):
+  with patch.object(worker,'STANDARD_PIPELINE',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)):
    for model in self.models:
     model_pause.set_paused(self.config,model['id'],True)
-    with self.subTest(model=model['id']),self.assertRaises(worker.JobCancelled):worker.require_active_model(name=model['name'])
-    worker.MODEL_JOB.model_pause_error=None
+    with self.subTest(model=model['id']),self.assertRaises(model_pause.ModelPaused):worker.require_active_model(name=model['name'])
  def test_paused_specialist_never_extracts_audio_or_loads_weights(self):
   model_pause.set_paused(self.config,'whisper-spanish',True);require=model_pause.require
-  with patch.object(worker,'STANDARD_PIPELINE',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.MODEL_JOB,'model_pause_error',None,create=True),patch.object(worker.subprocess,'run') as extract:
+  with patch.object(worker,'STANDARD_PIPELINE',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.subprocess,'run') as extract:
    models=Mock();region={'reader':{'kind':'whisper','name':'HiTZ/whisper-large-v3-es'}}
-   with self.assertRaises(worker.JobCancelled):worker.read_language_region({},Path('media'),models,'cpu',region,Path('audio'))
+   with self.assertRaises(model_pause.ModelPaused):worker.read_language_region({},Path('media'),models,'cpu',region,Path('audio'))
    extract.assert_not_called();models.create_whisper.assert_not_called()
  def test_paused_vad_never_runs_or_silently_falls_back(self):
   model_pause.set_paused(self.config,'silero-vad',True);require=model_pause.require
-  with patch.object(worker,'STANDARD_PIPELINE',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.MODEL_JOB,'model_pause_error',None,create=True),patch.object(worker,'local_speech_timestamps') as infer:
-   with self.assertRaises(worker.JobCancelled):worker.get_speech_timestamps([])
+  with patch.object(worker,'STANDARD_PIPELINE',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker,'local_speech_timestamps') as infer:
+   with self.assertRaises(model_pause.ModelPaused):worker.get_speech_timestamps([])
    infer.assert_not_called()
- def test_pause_survives_an_optional_caller_swallowing_the_first_error(self):
+ def test_optional_pause_does_not_cancel_unrelated_models(self):
   model_pause.set_paused(self.config,'gemma-review',True);require=model_pause.require
-  with patch.object(worker,'STANDARD_PIPELINE',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.MODEL_JOB,'model_pause_error',None,create=True),patch.object(worker.urllib.request,'urlopen') as network:
-   try:worker.call_ollama({'model':'gemma4:12b'})
-   except RuntimeError:pass
-   with self.assertRaises(worker.JobCancelled):worker.check_cancelled(-123)
+  with patch.object(worker,'STANDARD_PIPELINE',True),patch('model_pause.require',side_effect=lambda config,**kw:require(self.config,**kw)),patch.object(worker.urllib.request,'urlopen') as network:
+   with self.assertRaises(model_pause.ModelPaused):worker.call_ollama({'model':'gemma4:12b'})
+   worker.require_active_model(model_id='whisper-large-v3')
+   with patch.object(worker.cloud_session,'pending',side_effect=[None,'stop']):
+    worker.check_cancelled(worker.cloud_session.JOB_ID)
+    with self.assertRaises(worker.JobCancelled):worker.check_cancelled(worker.cloud_session.JOB_ID)
    network.assert_not_called()

@@ -6,10 +6,10 @@ from specialist_translation import MAX_PROMPT_BYTES, build_request, continuation
 
 
 def row(row_id, source, start, end):
-    return {'id': row_id, 'source': source, 'start': start, 'end': end}
+    return {'id': row_id, 'source': source, 'start': start, 'end': end, 'speaker': 0}
 
 
-ROWS = [row(45, 'Hold fast i rumpene, Vinus!', 118.1, 119.6), row(46, "Don't", 120.3, 120.8), row(47, 'forget about me.', 125.0, 126.5),
+ROWS = [row(45, 'Hold fast i rumpene, Vinus!', 118.1, 119.6), row(46, "Don't", 120.3, 120.8), row(47, 'forget about me.', 121.0, 122.5),
         row(48, 'Når jeg kommer for nær Pinner, blir jeg...', 128.6, 131.5)]
 
 
@@ -43,7 +43,7 @@ class FragmentDetectionTests(unittest.TestCase):
         self.assertIsNone(self.of(capital, 0, 'no'))
         far = [row(1, 'Er', 1., 1.4), row(2, 'vi bestevenner?', 40., 41.)]
         self.assertIsNone(self.of(far, 0, 'no'))
-        near = [row(1, 'Er', 108.44, 108.88), row(2, 'vi bestevenner?', 113.27, 113.93)]
+        near = [row(1, 'Er', 108.44, 108.88), row(2, 'vi bestevenner?', 109.27, 109.93)]
         self.assertEqual(self.of(near, 0, 'no'), ('after', 'vi bestevenner?'))
         self.assertEqual(self.of(near, 1, 'no'), ('before', 'Er'))
 

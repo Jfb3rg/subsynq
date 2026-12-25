@@ -6,6 +6,14 @@ De äldre posterna nedan beskriver läget vid respektive version. Senare
 rättelser gäller framför äldre slutsatser. Detta är inte en fullständig lista
 över varje version; mellanliggande ändringar finns i Git-historiken.
 
+## 0.8.581
+
+* Undertexter skyddas bättre vid avbrott, omstart och filbyten. Om videon eller undertexten har ändrats behöver du uppdatera biblioteket före en ny borttagning.
+* Korta repliker får mer lästid där det finns plats. Tal i luckor och språkbyten kontrolleras även när ljudet är svagt.
+* Granskningen jämför bland annat negationer, tal och vem som gör vad. En osäker rättning kan avvisas utan att resten av granskningen avbryts.
+* På modellsidan visas ändrade pauser, språkpaket och nedladdningar. Öppna Prestanda på ett jobb för att se tidsåtgång, minne och modellstarter.
+* Molnkörning kräver en godkänd start. Vid oklar debitering spärras ny hyra tills den tidigare är utredd.
+
 ## 0.8.556
 
 * Visa omslag för filmer, serier och säsonger. Se bildkällan och hämta om en bild från biblioteket.

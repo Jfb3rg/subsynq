@@ -8,6 +8,7 @@ from cloud_runtime import CloudRequestError
 from language_readers import reader_for, timed_rows
 from specialist_reread import PROTECTED_KEYS, _paused, witness_allowed
 from doubtful_report import overlaps, timed_span
+from meaning_guard import meaning_change, protected_word
 
 
 def plans(job, rows):
@@ -36,9 +37,11 @@ def plans(job, rows):
                 or not any(overlaps(last, span) for span in speech)
                 or any(overlaps(tail, span) for span in speech)):
             continue
-        # Preserve common negations and proper names even if the readers omit them.
-        if extra['text'][0].isupper() or extra['text'].casefold() in {'never', 'none', 'nothing', 'nobody', 'nowhere',
-                                                                   'jamais', 'rien', 'nunca', 'nadie', 'ninguno'}:
+        # Preserve negations (every language: inte, ikke, nicht, jamais, not ...), numbers and proper names even if
+        # the readers omit them; the shared meaning check (app/meaning_guard.py, E3/A09) decides, also when the
+        # full stop has its own time.
+        if (extra['text'][0].isupper() or protected_word(extra['text'])
+                or meaning_change(row['source'], ' '.join(word['text'] for word in prefix), language)):
             continue
         reader = reader_for(language, reader_id)
         if not reader or reader['id'] != reader_id or reader['kind'] != 'whisper':
@@ -70,6 +73,8 @@ def supported_tail(plan, primary, witness):
     final_word = prefix[-1]['text'].rstrip(',;:.!?') + ending.group()
     words = [*prefix[:-1], {**prefix[-1], 'text': final_word}]
     text = ' '.join(word['text'] for word in words)
+    if meaning_change(row['source'], text, row.get('source_language')):
+        return None                     # E3/A09: a deletion must keep the meaning
     return {'source': text, 'asr_words': words, 'end': round(prefix[-1]['end'], 3),
             'asr_source_sha256': hashlib.sha256(text.encode()).hexdigest()}
 
@@ -91,11 +96,26 @@ def verify(worker, job, rows, device):
     if (not worker.REREAD_ENABLED or not worker.SECOND_READER_ENABLED
             or witness_allowed(worker, device) or _paused('qwen3-asr')):
         return []
-    from itertools import islice
-
-    candidates = list(islice(plans(job, rows), 6))
-    if not candidates or not worker.qwen_health():
+    from speech_intervals import distribute, skip_selected
+    stats = job.setdefault('language_reader_plan', {}).setdefault('budgets', {})['cue_tails'] = {}
+    eligible, excluded = [], []
+    for p in plans(job, rows):
+        language = p[-1]['language']
+        candidate = dict(start=p[1]['start'], end=p[1]['end'], language=language)
+        if language not in worker.QWEN_TO_WHISPER.values():
+            excluded.append(dict(candidate, reason='unsupported_language'))
+        elif _paused(p[-1]['reader']['id']):
+            excluded.append(dict(candidate, reason='paused'))
+        else:
+            eligible.append(dict(candidate, plan=p))
+    stats['excluded'] = excluded
+    selected = distribute(eligible, 6, stats, risk=lambda i: len(i['plan'][1]['asr_words']))
+    if not selected or not worker.qwen_health():
+        stats['reason'] = 'unavailable' if selected else 'no_candidates'
+        for item in selected:
+            skip_selected(stats, item, 'unavailable')
         return []
+    candidates = [i['plan'] for i in selected]
     evidence = []
     media = Path(job['media_path'])
     worker.release_language_model_before_asr()
@@ -103,13 +123,12 @@ def verify(worker, job, rows, device):
         for plan in candidates:
             _, row, _, _, region = plan
             language = region['language']
-            if language not in worker.QWEN_TO_WHISPER.values():
-                continue
             clip = Path(tmp) / f"tail-{row['id']}.wav"
             remote = worker.RemoteCloudWhisperModel(worker.cloud_base_url(), 'Språkspecialist', region['reader']['name']) if device.startswith('cloud-') else None
             models = worker.SequentialASRModels(remote)
             try:
                 worker.check_cancelled(job['id'])
+                stats['performed'] += 1
                 primary = worker.read_language_region(job, media, models, device, region, clip)
                 models.release_whisper()
                 worker.release_cloud_gpu_memory()
@@ -131,5 +150,6 @@ def verify(worker, job, rows, device):
                                  'specialist': primary['text'],
                                  **({'after': correction['source']} if correction else {'unclear': True})})
                 if correction:
+                    stats['recovered'] += 1
                     row.update(correction)
     return evidence

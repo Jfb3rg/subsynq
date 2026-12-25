@@ -308,6 +308,9 @@ _ADDRESS_WORDS = re.compile(
     r"singular\w*)\b", re.IGNORECASE)
 # A reason that adds a second problem ("samt ett grammatikfel i ...") is not only about address.
 _ALSO_WORDS = re.compile(r"\b(?:samt|dessutom|även|också|förutom|utöver|grammatikfel)\b", re.IGNORECASE)
+_REFERENCE_WORDS = re.compile(
+    r"\b(?:vem|vilken|vilka|aktör\w*|syftning\w*|syftar|antal\w*|hur många|subjekt\w*|talare\w*|mottagare\w*|"
+    r"who|whom|actor\w*|referent\w*|refers?|number of|how many|speaker\w*|addressee\w*)\b", re.IGNORECASE)
 _FORMAL_YOU_SOURCE = re.compile(r"\b(?:Sie|Ihnen|Ihr|Ihre|Ihrer|Ihren|Ihrem|Ihres)\b")
 _SECOND_PERSON_TARGET = {'du', 'dig', 'dej', 'din', 'ditt', 'dina', 'ni', 'er', 'ert', 'era', 'eder'}
 
@@ -321,11 +324,27 @@ def is_address_choice(flag, source, target):
     reason is about address and the translation does address someone, the finding cannot be established and is
     removed (a translation that leaves the addressee out stays flagged)."""
     reason = str(flag.get('reason', ''))
+
     if (not _FORMAL_YOU_SOURCE.search(str(source)) or not _ADDRESS_WORDS.search(reason)
-            or _ALSO_WORDS.search(reason)):
+            or _ALSO_WORDS.search(reason) or _REFERENCE_WORDS.search(reason)):
         return False
-    words = set(re.findall(r'[^\W_]+', str(target).casefold()))
-    return bool(words & _SECOND_PERSON_TARGET)
+    # A capital pronoun at a sentence boundary can be third person.
+    # Require the actual disputed pair, in compatible syntactic roles.
+    if 'fact' in flag and flag['fact'].get('role') != 'address':
+        return False
+    matches = list(_FORMAL_YOU_SOURCE.finditer(source))
+    if len(matches) != 1 or not re.search(r'\w[^.!?…。！？:]*$',source[:matches[0].start()]):
+        return False
+    word = matches[0].group()
+    roles = {'Sie':{'du','ni'}, 'Ihnen':{'dig','dej','er'}}
+    if word not in roles or flag.get('source_quote') != word:
+        return False
+    targets = re.findall(r'[^\W_]+', target.casefold())
+    cited = flag.get('target_quote','').casefold()
+    return (cited in roles[word] and targets.count(cited)==1
+            and sum(w in _SECOND_PERSON_TARGET for w in targets)==1
+            and not re.search(r'\b(?:they|them|third person|tredje person|de|dem)\b', reason, re.I)
+            and bool(re.search(r'\b(?:tilltal\w*|formal\w*|informal\w*|formell\w*|informell\w*|artig\w*|polite\w*)\b',reason,re.I)))
 
 
 # The final gate (after the one repair and the second translation attempt): a few findings that remain do not stop the subtitle, they are
@@ -757,6 +776,14 @@ def direct_address_place_name(rows, index):
         setup = str(rows[start].get('source') or '')
     if not _ADDRESS_SETUP.search(setup):
         return None
+    # A place repeated before a question is not itself a person's name.
+    # Require evidence of a role or an explicit vocative, in the same language.
+    if not (source.endswith((',', '，')) or re.search(
+            r'\b(?:reporter|journaliste|présentat(?:eur|rice)|interviewer|journalist|correspondent)\b',
+            setup, re.I)):
+        return None
+    if len({r.get('source_language') for r in rows[start:index+2] if r.get('source_language')}) > 1:
+        return None
     for left, right in zip(rows[start:index+1], rows[start+1:index+2]):
         end, begins = left.get('end'), right.get('start')
         if not (isinstance(end, (int, float)) and isinstance(begins, (int, float)) and 0 <= begins-end <= 1.5):
@@ -900,14 +927,17 @@ def swedish_context_flags(rows, target_key='sv'):
             findings.append((forbids.group(), need_not.group(), '"må ikke" på norska/danska är ett förbud: "får inte", inte "måste inte"/"behöver inte".'))
         # SAMPLE GAMMA (regression case): "since Bud's" (the SEAL training) became "sedan Bud's tid", as if Bud were a person.
         buds = _BUDS_SOURCE.search(source)
-        if buds and 'BUD/S' not in target:
+        english_source = row.get('source_language') in (None, '', 'en')
+        if (buds and english_source and 'BUD/S' not in target
+                and re.search(r'\b(?:teams|seal[s]?|navy|military|training|soldiers?)\b', source, re.I)):
             findings.append((buds.group(), target, "Bud's/buds efter since/through är BUD/S, Navy SEAL-utbildningen; skriv BUD/S, inte ett namn."))
         if _PRIME_MINISTER.search(source) and not _HEAD_OF_GOVERNMENT.search(target):
             kept = re.search(r"\bprime[\s-]+minister\w*|\bminister\w*", target, re.IGNORECASE)
             findings.append((_PRIME_MINISTER.search(source).group(), kept.group() if kept else target,
                              'Prime Minister är regeringschefen: premiärminister (Sveriges egen: statsminister), inte bara "minister".'))
         tank = _TANK_SOURCE.search(source)
-        if tank:
+        if (tank and english_source and not re.search(
+                r'\b(?:gas|petrol|fuel|diesel|water|storage|fish|septic)\s+tanks?\b', source, re.I)):
             english = re.search(r"\btanks\b", target, re.IGNORECASE)
             container = re.search(r"\btank(?:en|ar|arna)?\b", target, re.IGNORECASE)
             if english:
@@ -915,7 +945,7 @@ def swedish_context_flags(rows, target_key='sv'):
             elif container and _MILITARY.search(source) and not re.search(r"stridsvagn", target, re.IGNORECASE):
                 findings.append((tank.group(), container.group(), 'En militär tank är en stridsvagn på svenska; tank/tankar är en behållare.'))
         passive = _PASSIVE_WITH_OBJECT.search(target)
-        if passive:
+        if passive and passive.group(1).casefold() != 'hopp':
             stem, particle, obj = passive.groups()
             findings.append((source, passive.group(), f'"{stem}as {particle} {obj}" är passiv form med objekt (betyder att subjektet själv {stem}as); '
                                                     f'aktiv form är "{stem}a {particle} {obj}".'))
@@ -1002,11 +1032,12 @@ def imperial_unit_flags(rows, target_key='sv'):
 
 
 def deterministic_flags(rows, target_key='sv'):
-    """Language, grammar and source-anchored meaning defects, including on a cut-off source row."""
+    from translation_facts import fact_flags
     if target_key != 'sv':
-        return []
+        return fact_flags(rows, target_key)
     return (non_latin_flags(rows, target_key) + imperial_unit_flags(rows, target_key) + numeral_scale_flags(rows, target_key)
-            + swedish_context_flags(rows, target_key) + swedish_grammar_flags(rows) + file_consistency_flags(rows))
+            + swedish_context_flags(rows, target_key) + swedish_grammar_flags(rows) + file_consistency_flags(rows)
+            + swedish_resource_flags(rows) + fact_flags(rows, target_key))
 
 
 # regression case(Example Series 4x03): "It's whatever." -> "Det är likegyldigt." (Norwegian). Only words that are not Swedish in any form.
@@ -1342,4 +1373,262 @@ def swedish_grammar_flags(rows):
                           'target_quote': wrong.group(),
                           'reason': 'Genus stämmer inte: substantivet är neutrum och kräver ett/mitt/ditt/sitt/vårt/ert. '
                                     'Rätta böjningen utan att ändra substantivets betydelse.'})
+    return flags
+
+
+def outstanding_findings(reviews, rows, target_key, deterministic, before, spoken=()):
+    current = {row['id']: row for row in rows}
+    findings = {}
+    original = {row['id']: row.get(target_key) for row in before}
+
+    def add(flag):
+        key = tuple(flag.get(k, '') for k in ('id', 'category', 'source_quote', 'target_quote', 'reason'))
+        findings[key] = flag
+
+    for check in reviews:
+        if check.get('deterministic'):
+            continue  # These checks were recomputed on the final wording below.
+        for flag in check.get('flags', ()):
+            if flag['id'] in spoken and flag.get('trial') != 'source' and flag.get('category') != 'source_uncertain':
+                continue
+            row = current.get(flag['id'])
+            quote = ' '.join((flag.get('target_quote') or '').split()).replace('’', "'")
+            if (not row or not quote or flag.get('category') == 'source_uncertain'
+                    or original.get(flag['id']) == row.get(target_key)):
+                add(flag)
+                continue
+            from sentence_facts import amounts, term_words
+            fact = flag.get('fact') or {}
+            expected = flag.get('required_fact')
+            actual = row.get(target_key, '')
+            phrase = flag.get('source_quote', '')
+            from review_evidence import satisfied
+            if ((expected and not satisfied(flag, actual, target_key))
+                    or (fact.get('role') in ('term','name') and not expected
+                        and not term_words(phrase).intersection(term_words(actual)))
+                    or (not expected and flag.get('category') == 'meaning' and re.search(r'\d',phrase)
+                        and amounts(row.get('source',''), row.get('source_language')) != amounts(actual,target_key))):
+                add(flag)
+                continue
+            if flag.get('category') == 'meaning' and not expected and not re.search(r'\d', phrase):
+                # Losing a quote does not establish a correction. For a known
+                # relation the fresh deterministic check supersedes this one.
+                from translation_facts import bound_relation, lateral
+                role = fact.get('role')
+                term = fact.get('source') or phrase
+                retained = (role in ('term', 'name') and term_words(term)
+                            and term_words(term) <= term_words(actual))
+                relation = (lateral(phrase) and bound_relation(row.get('source',''))
+                            and bound_relation(actual))
+                if not retained and not relation and actual.casefold() != row.get('source','').casefold():
+                    add(flag)
+                    continue
+            # A quote with word edges must still be a word, not just a prefix of its replacement.
+            pattern = (r'(?<!\w)' if quote[0].isalnum() else '') + re.escape(quote) + (r'(?!\w)' if quote[-1].isalnum() else '')
+            if re.search(pattern, ' '.join(row.get(target_key, '').split()).replace('’', "'"), re.I):
+                add(flag)
+    for flag in deterministic:
+        add(flag)
+    return list(findings.values())
+
+
+
+# QUOTE: a quote is not on its own row; COVERAGE: requested ids, order, duplicates or a missing (last) row; REASON: missing, generic or
+# label-only explanation or comparison; CONTRADICTION: findings or comparisons that disagree; REPETITION: a repetition loop; FORMAT: wrong types.
+REVIEW_ERROR_CODES = ('QUOTE', 'COVERAGE', 'REASON', 'CONTRADICTION', 'REPETITION', 'FORMAT')
+# More than this many separate findings for ONE id, or more identical copies of one finding, is a loop, never a verdict.
+MAX_FINDINGS_PER_ID = 3
+MAX_IDENTICAL_COPIES = 2
+
+
+class ReviewVerdictError(ValueError):
+
+    def __init__(self, code, message):
+        if code not in REVIEW_ERROR_CODES:
+            raise ValueError(f'unknown review error code {code!r}')
+        super().__init__(message)
+        self.code = code
+
+
+def review_error_code(error):
+    return getattr(error, 'code', None) or 'FORMAT'
+
+
+REVIEW_RETRY_INSTRUCTIONS = {
+    'QUOTE': None,      # the worker's QUOTE_RULE_RETRY is used; it is added ONLY for this code
+    'COVERAGE': ('Return exactly one comparison for EVERY requested id, in the given order, including rows without findings '
+                 'and the last row. Never repeat or invent an id.'),
+    'REASON': ('Each finding and comparison needs its own concrete explanation of WHAT meaning, fact or grammar differs on '
+               'that row; a category name or a generic standard sentence is not an explanation.'),
+    'CONTRADICTION': ('A comparison and the findings for the same id must agree. Two findings for one id must describe '
+                      'different defects (different category or different quoted words); do not state the same defect twice '
+                      'with different explanations, and never deny the category you report.'),
+    'REPETITION': 'Do not repeat findings. Report each distinct defect once and stop.',
+    'FORMAT': 'Return only the requested JSON object with the exact fields and types.',
+}
+
+
+def review_retry_instruction(code, quote_rule=''):
+    if code == 'QUOTE':
+        return quote_rule
+    return REVIEW_RETRY_INSTRUCTIONS.get(code) or REVIEW_RETRY_INSTRUCTIONS['FORMAT']
+
+
+def _norm(text):
+    return ' '.join(str(text).casefold().split())
+
+
+def finding_key(flag):
+    return (flag.get('id'), flag.get('category'), flag.get('source_quote'), flag.get('target_quote'), _norm(flag.get('reason', '')))
+
+
+def merge_review_findings(flags):
+    copies, merged, by_anchor, per_id = {}, [], {}, {}
+    for flag in flags:
+        fact = flag.get('fact') or {}
+        key = (*finding_key(flag), fact.get('role'), fact.get('source'), fact.get('target'))
+        copies[key] = copies.get(key, 0) + 1
+        if copies[key] > MAX_IDENTICAL_COPIES:
+            raise ReviewVerdictError('REPETITION', 'Granskaren upprepade samma anmärkning i en slinga.')
+        if copies[key] > 1:
+            continue
+        anchor = key[:4]
+        # Role labels are not independent proof. Different explanations under
+        # identical quotes must cite distinct, non-overlapping spans on both sides.
+        previous = by_anchor.setdefault(anchor, [])
+        def separate(other):
+            for side in ('source', 'target'):
+                quote = flag.get(side + '_quote') or ''
+                left, right = fact.get(side), other.get(side)
+                if not left or not right:
+                    return False
+                a, b = quote.find(left), quote.find(right)
+                if (min(a,b) < 0 or a != quote.rfind(left) or b != quote.rfind(right)
+                        or max(a,b) < min(a+len(left),b+len(right))):
+                    return False
+            return True
+        if not all(separate(other) for other in previous):
+            raise ReviewVerdictError('CONTRADICTION', 'Granskaren gav motstridiga anmärkningar för samma rad.')
+        previous.append(fact)
+        per_id[flag['id']] = per_id.get(flag['id'], 0) + 1
+        if per_id[flag['id']] > MAX_FINDINGS_PER_ID:
+            raise ReviewVerdictError('REPETITION', 'Granskaren gav orimligt många anmärkningar för samma rad.')
+        merged.append(flag)
+    return merged
+
+
+_QUOTE_WORD = re.compile(r'[^\W\d_]+')
+
+
+def _substantial_quote(quote):
+    words = _QUOTE_WORD.findall(str(quote))
+    letters = sum(len(word) for word in words)
+    return len(words) >= 2 or letters >= 6
+
+
+def shared_reason_is_valid(flags, rows_by_id, comparisons_by_id, target_key='sv'):
+    first = flags[0]
+    if any(flag.get('category') != first.get('category') or flag.get('source_quote') != first.get('source_quote')
+           or flag.get('target_quote') != first.get('target_quote') for flag in flags):
+        return False
+    if not (_substantial_quote(first.get('source_quote')) and _substantial_quote(first.get('target_quote'))):
+        return False
+    items = [comparisons_by_id.get(flag['id']) for flag in flags]
+    if any(not isinstance(item, dict) for item in items):
+        return False
+    shape = lambda item: (_norm(item.get('source_meaning', '')), _norm(item.get('target_meaning', '')),
+                          item.get('meaning_preserved'), item.get('scope_preserved'))
+    if len({shape(item) for item in items}) != 1:
+        from translation_facts import local_relation
+        if first['category'] != 'meaning' or any(item.get('meaning_preserved') is not False
+                or item.get('scope_preserved') is not True for item in items):
+            return False
+        proofs = {local_relation(f, rows_by_id[f['id']], target_key) for f in flags}
+        return None not in proofs and len(proofs)==1
+    return all(rows_by_id[f['id']]['source'].count(f['source_quote']) == 1
+               and rows_by_id[f['id']].get(target_key,'').count(f['target_quote']) == 1 for f in flags)
+
+
+
+# an unknown word never is a finding. A cue continued on the next row is read together with it first.
+_DOUBLE_COMPARISON = re.compile(
+    r'\b(?:mer|mera|mest)\s+(?:bättre|bäst|bästa|större|störst|största|sämre|sämst|sämsta|äldre|äldst|äldsta|yngre|yngst|yngsta|'
+    r'längre|längst|längsta|högre|högst|högsta|värre|värst|värsta|fler|flest|snabbare|snabbast|viktigare|viktigast|'
+    r'vackrare|vackrast|starkare|starkast|svårare|svårast|enklare|enklast|roligare|roligast)\b', re.IGNORECASE)
+# A degree adverb between an article and a bare noun has no modifier.
+# Use known nouns only. A complete "ett mycket gott ..." or an unknown
+# adjective is not a defect. The entire phrase must be present in one row.
+_BARE_DEGREE = re.compile(
+    r'\b(?:en|ett)\s+(?:ganska|väldigt|synnerligen|oerhört|extremt|rätt så|tämligen|alltför)\s+'
+    r'(?:rykte|namn|hus|pris|beslut|svar|besked|problem|arbete|förslag|mål|uppdrag|avtal|liv|läge|resultat|'
+    r'upplevelse|chans|bil|historia|dag|natt|idé|risk|resa|film|plan|person|fråga|sak|summa|tid|förändring)'
+    r'(?=[.!?…,;:]|\s*$)',re.I)
+_DEGREE_WITHOUT_HEAD = re.compile(
+    r'\b(?:är|var|blir|blev|känns|kändes|verkar|verkade|låter|lät)\s+(?:inte\s+)?'
+    r'(?:alltför|väldigt|extremt|otroligt|oerhört|synnerligen|lite\s+för|för|jätte)\s*[.!?]', re.IGNORECASE)
+_DEGREE_AT_END = re.compile(
+    r'\b(?:är|var|blir|blev|känns|kändes|verkar|verkade|låter|lät)\s+(?:inte\s+)?'
+    r'(?:alltför|väldigt|extremt|otroligt|oerhört|synnerligen|lite\s+för|för|jätte)\s*$', re.IGNORECASE)
+_NEUTER_DEFINITE = (r'(?:huset|barnet|djuret|vapnet|namnet|problemet|området|arbetet|ordet|året|rummet|bordet|vattnet|landet|'
+                    r'livet|jobbet|skeppet|lägret|köket|fönstret|brevet|kriget|vädret|beslutet|svaret|priset|ljuset|hjärtat)')
+_COMMON_ADJECTIVE = (r'(?:stor|liten|ny|gammal|fin|dålig|vacker|stark|lång|tom|varm|kall|sjuk|ful|billig|dyr|farlig|viktig|tung|'
+                     r'mörk|säker|klar|färdig|rolig|tråkig|ensam|ren|smutsig|svår|enkel|konstig)')
+# The noun must be the subject: clause-initial or after a determiner, never the end of a longer phrase ("Ägaren till huset är stor").
+_PREDICATIVE_AGREEMENT = re.compile(
+    rf'(?:^|(?<=[.!?,;:])\s*|\b(?:det\s+här|det\s+där|detta|hela|och|men|så)\s+)(?:{_NEUTER_DEFINITE})\s+(?:är|var|blir|blev|verkar|verkade|känns|kändes)\s+'
+    rf'(?:(?:så|för|väldigt|mycket|ganska|helt|lite|inte|alltför|jätte)\s+){{0,2}}{_COMMON_ADJECTIVE}(?=\s*(?:[.!?…,]|$))', re.IGNORECASE)
+_ATTRIBUTIVE_AGREEMENT = re.compile(rf'\bett\s+{_COMMON_ADJECTIVE}\s+[^\W\d_]+', re.IGNORECASE)
+# Source idiom -> its word-for-word Swedish rendering. Only the idiomatic source use is matched, never a literal one.
+SWEDISH_IDIOM_CALQUES = (
+    (re.compile(r"\braining\s+cats\s+and\s+dogs\b", re.I), re.compile(r"\bregn\w*\s+katter\s+och\s+hundar\b", re.I),
+     'heavy rain'),
+    (re.compile(r"\bunder\s+the\s+weather\b", re.I), re.compile(r"\bunder\s+vädret\b", re.I), 'feeling slightly ill'),
+    (re.compile(r"^\W*break\s+a\s+leg\W*$", re.I), re.compile(r"\bbryt\s+(?:ett|ena)\s+ben(?:et)?\b", re.I), 'good luck'),
+    (re.compile(r"\b(?:it|that|this)(?:['’]s|\s+is|\s+was)\s+(?:a\s+)?piece\s+of\s+cake\s*(?:[.!?]|$)", re.I),
+     re.compile(r"\b(?:en\s+)?bit\s+(?:av\s+)?(?:tårta|kaka|tårtan|kakan)\b", re.I), 'very easy'),
+    (re.compile(r"\bonce\s+in\s+a\s+blue\s+moon\b", re.I), re.compile(r"\bblå\s+måne\b", re.I), 'very rarely'),
+    (re.compile(r"\bkick(?:s|ed|ing)?\s+the\s+bucket\b(?!\s+(?:over|across|away|into|out|aside|down|off))", re.I),
+     re.compile(r"\bspark\w*\s+(?:på\s+)?hinken\b", re.I), 'die'),
+)
+
+
+def _continued(rows, index, target_key='sv'):
+    if index + 1 >= len(rows):
+        return False
+    here = str(rows[index].get(target_key) or '').rstrip()
+    nxt = str(rows[index + 1].get(target_key) or '').lstrip()
+    return bool(here) and here[-1] not in '.!?…' and bool(nxt) and nxt[0].islower()
+
+
+def swedish_resource_flags(rows, target_key='sv'):
+    flags = []
+    for index, row in enumerate(rows):
+        source, target = str(row.get('source') or ''), str(row.get(target_key) or '')
+        if not target.strip() or source == target:
+            continue
+        found = []
+        for match in _DOUBLE_COMPARISON.finditer(target):
+            found.append(('grammar', match.group(), f'Dubbel komparation i "{match.group()}": adjektivet är redan komparerat; '
+                                                    'behåll graden utan "mer"/"mest".'))
+        degree = list(_DEGREE_WITHOUT_HEAD.finditer(target)) + list(_BARE_DEGREE.finditer(target))
+        open_end = _DEGREE_AT_END.search(target)
+        # Without closing punctuation the cue may continue: read the next row first, and require a complete source sentence.
+        if open_end and not _continued(rows, index, target_key) and index + 1 < len(rows) and _SOURCE_END.search(source):
+            degree.append(open_end)
+        for match in degree:
+            found.append(('grammar', match.group(), f'Ofullständig gradbestämning i "{match.group()}": gradordet saknar sitt '
+                                                    'adjektiv eller adverb och meningen är avslutad.'))
+        for match in _PREDICATIVE_AGREEMENT.finditer(target):
+            found.append(('grammar', match.group(), f'Kongruensfel i "{match.group()}": ett neutrum i bestämd form kräver '
+                                                    'adjektivets t-form i predikativ.'))
+        for match in _ATTRIBUTIVE_AGREEMENT.finditer(target):
+            found.append(('grammar', match.group(), f'Kongruensfel i "{match.group()}": efter "ett" krävs adjektivets t-form.'))
+        for idiom, calque, sense in SWEDISH_IDIOM_CALQUES:
+            used, literal = idiom.search(source), calque.search(target)
+            if used and literal:
+                found.append(('meaning', literal.group(), f'Idiomet "{used.group().strip()}" är återgivet ordagrant som '
+                                                          f'"{literal.group()}"; det betyder här ungefär "{sense}".', used.group().strip()))
+        for category, quote, reason, *source_quote in found:
+            flags.append({'id': row['id'], 'category': category, 'source_quote': source_quote[0] if source_quote else source,
+                          'target_quote': quote, 'reason': reason, 'check': 'language-resources-578-v1'})
     return flags

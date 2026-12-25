@@ -63,10 +63,11 @@ class RepairComparisonTests(unittest.TestCase):
             model='reviewer',call=call,record=records.append,**options)
         return result,calls,records
 
-    def test_a_row_the_review_refused_takes_an_equally_acceptable_new_wording(self):
+    def test_refused_row_does_not_authorise_a_tied_replacement(self):
+
         before=[row(1,'Hej, Jump!')];after=[{**before[0],'sv':'Hallå, Jump!'}]
         result,_,records=self.run_compare(before,after,[answer([1],'equivalent'),answer([1],'equivalent')],refused={1})
-        self.assertEqual(result,after);self.assertEqual(records[0]['adopted_ids'],[1]);self.assertEqual(records[0]['refused_ids'],[1])
+        self.assertEqual(result,before);self.assertEqual(records[0]['adopted_ids'],[]);self.assertEqual(records[0]['refused_ids'],[1])
         self.assertFalse(records[0]['approves_subtitle'])
 
     def test_without_the_review_having_refused_it_an_equivalent_wording_still_keeps_the_original(self):
@@ -93,11 +94,14 @@ class RepairComparisonTests(unittest.TestCase):
         result,_,records=self.run_compare(before,after,[answer([1,2],'equivalent'),answer([1,2],'equivalent')],refused={1})
         self.assertEqual(result,before);self.assertEqual(records[0]['adopted_ids'],[])
         result,_,records=self.run_compare(before,after,[answer([1,2],'equivalent'),answer([1,2],'equivalent')],refused={1,2})
+        self.assertEqual(result,before)
+        result,_,_=self.run_compare(before,after,[answer([1,2],'b'),answer([1,2],'a')],refused={1,2})
         self.assertEqual(result,after)
 
     def test_the_worker_hands_the_refused_rows_to_the_comparison_but_never_a_row_with_unclear_source(self):
         before=[row(1,'Hej, Jump!'),{**row(2,'Hej, hoppa!'),'source_unclear':True}]
-        proposed=[{**b,'sv':b['sv']+' Ny.'} for b in before]
+        before.insert(1, row(3, 'Bakgrund.'))
+        proposed=[{**b,'sv':b['sv']+' Ny.'} if b['id'] != 3 else b for b in before]
         seen={}
         def spy(b,a,ids,**kw):
             seen.update(kw);return b
@@ -201,7 +205,7 @@ class RepairComparisonTests(unittest.TestCase):
         before=[{**row(1),'source_unclear':True}];after=[{**before[0],'sv':'Ny text.'}];records=[]
         with patch.object(worker,'STANDARD_PIPELINE',True),patch.object(worker,'call_ollama') as model:
             result=worker.compare_repair_proposal({},before,after,{1},record=records.append)
-        model.assert_not_called();self.assertEqual(result,after)
+        model.assert_not_called();self.assertEqual(result,before)
         self.assertTrue(result[0]['source_unclear']);self.assertFalse(records[0]['approves_subtitle'])
         self.assertEqual(records[0]['status'],'source_unclear')
 

@@ -42,11 +42,15 @@ def _write_keys(path, keys):
         Path(temporary).unlink(missing_ok=True)
 
 
-def save_key(config, provider, key):
+def validate_key(provider, key):
     if provider not in PROVIDERS or not isinstance(key, str) or not 8 <= len(key) <= 512:
         raise ValueError('Ogiltig leverantör eller API-nyckel.')
     if any(ord(char) < 33 or ord(char) > 126 for char in key):
         raise ValueError('API-nyckeln får inte innehålla blanksteg eller kontrolltecken.')
+
+
+def save_key(config, provider, key):
+    validate_key(provider, key)
     path = _credential_path(config)
     keys = load_keys(config)
     keys[provider] = key
@@ -232,11 +236,13 @@ def estimated_job_cost(price, download_cost_per_gb, *, hours=CHAIN_JOB_HOURS, do
 
 
 def _price(value):
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    return round(number, 4) if math.isfinite(number) and 0 <= number <= 10000 else None
+    return number if math.isfinite(number) and 0 <= number <= 10000 else None
 
 
 def normalize_vast(payload):

@@ -139,6 +139,7 @@ class TranslationEvidenceTests(unittest.TestCase):
                 worker.assess_translation_quality(self.rows)
         self.assertNotIsInstance(raised.exception, worker.SourceQualityError)
 
+    @classic_pipeline
     def test_persisting_generic_verdict_is_saved_as_error_not_unusable(self):
         flags = [flag(self.rows[0], reason='Ofullständig översättning.'),
                  flag(self.rows[1], reason='Ofullständig översättning.')]

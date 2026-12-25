@@ -1508,7 +1508,7 @@ class TrimSmallOverlapsTests(unittest.TestCase):
     def rows(self, *spans):
         return [{'start': start, 'end': end, 'text': f'rad {index}'} for index, (start, end) in enumerate(spans)]
 
-    def test_the_real_job_42_pair_no_longer_fails_validation(self):
+    def test_overlapping_pair_no_longer_fails_validation(self):
         rows = self.rows((24.56, 28.42), (28.4, 28.76), (29.0, 30.0))
         with self.assertRaisesRegex(ValueError, 'överlappande tidsrader'):
             validate_episode_segments(rows)

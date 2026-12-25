@@ -470,6 +470,14 @@ def quality_section(report, lang):
             status = ('Samma ord, manuell kontroll', 'Matching words, manual review')[index]
         if reason and reason[index] != status:
             status += ' · ' + reason[index]
+        if item['kind'] == 'reading':
+            ms = round(b*1000)-round(a*1000)
+            if ms > 0:
+                status += f' · {ms} ms'
+                chars = item.get('chars')
+                if type(chars) is int and 0 < chars < 10**6:
+                    speed = f'{chars * 1000 / ms:.1f}'
+                    status += ' · ' + (speed+' chars/s' if index else speed.replace('.', ',')+' tecken/s')
         omitted = item.get('omitted')
         if type(omitted) is int and 0 < omitted < 10**8:
             status += f' · {omitted} ' + ('more omitted' if index else 'ytterligare visas inte')
@@ -485,6 +493,264 @@ def quality_section(report, lang):
         lines.append(f"<p>{word_clock(a)}–{word_clock(b)} · {labels[item['kind']][index]} · {status}</p>")
     title = 'Quality checks' if lang == 'en' else 'Kvalitetskontroller'
     return f"<h2>{title}</h2>" + ''.join(lines) if lines else ''
+
+
+def coverage_section(report, lang):
+    labels = {
+        'empty': ('Tomt läsarsvar', 'Empty reading'),
+        'no_timed_words': ('Inga tidsatta ord', 'No timed words'),
+        'target_missing': ('Avskrift utan måltext', 'Transcript without target text'),
+        'not_read': ('Ingen bekräftad läsning', 'No confirmed reading'),
+        'budget': ('Gräns för omläsningar nådd', 'Reread limit reached'),
+        'rejected': ('Läsningen underkänd', 'Reading rejected'),
+        'unavailable': ('Modellstöd saknas eller är pausat', 'Reader unavailable or paused'),
+        'shifted_duplicate': ('Möjlig tidsförskjuten dubblett', 'Possible time-shifted duplicate'),
+        'invalid_evidence': ('Ogiltigt ord- eller tidsunderlag', 'Invalid words or timing'),
+        'no_speech_support': ('Talstöd saknas för orden', 'Words lack speech evidence'),
+        'music_without_strict_speech': ('Musik utan tydligt talstöd', 'Music without clear speech evidence'),
+        'overlap': ('Befintlig replik överlappar', 'Overlapping cue'),
+        'missing_speech_support': ('Tillräckligt talstöd saknas', 'Insufficient speech evidence'),
+        'export_failed': ('Exporten misslyckades', 'Export failed')}
+    blocks = []
+    en = int(lang == 'en')
+    captions = {
+        'overlap': labels['overlap'], 'missing_speech_support': labels['missing_speech_support'],
+        'already_recovered': ('Redan återfunnen', 'Already recovered'),
+        'budget': ('Försöksgräns', 'Limit reached'), 'paused': ('Pausad', 'Paused'),
+        'unsupported_language': ('Språkstöd saknas', 'Unsupported language'),
+        'witness_unavailable': ('Kontrolläsare saknas', 'Witness unavailable'),
+        'timed': ('Tidsatt', 'Timed'), 'skipped': ('Överhoppad', 'Skipped'),
+        'recovered': ('Återfunnen', 'Recovered'), 'empty': ('Tomt svar', 'Empty result'),
+        'unavailable': ('Otillgänglig', 'Unavailable'), 'rejected': ('Underkänd', 'Rejected')}
+
+    def caption(code):
+        return captions.get(code, (code, code))[en]
+
+    budgets = report.get('review_budgets') or {}
+    if budgets:
+        title = ('Kontroller av ljudet', 'Audio checks')[en]
+        headings = ('Möjliga · valda · utförda · återvunna', 'Possible · selected · performed · recovered')[en]
+        names = {'short': ('Korta luckor', 'Short gaps'), 'music': ('Musik', 'Music'),
+                 'unread': ('Oläst tal', 'Unread speech'), 'weak': ('Svagt tal', 'Faint speech'),
+                 'unread_language': ('Språkbyte', 'Language switch'), 'short_timing': ('Ordtider', 'Word times'),
+                 'cue_tails': ('Slutord', 'Final words')}
+        entries = []
+        for name, stats in budgets.items():
+            counts = ' · '.join(str(stats.get(k, 0)) for k in ('possible','selected','performed','recovered'))
+            label = names.get(name, (name,name))[en]
+            reasons = {}
+            for item in [*stats.get('excluded', []), *stats.get('skipped', [])]:
+                reason = item.get('reason') or 'unknown'
+                reasons[reason] = reasons.get(reason, 0) + 1
+            if stats.get('reason') and stats.get('selected', 0) > stats.get('performed', 0):
+                reasons[stats['reason']] = stats['selected'] - stats['performed']
+            detail = ', '.join(f'{caption(reason)} ({n})' for reason,n in reasons.items())
+            entries.append(f"<li>{escape(label)} · {escape(counts)} <small>{escape(detail)}</small></li>")
+        blocks.append(f"<details><summary>{title}</summary><p>{headings}</p><ul>{''.join(entries)}</ul></details>")
+    for key, result in (report.get('speech_coverage') or {}).items():
+        gaps = result.get('gaps') or []
+        if not gaps:
+            continue
+        heading = ('Möjligt tal utan tidsatta ord', 'Possible speech without timed words')[en]
+        intro = ('Detektorn kan även ta med pauser och musik.', 'Detections may include pauses and music.')[en]
+        entries = []
+        for gap in gaps:
+            reason = labels.get(gap['reason'], ('Okänd orsak', 'Unknown reason'))[en]
+            identity = ' · '.join(str(v) for v in (gap.get('language'), gap.get('speaker')) if v is not None)
+            history = (result['attempts'][i] for i in gap['attempts'])
+            attempts = ', '.join(f"{r.get('reader') or r['stage']} ({caption(r['status'])})" for r in history)
+            entries.append(f"<li>{word_clock(gap['start'])}–{word_clock(gap['end'])} · {escape(identity)} "
+                           f"{reason} <small>{escape(attempts)}</small></li>")
+        blocks.append(f"<details><summary>{heading} · {escape(key.upper())} ({len(entries)})</summary>"
+                      f"<p>{intro}</p><ul>{''.join(entries)}</ul></details>")
+    return ''.join(blocks)
+
+
+def _gap_label(code, lang):
+    labels = {'review_budget': ('gräns för omförsök nådd','retry limit reached'),
+              'review_budget_unavailable': ('kvot otillgänglig','budget unavailable'),
+              'context_limit': ('för lång fråga eller svar','input or response too long'),
+              'COVERAGE': ('ofullständigt svar','incomplete answer'),
+              'QUOTE': ('ogiltigt citat','invalid quotation'),
+              'transport': ('avbruten anslutning','connection interrupted')}
+    return labels.get(code, ('utan giltigt svar','without a valid answer'))[lang=='en']
+
+
+def review_lines(counts, lang):
+    states = {'complete': ('Fullständig', 'Complete'), 'partial': ('Delvis utförd', 'Partial'),
+              'source_checked': ('Även källkontroll', 'Includes source checks'),
+              'not_reviewed': ('Utebliven', 'Not performed'), 'off': ('Avstängd', 'Off')}
+    for target, info in (counts if isinstance(counts, dict) else {}).items():
+        if not isinstance(info, dict) or info.get('state') not in states:
+            continue
+        label = states[info['state']][lang == 'en']
+        if info.get('state') == 'complete' and 'current' in info and info['current'] != info.get('planned'):
+            label = 'First pass complete' if lang=='en' else 'Första granskningen klar'
+        n, total = info.get('reviewed', 0), info.get('planned', 0)
+        changed, left = info.get('changed', 0), info.get('remaining', 0)
+        text = (f'{target.upper()} · Review · {label} · {n} of {total} source rows · {changed} changed · {left} findings left'
+                if lang == 'en' else
+                f'{target.upper()} · Granskning · {label} · {n} av {total} källrader · {changed} ändrade · {left} kvarstående fynd')
+        if info['state'] == 'off':
+            yield escape(text)
+            continue
+        if 'source_checked' in info:
+            for key, sv, en in (('source_checked','källkontrollerade','source checked'),
+                                ('overlap','med flera kontroller','checked more than once'),
+                                ('missing','utan kontroll','unchecked')):
+                if key in info:
+                    text += f" · {info[key]} {en if lang == 'en' else sv}"
+        for key, sv, en in (('source_only','enbart källkontroll','source only'),
+                            ('extra_requests','extra frågor','extra requests'),
+                            ('shape_warnings','formvarningar','shape warnings'),
+                            ('restored','återställda','restored')):
+            if info.get(key):
+                text += f" · {info[key]} {en if lang=='en' else sv}"
+        if 'current' in info:
+            current, stale = info['current'], info.get('stale_context',0)
+            text += (f" · {current} current comparisons · {stale} with changed context" if lang=='en'
+                     else f" · {current} aktuella jämförelser · {stale} med ändrat sammanhang")
+        if info.get('trial_invalid'):
+            text += ' · Invalid source check' if lang == 'en' else ' · Ogiltig källkontroll'
+        if info.get('missing_reasons'):
+            text += ' · ' + ', '.join(f"{n} {_gap_label(code,lang)}" for code,n in info['missing_reasons'].items())
+        if info.get('reason') and (lang != 'en' or not info.get('missing_reasons')):
+            text += ' · ' + str(info['reason'])
+        yield escape(text)
+
+
+def queue_review(config_dir, job_id, lang):
+    # The first member is a small summary. Avoid loading transcripts on queue refresh.
+    try:
+        with report_path(config_dir, job_id).open(encoding='utf-8') as stream:
+            prefix = stream.read(8192)
+        match = re.match(r'\{\s*"review_counts"\s*:\s*', prefix)
+        if not match:
+            return ''
+        counts, _ = json.JSONDecoder().raw_decode(prefix, match.end())
+    except (OSError, ValueError, TypeError):
+        return ''
+    return ''.join(f"<br><small class='muted'>{line}</small>" for line in review_lines(counts, lang))
+
+
+def review_section(report, lang):
+    lines = []
+    for target, state in (report.get('file_outcomes') or {}).items():
+        label = {'saved': ('Fil sparad','File saved'), 'blocked': ('Export stoppad','Export blocked'),
+                 'remarks': ('Fil sparad med anmärkningar','File saved with remarks')}.get(state)
+        if label:
+            lines.append(f"<p><strong>{escape(target.upper())} · {label[lang=='en']}</strong></p>")
+    lines.extend(f'<p><strong>{line}</strong></p>' for line in review_lines(report.get('review_counts'), lang))
+    for target, summary in (report.get('translation_blocked') or {}).items():
+        heading = 'Translation unavailable' if lang=='en' else 'Översättning saknas'
+        for row in summary.get('rows', ()):
+            label = f"{target.upper()} · {heading} · #{row.get('id')} · {row.get('source') or '?'}"
+            lines.append('<p>' + escape(label) + '</p>')
+    rejected = report.get('rejected_segments') or []
+    if rejected:
+        heading = 'Discarded readings' if lang=='en' else 'Förkastade läsningar'
+        lines.append(f'<details><summary>{heading} ({len(rejected)})</summary>')
+        for item in rejected:
+            detail = f"{item.get('start')}–{item.get('end')} s · {item.get('reason')}"
+            lines.append('<p>' + escape(detail) + '</p>')
+        lines.append('</details>')
+    for target, gaps in (report.get('review_gaps') or {}).items():
+        if not gaps:
+            continue
+        title = 'Without review' if lang=='en' else 'Utan granskning'
+        lines.append(f'<details><summary>{escape(target.upper())} · {title} ({len(gaps)})</summary>')
+        for item in gaps:
+            cues = ', '.join(map(str,item.get('cues', ())))
+            interval = '–'.join(f'{v:.2f}' for v in (item.get('start'),item.get('end')) if type(v) in (float,int))
+            label = f"#{item.get('id')} · {interval} s · {_gap_label(item.get('reason'),lang)}"
+            lines.append('<p>' + escape(label + (' · SRT ' + cues if cues else '')) + '</p>')
+        lines.append('</details>')
+    for target, decisions in (report.get('review_decisions') or {}).items():
+        if not isinstance(decisions,dict):
+            continue
+        codes = {'QUOTE':('citat','quote'), 'COVERAGE':('täckning','coverage'),
+                 'REASON':('motivering','reason'), 'CONTRADICTION':('motsägelse','contradiction'),
+                 'REPETITION':('upprepning','repetition'), 'FORMAT':('format','format')}
+        refusals = decisions.get('refusals') or {}
+        if isinstance(refusals,dict) and refusals:
+            parts = [f"{label[lang=='en']} {refusals[k]}" for k,label in codes.items() if type(refusals.get(k)) is int]
+            heading = 'Rejected reviews' if lang=='en' else 'Underkända granskningssvar'
+            lines.append(f"<p>{escape(target.upper())} · {heading} · {' · '.join(parts)}</p>")
+        traffic = decisions.get('comparison_traffic')
+        if traffic:
+            heading = 'Comparison requests' if lang=='en' else 'Jämförelser'
+            terms = [('questions','frågor','questions'),('dispatches','utskick','dispatches'),
+                     ('answers','svar','answers'),('errors','fel','errors')]
+            values = [f"{traffic[k]} {en if lang=='en' else sv}" for k,sv,en in terms if k in traffic]
+            lines.append('<p>'+escape(' · '.join([target.upper(),heading,*values]))+'</p>')
+        outcomes = decisions.get('outcomes')
+        if isinstance(outcomes,dict) and outcomes and all(type(n) is int for n in outcomes.values()):
+            adopted = sum(v for k,v in outcomes.items() if k.startswith('adopted_'))
+            heading = 'Accepted after comparison' if lang=='en' else 'Antagna efter jämförelse'
+            lines.append(f"<p>{escape(target.upper())} · {heading} · {adopted}/{sum(outcomes.values())}</p>")
+    counts = report.get('edge_counts')
+    if isinstance(counts,dict) and any(type(v) is int and v>0 for v in counts.values()):
+        labels = {'covered_by_neighbor':('Täckt av granne','Covered by neighbour'),
+                  'acoustic_confirmed':('Bekräftad i ljud','Confirmed in audio'),
+                  'supported_completion':('Kompletterad','Completed'),
+                  'still_unclear':('Fortsatt oklar','Still unclear'),
+                  'unplaced':('Saknar entydig rad','No unique owner')}
+        lines.append('<p>'+('Speech boundaries' if lang=='en' else 'Replikgränser')+' · '+
+                     ' · '.join(f"{names[lang=='en']} {counts[k]}" for k,names in labels.items()
+                                if type(counts.get(k)) is int)+'</p>')
+    for target, check in (report.get('export_checks') or {}).items():
+        if not isinstance(check, dict) or not (check.get('blocked') or check.get('extreme')):
+            continue
+        label = (('Export blocked' if lang == 'en' else 'Export stoppad') if check.get('blocked')
+                 else ('Very short subtitle' if lang == 'en' else 'Extremt kort visning'))
+        lines.append(f'<p><strong>{escape(target.upper())} · {label}</strong></p>')
+        if type(check.get('extreme')) is int:
+            lines.append(f"<p>{check['extreme']} &lt; 200 ms</p>")
+        for event in (check.get('events') or [])[:64]:
+            if isinstance(event,dict) and all(type(event.get(k)) is int for k in ('cue','start_ms','end_ms')):
+                reason = {'extreme_sequence': ('Flera korta i följd', 'Short sequence'),
+                          'extrem_kort': ('Styrkt kort replik', 'Verified short cue'),
+                          'unsupported_time': ('Osäkra ordtider', 'Uncertain word times')}.get(event.get('reason'))
+                if reason:
+                    lines.append(f"<p>SRT {event['cue']} · {event['start_ms']}–{event['end_ms']} ms · {reason[lang == 'en']}</p>")
+        if type(check.get('omitted')) is int and check['omitted'] > 0:
+            lines.append(f"<p>+{check['omitted']}</p>")
+    for target, stats in (report.get('reading_budget') or {}).items():
+        if not isinstance(stats, dict) or not all(type(stats.get(key)) is int for key in ('requested','changed','unchanged')):
+            continue
+        label = (f"Short forms · {stats['requested']} requested · {stats['changed']} changed · {stats['unchanged']} unchanged"
+                 if lang == 'en' else
+                 f"Kortformer · {stats['requested']} begärda · {stats['changed']} ändrade · {stats['unchanged']} oförändrade")
+        lines.append(f"<p>{escape(target.upper())} · {escape(label)}</p>")
+    for target, stats in (report.get('reading_summary') or {}).items():
+        if not isinstance(stats, dict) or not all(type(stats.get(key)) is int for key in
+                ('missing_ms','worst_ms','under_one_second','short','fast','very_fast')):
+            continue
+        summary = (('Reading time deficit', 'total', 'worst', 'under', 'over', 'chars/s') if lang == 'en'
+                   else ('Lästidsbrist', 'totalt', 'som mest', 'under', 'över', 'tecken/s'))
+        title, total, worst, under, over, cps = summary
+        label = (f"{target.upper()} · {title} · {stats['missing_ms']} ms {total} · {stats['worst_ms']} ms {worst}"
+                 f" · {stats['under_one_second']} {under} 1 s · {stats['short']} {under} {('1.2' if lang == 'en' else '1,2')} s"
+                 f" · {stats['fast']} {over} 16 {cps} · {stats['very_fast']} {over} 20 {cps}")
+        lines.append(f"<p>{escape(label)}</p>")
+    bounds = {'next_cue': ('nästa text','next cue'), 'next_voice': ('nästa röst','next voice'),
+              'hold_cap': ('förlängningsgräns','hold limit'), 'max_duration': ('maximal visningstid','duration limit'),
+              'media_end': ('medieslut','media end'), 'layout_split': ('delad text','split cue'),
+              'joined_fragments': ('sammanfogning','joined fragments'), 'no_speech_evidence': ('talstöd saknas','no speech evidence')}
+    for target, findings in report.get('review_findings', {}).items():
+        for flag in findings:
+            cues = ', '.join(map(str, flag.get('cues', [])))
+            source = 'Source' if lang == 'en' else 'Källrad'
+            label = f"{target.upper()} · {source} #{flag['id']}" + (f' · SRT {cues}' if cues else '')
+            lines.append(f"<p>{escape(label)} · {escape(str(flag.get('reason', '')))}</p>")
+    for target, items in report.get('reading_shortages', {}).items():
+        for item in items:
+            reason = 'more reading time needed' if lang == 'en' else 'längre lästid behövs'
+            bound = bounds.get(item.get('reason'))
+            if bound:
+                reason += ' · ' + bound[lang == 'en']
+            lines.append(f"<p>{escape(target.upper())} · SRT {int(item['cue'])} · {int(item['missing_ms'])} ms {reason}</p>")
+    return ''.join(lines)
 
 
 def render_report_content(report, lang='sv'):
@@ -530,7 +796,9 @@ def render_report_content(report, lang='sv'):
         gaps_part = ''.join(parts)
     switches = render_switch_report(report.get('switch_report'), lang)
     checks = quality_section(report, lang)
-    quiet = any(sections.values()) or bool(gap_checks or switches or checks)
+    coverage = coverage_section(report, lang)
+    review = review_section(report, lang)
+    quiet = bool(review) or bool(coverage) or any(sections.values()) or bool(gap_checks or switches or checks)
     media = f"<p class='muted'>{escape(str(report.get('media_name', '')))}</p>"
     quiet_part = ''.join(f"<h2>{escape(t(f'doubtful_{key}_heading', lang))}</h2>"
                          f"<p class='muted'>{escape(t(f'doubtful_{key}_intro', lang).format(count=len(listed)))}</p>{''.join(listed)}"
@@ -544,5 +812,5 @@ def render_report_content(report, lang='sv'):
                                for key, blocks in row_sections.items() if blocks)
         if not report['rows']:
             head += f"<p class='muted'>{escape(t('doubtful_empty', lang))}</p>"
-    return (f"<div class='card'>{head}{checks}{quiet_part}{gaps_part}{switches}"
+    return (f"<div class='card'>{head}{review}{checks}{coverage}{quiet_part}{gaps_part}{switches}"
             f"<p><a href='/queue'>{escape(t('doubtful_back', lang))}</a></p></div>")

@@ -10,6 +10,17 @@ granskar resultatet och sparar en SRT-fil bredvid videon.
 > har passerat; kontrollera undertexten mot ljudet innan du betraktar den som
 > godkänd.
 
+## Nytt i 0.8.581
+
+Öppna **Prestanda** på ett jobb för att se vilka moment som tog tid och när
+modeller laddades. Äldre jobb kan sakna mätvärden. Vid en filkonflikt
+uppdaterar du biblioteket innan du försöker igen. En befintlig undertext
+kan ha ändrats sedan sidan öppnades.
+
+Om en molnhyra inte går att bekräfta som avslutad kan kostnader fortfarande
+uppstå. Kontrollera hyran hos leverantören innan du försöker starta en ny.
+Se [ändringshistoriken](CHANGELOG.md) för fler nyheter.
+
 ## Vad du kan göra
 
 - Bläddra bland **Filmer**, **Serier** och **Extra**, med serieavsnitt grupperade i säsonger.

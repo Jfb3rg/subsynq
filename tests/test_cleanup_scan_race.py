@@ -6,7 +6,6 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -147,7 +146,7 @@ class CleanupScanRouteTests(unittest.TestCase):
         patcher = mock.patch.object(subtitle_cleanup, "scan_srt", slow_scan)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.httpd = server.WebServer(("127.0.0.1", 0), server.Handler)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)

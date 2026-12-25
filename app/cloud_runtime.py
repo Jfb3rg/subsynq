@@ -2,6 +2,7 @@ import ast
 import base64
 import copy
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -9,10 +10,10 @@ from pathlib import Path
 import urllib.error
 import urllib.request
 import wave
-
-
-class CloudRequestError(RuntimeError):
-    pass
+import cloud_operation
+import model_files
+import model_revisions
+from cloud_operation import CloudRequestError
 
 
 LANGUAGE_BATCH_MAX = 16
@@ -26,12 +27,95 @@ def source_file(name):
     raise RuntimeError(f'Molnruntimens kodfil saknas: {name}')
 
 
+def without_trials(source):
+    class StandaloneChild(ast.NodeTransformer):
+        def visit_If(self, node):
+            if (isinstance(node.test, ast.Name) and node.test.id == 'meter'
+                    or any(isinstance(n, ast.Constant) and n.value in ('SUBSYNQ_QWEN_PERF', 'SUBSYNQ_QWEN_PERF_FILE')
+                           for n in ast.walk(node.test))):
+                return None
+            return self.generic_visit(node)
+
+        def visit_IfExp(self, node):
+            if isinstance(node.test, ast.Name) and node.test.id == 'meter':
+                return node.orelse
+            return self.generic_visit(node)
+
+    class Ordinary(ast.NodeTransformer):
+        def visit_ImportFrom(self, node):
+            # The two standalone services have NumPy, but no installed extension.
+            # Inline the scalar check only at inference time. Health/VAD stay dependency-free.
+            if node.module == 'word_times' and [a.name for a in node.names] == ['seconds']:
+                return ast.parse("""
+def seconds(x):
+    import numpy as np
+    if type(x) not in (int,float) and not (isinstance(x,np.generic) and x.dtype.kind in 'fiu' and x.itemsize <= 8):
+        raise ValueError()
+    if isinstance(x,(int,np.integer)) and abs(int(x)) > 2**53 or not np.isfinite(x):
+        raise ValueError()
+    return float(x)
+""").body[0]
+            return node
+
+        def visit_FunctionDef(self,node):
+            if node.name in ('pinned_primary','pair_ready'):
+                return None
+            if node.name in ('child_main','run_child'):
+                node = StandaloneChild().visit(node)
+            if node.name == 'do_POST' and any(isinstance(n,ast.Name) and n.id=='pair_ready' for n in ast.walk(node)):
+                node.body = ast.parse('return self.ordinary_post()').body
+            return self.generic_visit(node)
+
+        def visit_Call(self,node):
+            if isinstance(node.func, ast.Name) and node.func.id in ('pinned_primary','pair_ready'):
+                return ast.Constant(None)
+            return self.generic_visit(node)
+
+        def visit_IfExp(self,node):
+            if any(isinstance(n,ast.Name) and n.id=='PRIMARY_SNAPSHOT' for n in ast.walk(node.test)):
+                return node.orelse
+            if isinstance(node.test,ast.Name) and node.test.id=='pairs':
+                return node.orelse
+            return self.generic_visit(node)
+
+        def visit_BoolOp(self,node):
+            if isinstance(node.values[0],ast.Name) and node.values[0].id=='pairs':
+                return ast.Constant(False)
+            return self.generic_visit(node)
+
+        def visit_If(self,node):
+            if any(isinstance(n,ast.Constant) and n.value=='pair_protocol' for n in ast.walk(node.test)):
+                return None
+            if isinstance(node.test,ast.Name) and node.test.id=='PRIMARY_SNAPSHOT':
+                return None
+            return self.generic_visit(node)
+
+    return ast.unparse(ast.fix_missing_locations(Ordinary().visit(ast.parse(source))))+'\n'
+
+
+def resident_service(source):
+    tree = ast.parse(source)
+    # The bootstrap always sets SEQUENTIAL=0, including in CPU emulation.
+    # Leave the local memory-saving aligner in the local service only. Reject
+    # a mismatched launcher explicitly instead of silently changing its profile.
+    tree.body = [node for node in tree.body if not (
+        isinstance(node, ast.ClassDef) and node.name == 'LazyAligner'
+        or isinstance(node, ast.FunctionDef) and node.name == 'free_memory')]
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == 'load_model':
+            for branch in ast.walk(node):
+                if isinstance(branch, ast.If) and isinstance(branch.test, ast.Name) and branch.test.id == 'SEQUENTIAL':
+                    branch.body = ast.parse("raise RuntimeError('Sequential mode unavailable')").body
+    return ast.unparse(ast.fix_missing_locations(tree)) + '\n'
+
+
 def package(qwen_source=None):
     source = qwen_source if qwen_source is not None else source_file('qwen_asr_service.py')
-    tree = ast.parse(source)
+    tree = ast.parse(resident_service(source))
     children = [ast.Import(names=[ast.alias(name=name)]) for name in ('json','os','sys','tempfile','subprocess')]
     arguments = {'child_main':['language_model','load_model','result_payload','DEVICE','ASR_MODEL'],
                  'run_child':['CHILD_TIMEOUT_SECONDS','DEVICE','release_model','release_parakeet','service_file'],
+                 'answer_identity':['language_model','DEVICE','ASR_MODEL','hashlib'],
                  'result_payload':['item_value']}
     for item in tree.body:
         if isinstance(item, ast.FunctionDef) and item.name in arguments:
@@ -43,11 +127,38 @@ def package(qwen_source=None):
             children.append(native)
             passed = ['__file__' if name == 'service_file' else name for name in arguments[item.name]]
             item.body = ast.parse(f'from cloud_children import {item.name} as execute\nreturn execute('+','.join(a.arg for a in item.args.args)+','+','.join(passed)+')').body
-    if len(children) != 8:
+    if len(children) != 5 + len(arguments):
         raise ValueError('Molnruntimens native barnfunktioner saknas.')
-    files = {'cloud_children.py':ast.unparse(ast.fix_missing_locations(ast.Module(body=children,type_ignores=[])))+'\n',
+    # Send inference bodies in the checksummed runtime, keeping the initial
+    # health endpoint independent of the later installation. FunctionType
+    # preserves the original service globals (including its single lock).
+    inference = []
+    for item in tree.body:
+        # configure_vad() sends /vad before the extension can be installed.
+        # Only move the branch that already depends on cloud_children.
+        if isinstance(item, ast.ClassDef) and item.name == 'Handler':
+            method = next(n for n in item.body if getattr(n, 'name', '') == 'ordinary_post')
+            if not isinstance(method.body[-1], ast.Try):
+                raise ValueError('Okänd struktur för molnets avläsning.')
+            read = copy.deepcopy(method)
+            read.body = [ast.Global(names=['last_used']), read.body[-1]]
+            inference.append(read)
+            method.body[-1:] = ast.parse(
+                'from cloud_inference import ordinary_post as fn\n'
+                'from types import FunctionType\nreturn FunctionType(fn.__code__,globals())(self)').body
+        if isinstance(item, ast.FunctionDef) and item.name == 'load_model':
+            inference.append(copy.deepcopy(item))
+            params = [arg.arg for arg in item.args.args] + [a.arg+'='+a.arg for a in item.args.kwonlyargs]
+            item.body = ast.parse(f'from cloud_inference import {item.name} as fn\n'
+                                  f'from types import FunctionType\nreturn FunctionType(fn.__code__,globals())('+
+                                  ','.join(params)+')').body
+    files = {'cloud_inference.py':ast.unparse(ast.Module(body=inference,type_ignores=[]))+'\n',
+             'cloud_children.py':ast.unparse(ast.fix_missing_locations(ast.Module(body=children,type_ignores=[])))+'\n',
              'cloud_full_track.py':source_file('cloud_full_track.py'),
+             'cloud_operations.py':source_file('cloud_operations.py'),
              'resident_asr.py':source_file('resident_asr.py'),
+             'service_pair.py':source_file('service_pair.py'),
+             'memory_pressure.py':source_file('memory_pressure.py'),
              'parakeet_process.py':source_file('parakeet_process.py'),
              'cloud_mrx.py':source_file('cloud_mrx.py'),
              'mrx_audio.py':source_file('mrx_audio.py'),
@@ -55,29 +166,37 @@ def package(qwen_source=None):
              'qwen_languages.py':source_file('qwen_languages.py'),
              'requirements-ruamel-clib.txt':source_file('requirements-ruamel-clib.txt'),
              'forced_alignment.py':source_file('forced_alignment.py'),
+             'word_times.py':source_file('word_times.py'),
              'sensevoice.py':source_file('sensevoice.py'),
              'sensevoice_files.json':source_file('sensevoice_files.json'),
              'ctc_specialists.py':source_file('ctc_specialists.py'),
              'ctc_model_files.json':source_file('ctc_model_files.json'),
              'cloud_readers.json':(Path(__file__).resolve().parent/'reader_files.json').read_text()}
+    names = {'cloud_full_track.py', 'cloud_operations.py', 'resident_asr.py', 'service_pair.py', 'memory_pressure.py', 'parakeet_process.py', 'full_track_whisper.py', 'cloud_children.py', 'cloud_inference.py', 'cloud_readers.json', 'forced_alignment.py', 'word_times.py', 'ctc_specialists.py', 'ctc_model_files.json', 'sensevoice.py', 'sensevoice_files.json', 'qwen_languages.py', 'requirements-ruamel-clib.txt', 'cloud_mrx.py', 'mrx_audio.py'}
+    if set(files) != names:
+        raise ValueError('Fel filuppsättning för molnet.')
     payload = json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
     return {'payload':payload,'sha256':hashlib.sha256(payload).hexdigest(),
             'qwen_source':ast.unparse(ast.fix_missing_locations(tree))+'\n',
             'gateway_hook':source_file('cloud_runtime_gateway.py')}
 
 
-def request(base, path, data=None, headers=None):
+def request(base, path, data=None, headers=None, *, timeout=900, accept='ok'):
     req = urllib.request.Request(base+path,data=data,headers=headers or {})
     try:
-        with urllib.request.urlopen(req,timeout=900) as response:
+        with urllib.request.urlopen(req,timeout=timeout) as response:
             result = json.load(response)
     except urllib.error.HTTPError as error:
-        try:reason=json.load(error).get('error',str(error))
-        except (ValueError,AttributeError):reason=str(error)
-        raise CloudRequestError('Molntjänsten avvisade överföringen: '+str(reason)[:500]) from error
-    except (OSError,ValueError) as error:
+        try:
+            body=json.load(error)
+            reason=body.get('error',str(error))
+        except (OSError,ValueError,AttributeError,http.client.HTTPException):body,reason={},str(error)
+        refused=CloudRequestError('Molntjänsten avvisade överföringen: '+str(reason)[:500])
+        refused.code,refused.kind,refused.unusable=error.code,body.get('kind'),body.get('unusable') is True
+        raise refused from error
+    except (OSError,ValueError,http.client.HTTPException) as error:
         raise CloudRequestError(f'Molnanropet {path} misslyckades ({type(error).__name__}); ingen lokal reserv används.') from error
-    if result.get('status') != 'ok':
+    if not isinstance(result,dict) or accept is not None and result.get('status') != accept:
         raise CloudRequestError('Molntjänsten lämnade ett ogiltigt svar.')
     return result
 
@@ -90,18 +209,29 @@ def install(base):
     return runtime['sha256']
 
 
+def reader_records():
+    return json.loads((Path(__file__).resolve().parent/'reader_files.json').read_text())
+
+
+def verified_readers(base):
+    readers = request(base,'/full/models',b'').get('readers')
+    return {name for name, ready in readers.items() if ready is True} if isinstance(readers,dict) else set()
+
+
 def prepare_reader(base, reader):
-    records = json.loads((Path(__file__).resolve().parent/'reader_files.json').read_text())
-    record = records.get(reader)
+    record = reader_records().get(reader)
     if record is None:
         raise ValueError('Okänd molnspecialist.')
-    state = request(base,'/full/models',b'')
-    if state.get('readers',{}).get(reader):
+    if reader in verified_readers(base):
         return
+    # The whole set is checked before the first byte is sent, so a half-downloaded reader never starts a transfer.
+    found = model_files.problems(record, content=True)
+    if found:
+        labels = {'missing':'saknas','size':'fel storlek','content':'fel innehåll'}
+        raise RuntimeError('Språkspecialistens lokala modellfiler är inte klara: '
+                           +', '.join(f'{name} ({labels[kind]})' for name,kind in found.items())+'.')
     for name,spec in record['files'].items():
         path = Path(record['local_path'])/name
-        if not path.is_file() or path.stat().st_size != spec['bytes']:
-            raise RuntimeError('Språkspecialistens befintliga lokala modellfil saknas eller har fel storlek.')
         with path.open('rb') as source:
             result = request(base,'/full/model/'+reader+'/'+name,source,
                              {'Content-Type':'application/octet-stream','Content-Length':str(spec['bytes'])})
@@ -109,8 +239,8 @@ def prepare_reader(base, reader):
             raise RuntimeError('Molnspecialistens överförda modellfil har fel SHA256.')
 
 
-def music_measurements(base, windows):
-    from mrx_audio import MODEL_ID, MODEL_SHA256, MAX_WINDOWS, MAX_WINDOW_BYTES
+def music_payload(windows):
+    from mrx_audio import MAX_WINDOWS, MAX_WINDOW_BYTES
     if not 1 <= len(windows) <= MAX_WINDOWS:
         raise ValueError('Ogiltigt antal musikfönster.')
     clips = []
@@ -120,8 +250,19 @@ def music_measurements(base, windows):
             raise ValueError('Ogiltigt PCM-fönster för molnets musikkontroll.')
         clips.append({'audio': base64.b64encode(data).decode('ascii'),
                       'sha256': hashlib.sha256(data).hexdigest(), 'start': start, 'end': end})
+    return clips, json.dumps({'clips': clips}).encode()
+
+
+def music_measurements(base, windows):
+    from mrx_audio import MODEL_ID
+    clips, body = music_payload(windows)
     prepare_reader(base, MODEL_ID)
-    result = request(base, '/full/music', json.dumps({'clips': clips}).encode(), {'Content-Type': 'application/json'})
+    result = request(base, '/full/music', body, {'Content-Type': 'application/json'})
+    return music_scores(clips, result)
+
+
+def music_scores(clips, result):
+    from mrx_audio import MODEL_SHA256
     scores = result.get('scores')
     if (result.get('device') != 'cuda' or result.get('model_sha256') != MODEL_SHA256
             or not isinstance(scores, list) or len(scores) != len(clips)):
@@ -132,33 +273,56 @@ def music_measurements(base, windows):
                 or any(score.get(key) != clip[key] for key in ('sha256', 'start', 'end'))
                 or any(type(score.get(key)) not in (int, float) or not math.isfinite(score[key])
                        for key in ('music', 'dialogue_db'))):
-            raise CloudRequestError('Molnets musikkontroll gav mätvärden för fel ljudfönster.')
+            raise CloudRequestError('Musikkontrollen gav mätvärden för fel ljudfönster.')
         output.append({'music': score['music'], 'dialogue_db': score['dialogue_db']})
     return output
+
+
+def full_track(base, audio, size, digest, options, inventory_only=False):
+    return cloud_operation.run(request, base, package()['sha256'], audio, size=size, digest=digest,
+                               options=options, role='inventory' if inventory_only else 'full')
 
 
 def transcribe(base, audio, options, reader=None, *, inventory_only=False, native_model=None):
     if native_model is not None and (reader is not None or inventory_only or native_model not in
             ('large-v3', 'large-v2', 'KBLab/kb-whisper-large', 'NbAiLab/nb-whisper-large')):
         raise ValueError('Ogiltig molnmodell för avgränsad avläsning.')
+    wanted = native_model or reader or 'large-v3'
     if reader is not None:
         prepare_reader(base,reader)
+        revision = reader_records()[reader].get('revision')
+    else:
+        revision = model_revisions.cloud_expected(wanted)[0]
     size = Path(audio).stat().st_size
     sha = hashlib.sha256()
     with Path(audio).open('rb') as source:
         for block in iter(lambda:source.read(1024*1024),b''):sha.update(block)
     digest = sha.hexdigest()
-    with Path(audio).open('rb') as source:
-        path = ('/full/clip/'+native_model if native_model else
-                '/full/transcribe' if reader is None else '/full/reader/'+reader)
-        result = request(base,path,source,
-            {'Content-Type':'audio/wav','Content-Length':str(size),'X-SubSynq-Options':json.dumps(options),
-             'X-SubSynq-Audio-SHA256':digest,
-             **({'X-SubSynq-Language-Inventory':'1'} if inventory_only else {})})
+    if native_model is None and reader is None:
+        result = full_track(base,audio,size,digest,options,inventory_only)
+    else:
+        with Path(audio).open('rb') as source:
+            result = request(base,'/full/clip/'+native_model if native_model else '/full/reader/'+reader,source,
+                {'Content-Type':'audio/wav','Content-Length':str(size),'X-SubSynq-Options':json.dumps(options),
+                 'X-SubSynq-Audio-SHA256':digest,
+                 **({'X-SubSynq-Model-Revision':revision} if revision else {})})
     if (result.get('device') != 'cuda' or result.get('source_bytes') != size
-            or result.get('source_sha256') != digest or result.get('transcribe_calls') != 1
+            or result.get('source_sha256') != digest or type(result.get('transcribe_calls')) is not int
+            or result['transcribe_calls'] != 1
             or result.get('generator_exhausted') is not True):
         raise RuntimeError('Molnavläsningen saknar verifierad CUDA-enhet eller komplett oförändrat ljud.')
+    # A06: one comparison for every reader. A contradiction is refused. A field, format or revision that is missing keeps
+    # the answer readable for diagnostics as unknown_identity, which can never vote or support a correction.
+    import model_response
+    with wave.open(str(audio)) as stream:
+        samples, sample_rate = stream.getnframes(), stream.getframerate()
+    verdict = model_response.validate(model_response.request(
+        wanted, 'inventory' if inventory_only else 'clip' if native_model or reader else 'full', 'cuda',
+        revision=revision, require_revision=True, require_schema=True, audio_sha256=digest, audio_bytes=size,
+        samples=samples, sample_rate=sample_rate, language=options.get('language'), time_source='whisper'), result)
+    if verdict['status'] != model_response.UNKNOWN and not model_response.may_store(verdict):
+        raise RuntimeError('Molnavläsningen stämmer inte med begäran ('+', '.join(verdict['reasons'])+'); svaret används inte.')
+    result['validation'] = dict(verdict, audio_sha256=digest)
     if inventory_only and (result.get('segments')!=[] or not isinstance(result.get('language_observations'),list)):
         raise RuntimeError('Molnets språkkarta innehåller otillåten avskrift eller saknade språkintervall.')
     return result

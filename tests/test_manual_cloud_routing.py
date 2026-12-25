@@ -140,13 +140,36 @@ class ManualCloudRoutingTests(unittest.TestCase):
         self.assertEqual(status['recommended'], 'cpu')
         self.assertNotIn('endast moln', status['asr_model'])
 
+    def test_failed_preflight_precedes_model_and_session_acquisition(self):
+        for mode in ('cpu', 'cloud-gpu'):
+            with self.subTest(mode=mode), ExitStack() as stack:
+                self.queue([(mode, 'queued')])
+                job = {'id': 1, 'status': 'queued', 'execution_mode': mode,
+                       'media_path': str(self.root / 'missing.mkv')}
+                stack.enter_context(patch.object(worker, 'claim_job', side_effect=[job, KeyboardInterrupt()]))
+                stack.enter_context(patch.object(worker, 'ALLOWED_ROOTS', [self.root]))
+                stack.enter_context(patch.object(worker.threading, 'Thread'))
+                stack.enter_context(patch.dict(worker.os.environ, SUBSYNQ_MODEL_AUTODOWNLOAD='0'))
+                calls = {name: stack.enter_context(patch.object(worker, name)) for name in (
+                    'wait_for_database', 'gpu_health', 'set_hardware', 'recover_interrupted_jobs',
+                    'cleanup_orphaned_cloud_instances', 'retry_pending_cloud_destroys',
+                    'reset_cloud_session_after_restart', 'prepare_asr_job', 'run_cloud_session',
+                    'expire_kept_cloud_server', 'finish_model_job', 'update_job', 'emergency_subtitle',
+                    'rent_cloud_chain', 'acquire_cloud_chain', 'WhisperModel')}
+                with self.assertRaises(KeyboardInterrupt):
+                    worker.main()
+                self.assertEqual(calls['update_job'].call_args.args[1], 'failed')
+                for name in ('prepare_asr_job', 'WhisperModel', 'rent_cloud_chain', 'acquire_cloud_chain'):
+                    calls[name].assert_not_called()
+                worker.DATABASE.unlink()
+
     def test_real_dispatcher_uses_cpu_for_saved_cloud_choice_and_off_session(self):
         self.queue([('auto', 'queued')])
         job = worker.claim_job()
         mocks = {name: Mock() for name in (
             'wait_for_database', 'gpu_health', 'set_hardware', 'recover_interrupted_jobs',
             'cleanup_orphaned_cloud_instances', 'retry_pending_cloud_destroys',
-            'reset_cloud_session_after_restart', 'prepare_asr_job', 'run_cloud_session',
+            'reset_cloud_session_after_restart', 'preflight_job', 'prepare_asr_job', 'run_cloud_session',
             'expire_kept_cloud_server', 'finish_model_job', 'work_with_swedish_safety_net',
             'rent_cloud_chain', 'acquire_cloud_chain', 'WhisperModel')}
         mocks.update(claim_job=Mock(side_effect=[job, KeyboardInterrupt()]),
@@ -166,6 +189,7 @@ class ManualCloudRoutingTests(unittest.TestCase):
             mocks['work_with_swedish_safety_net'].side_effect = run
             with self.assertRaises(KeyboardInterrupt):
                 worker.main()
+        mocks['preflight_job'].assert_called_once_with(job)
         mocks['work_with_swedish_safety_net'].assert_called_once()
         mocks['rent_cloud_chain'].assert_not_called()
         mocks['acquire_cloud_chain'].assert_not_called()
@@ -263,7 +287,7 @@ class ManualCloudRoutingTests(unittest.TestCase):
         mocks = {name:Mock() for name in (
             'wait_for_database','gpu_health','set_hardware','recover_interrupted_jobs',
             'cleanup_orphaned_cloud_instances','retry_pending_cloud_destroys',
-            'reset_cloud_session_after_restart','prepare_asr_job','run_cloud_session',
+            'reset_cloud_session_after_restart','preflight_job','prepare_asr_job','run_cloud_session',
             'expire_kept_cloud_server','finish_model_job','emergency_subtitle','update_job',
             'destroy_cloud_gpu','rent_cloud_chain')}
         mocks.update(claim_job=Mock(side_effect=[*jobs,KeyboardInterrupt()]),

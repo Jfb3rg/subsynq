@@ -551,7 +551,7 @@ def _check(worker, job, media, models, device, audio, rows, plan, folder, index,
     after = min((r for r in rows if r['start'] >= item['owner_end']), key=lambda r: r['start'], default=None)
     if any(r is not None and _contains(ours, _tokens(r.get('source'))) for r in (before, after)):
         return 'unresolved', 'neighbour_repeat', evidence
-    piano = guard and _piano_independent(reader, language)
+    piano = guard and os.getenv('SUBSYNQ_PIANO') == '1' and _piano_independent(reader, language)
     if not piano and not _independent(reader, language):
         return 'unresolved', 'no_independent_reader', evidence
     if len(words) < 2:
@@ -668,13 +668,6 @@ def recover(worker, job, media, models, device, audio, routing, rows, plan, fold
             extra, gaps = gap_candidates(job, plan, routing, rows, total, found)
             found = sorted([*found, *extra], key=lambda c: (
                 'skip' in c, -(c['vad_overlap'] >= MIN_VAD_OVERLAP), -c['probability'], c['start']))
-            # Interleave time sections before consuming the shared budget.
-            sections = {}
-            for item in found:
-                sections.setdefault(int(item['start']//BLOCK_SECONDS), []).append(item)
-            found = [group[i] for i in range(max(map(len,sections.values()),default=0))
-                     for group in sections.values() if i<len(group)]
-            found.sort(key=lambda c:'skip' in c)
             summary['gaps'] = len(gaps)
         summary['candidates'] = len(found)
 
@@ -703,12 +696,21 @@ def recover(worker, job, media, models, device, audio, routing, rows, plan, fold
                     if hashlib.file_digest(source, 'sha256').hexdigest() not in sources:
                         block = 'audio_mismatch'
         remaining, budget_reason = budget(job, total)
+        from speech_intervals import distribute, skip_selected
+        stats = plan.setdefault('budgets', {})['weak'] = {}
+        selected = distribute([f for f in found if 'skip' not in f], remaining, stats,
+                              risk=lambda c:(c['vad_overlap'] >= MIN_VAD_OVERLAP, c['probability']))
+        stats['excluded'] = [dict(start=i['start'], end=i['end'], language=i['language'], reason=i['skip'])
+                             for i in found if 'skip' in i]
+        selected_ids = {id(item) for item in selected}
         paused = False
-        for item in found:
+        for item in [*selected, *(f for f in found if id(f) not in selected_ids)]:
             if 'skip' in item:
                 listed(item, 'skipped', item['skip'])
                 continue
             if block or paused:
+                if id(item) in selected_ids:
+                    skip_selected(stats, item, block or 'model_unavailable')
                 listed(item, 'skipped', block or 'model_unavailable')
                 continue
             if remaining <= 0:
@@ -717,6 +719,7 @@ def recover(worker, job, media, models, device, audio, routing, rows, plan, fold
             remaining -= 1
             job['_extra_checks'] = job.get('_extra_checks', 0) + 1
             summary['checked'] += 1
+            stats['performed'] += 1
             index = summary['checked'] - 1
             status, reason, evidence = 'unresolved', 'check_failed', None
             try:
@@ -738,6 +741,7 @@ def recover(worker, job, media, models, device, audio, routing, rows, plan, fold
                 models.release_whisper()
                 models.release_qwen()
                 worker.release_cloud_gpu_memory()
+            stats['recovered'] += status == 'applied'
             if status in summary:
                 summary[status] += 1
             entry = listed(item, status, reason)

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import wave
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
@@ -66,7 +67,7 @@ class Safety(unittest.TestCase):
             worker.reread_whisper.assert_not_called()
 
     def exercise(self, device='cpu', base=None, mode='report', cancel=False, tight=None, low=False):
-        rows=[cue(lang='no')]
+        rows=[cue(lang='no') if tight else dict(cue(), source_reader='parakeet-en-v2')]
         job=dict(id=7,language_routing=dict(audio_sha256=hashlib.sha256(b'').hexdigest(),strict_speech=[dict(start=4,end=5)]))
         plan=dict(audio_sha256=hashlib.sha256(b'').hexdigest())
         remote=bool(base)
@@ -77,10 +78,14 @@ class Safety(unittest.TestCase):
         if cancel:
             worker.check_cancelled.side_effect=[None,w.JobCancelled()]
         models=Mock()
-        models.qwen.return_value=dict(text='Blue wall.',language='English')
+        identity = dict(schema='model-response-v1', device='cuda' if remote else 'cpu',
+                        status='valid', audio_sha256='1'*64)
+        models.qwen.return_value=dict(text='Blue wall.',language='English',
+            validation=dict(identity, model='qwen3-asr', role='qwen-identify'))
         segment=NS(text='Blue wall.',words=[NS(word=t,start=a,end=b,probability=.98)
                                            for t,a,b in [('Blue',.3,.8),('wall.',.8,1.3)]])
-        worker.reread_whisper.return_value.transcribe.return_value=([segment],NS(language='en',language_probability=.9))
+        worker.reread_whisper.return_value.transcribe.return_value=([segment],NS(language='en',language_probability=.9,
+            validation=dict(identity, model='large-v2', role='clip')))
         if tight:
             first = copy.deepcopy(segment)
             first.words[0].start = .1
@@ -157,7 +162,8 @@ class Safety(unittest.TestCase):
             rec['status']='disagreement'
             self.assertEqual(c.unresolved(job,[row]),{1})
 
-    def test_cloud_no_local_fallback(self):
+    @patch('model_pause.choices', return_value={'whisper-large-v2': False})
+    def test_cloud_no_local_fallback(self, active_v2):
         with self.assertRaises(RuntimeError):
             self.exercise('cloud-test')
         worker,models,job,plan,rows=self.exercise('cloud-test','https://server')
@@ -205,13 +211,20 @@ class Integration(unittest.TestCase):
              patch.object(w,'LANGUAGE_READERS',True),patch.object(w.RemoteCloudWhisperModel,'ensure_runtime'), \
              patch.object(cloud_runtime,'request') as remote,patch.object(w,'WhisperModel') as local:
             clip=Path(d)/'word.wav'
-            clip.write_bytes(b'abc')
+            with wave.open(str(clip),'wb') as wav:
+                wav.setparams((1,2,16000,0,'NONE','not compressed'));wav.writeframes(bytes(3200))
+            audio=clip.read_bytes()
+            self.enterContext(patch('model_revisions.expected',return_value=('a'*40,'installed')))
             model=w.RemoteCloudWhisperModel('https://server','cloud','large-v2')
-            remote.return_value=dict(device='cpu',source_sha256=hashlib.sha256(b'abc').hexdigest(),
-                                     source_bytes=3,transcribe_calls=1,generator_exhausted=True,segments=[])
+            remote.return_value=dict(device='cpu',source_sha256=hashlib.sha256(audio).hexdigest(),
+                                     response_schema='model-response-v1',role='clip',time_source='whisper',revision='a'*40,
+                                     samples=1600,sample_rate=16000,source_bytes=len(audio),transcribe_calls=1,generator_exhausted=True,segments=[])
             with self.assertRaises(RuntimeError):
                 model.transcribe(clip,language=None,word_timestamps=True)
             remote.return_value.update(device='cuda',language='en',language_probability=.94)
+            with self.assertRaises(RuntimeError):
+                model.transcribe(clip,language=None,word_timestamps=True)
+            remote.return_value.update(model='large-v2')
             self.assertEqual(model.transcribe(clip,language=None,word_timestamps=True)[1].language,'en')
             self.assertEqual(remote.call_args.args[1],'/full/clip/large-v2')
             local.assert_not_called()

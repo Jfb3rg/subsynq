@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import wave
 from full_track_whisper import FULL_TRACK_OPTIONS
@@ -19,6 +20,7 @@ CLIP_TIMEOUT_SECONDS = 420  # Two attempts fit inside the client's 900-second de
 CLIP_MODELS = ('large-v3', 'large-v2', 'KBLab/kb-whisper-large', 'NbAiLab/nb-whisper-large')
 LANGUAGE_BATCH_MAX = 16
 LANGUAGE_CLIP_MAX_BYTES = 1024*1024
+OPERATIONS_LOCK = threading.Lock()
 
 
 def language_batch(handler, gateway):
@@ -82,7 +84,19 @@ def provisioned_whisper(name):
     return 'model.bin' in manifest().get(name, {}).get('files', {})
 
 
-def infer_clip(audio, options, name, device):
+def weight_owner(service, name, loaded):
+    from parakeet_process import owner_memory, whisper_cuda_memory
+    import uuid
+    if loaded or not getattr(service, '_clip_instance', None):
+        service._clip_instance = uuid.uuid4().hex
+        service._clip_uses = 0
+    service._clip_uses += 1
+    return dict(instance=service._clip_instance, uses=service._clip_uses, name=name,
+                precision=service.whisper_arguments().get('compute_type'),
+                memory=dict(cgroup_after=owner_memory(), cuda=whisper_cuda_memory()))
+
+
+def infer_clip(audio, options, name, device, revision=None):
     # Imported only in the child: the parent gateway remains responsive while
     # CTranslate2 runs. This process owns its CUDA context and all its weights.
     if device != 'cuda' or (name not in CLIP_MODELS and not provisioned_whisper(name)):
@@ -96,7 +110,11 @@ def infer_clip(audio, options, name, device):
     from full_track_whisper import capture_segment_languages
     if options.get('vad_filter'):
         service.configure_vad()
-    model = service.activate_whisper(name) if name in CLIP_MODELS else activate_reader(name, vars(service))
+    previous = getattr(service, 'whisper', None) if getattr(service, 'whisper_loaded', None) == name else None
+    started = time.monotonic_ns()
+    model = activate_native(name, vars(service), revision) if name in CLIP_MODELS else activate_reader(name, vars(service))
+    loaded = vars(service).get('whisper_revision') if name in CLIP_MODELS else manifest()[name]['revision']
+    perf = weight_perf(previous, model, started)
     actual_device(model, vars(service))
     with capture_segment_languages(model) if options.get('multilingual') else nullcontext():
         segments, info = model.transcribe(audio, **options)
@@ -109,7 +127,11 @@ def infer_clip(audio, options, name, device):
         duration = wav.getnframes()/wav.getframerate()
     if abs(float(info.duration)-duration) > .01:
         raise RuntimeError('Whisper fick inte hela ljudklippet.')
-    return {'status':'ok', 'device':device, 'segments':rows, 'language':info.language,
+    return {'status':'ok', 'device':device, 'segments':rows, 'weight_perf':perf, 'language':info.language,
+            'model':name, 'role':'clip', 'time_source':'whisper', 'sample_rate':16000, 'samples':round(duration * 16000),
+            **({'revision':loaded} if loaded else {}),
+            **({'weight_owner': dict(weight_owner(service, name, perf['loaded']), revision=loaded)}
+               if os.getenv('SUBSYNQ_CLOUD_WEIGHT_PROOF') == '1' else {}),
             'language_probability':info.language_probability, 'duration':info.duration,
             'transcribe_calls':1, 'generator_exhausted':True}
 
@@ -120,9 +142,9 @@ class WhisperClipTimeout(RuntimeError):
 
 class WhisperClipProcess(ResidentASRProcess):
 
-    def __init__(self, name, device):
-        self.name = name
-        super().__init__([sys.executable, '-u', __file__, name, device])
+    def __init__(self, name, device, revision=None):
+        self.name, self.revision = name, revision
+        super().__init__([sys.executable, '-u', __file__, name, device, *([revision] if revision else [])])
 
     def read(self, audio, options):
         try:
@@ -139,16 +161,16 @@ class WhisperClipProcess(ResidentASRProcess):
         self.close()
 
 
-def attempt_clip(audio, options, name, gateway):
+def attempt_clip(audio, options, name, gateway, revision=None):
     started = time.monotonic()
     process = gateway['whisper']
-    if not isinstance(process, WhisperClipProcess) or process.name != name:
+    if not isinstance(process, WhisperClipProcess) or (process.name, process.revision) != (name, revision):
         # Only one Whisper reader owns GPU weights at a time.
         if gateway['whisper'] is not None:
             gateway['whisper'].model.unload_model()
         gateway['whisper'] = gateway['whisper_loaded'] = None
         gc.collect()
-        process = gateway['whisper'] = WhisperClipProcess(name, gateway['DEVICE'])
+        process = gateway['whisper'] = WhisperClipProcess(name, gateway['DEVICE'], revision)
         print(f'Whispers klipprocess laddar {name}', flush=True)
     try:
         return process.read(audio, options)
@@ -161,12 +183,12 @@ def attempt_clip(audio, options, name, gateway):
         print(f'Whisper-klipp slut: {name}, {time.monotonic()-started:.1f}s', flush=True)
 
 
-def run_clip(audio, options, name, gateway):
+def run_clip(audio, options, name, gateway, revision=None):
     try:
-        return attempt_clip(audio, options, name, gateway)
+        return attempt_clip(audio, options, name, gateway, revision)
     except WhisperClipTimeout:
         print(f'Whisper {name} började om samma klipp efter tidsgräns.', flush=True)
-        return attempt_clip(audio, options, name, gateway)
+        return attempt_clip(audio, options, name, gateway, revision)
 
 
 def manifest():
@@ -219,6 +241,46 @@ def actual_device(model, gateway):
     return actual
 
 
+def activate_native(name, gateway, revision=None):
+    if not revision:
+        gateway['whisper_revision'] = None
+        return gateway['activate_whisper'](name)
+    if (gateway['whisper_loaded'] == name and gateway['whisper'] is not None
+            and gateway.get('whisper_revision') == revision):
+        return gateway['whisper']
+    from faster_whisper import WhisperModel
+    from faster_whisper.utils import download_model
+    folder = Path(download_model(name, revision=revision))
+    if (folder.parent.name, folder.name) != ('snapshots', revision):
+        raise RuntimeError('Whisper-modellens version stämmer inte.')
+    gateway['clear_whisper']()
+    gateway['whisper'] = WhisperModel(str(folder), **gateway['whisper_arguments']())
+    gateway['whisper_loaded'], gateway['whisper_revision'] = name, revision
+    return gateway['whisper']
+
+
+def cached_revision(name):
+    from faster_whisper.utils import download_model
+    try:
+        folder = Path(download_model(name, local_files_only=True))
+    except Exception:
+        return None
+    return folder.name if folder.parent.name == 'snapshots' else None
+
+
+def requested_revision(handler, name):
+    revision = handler.headers.get('X-SubSynq-Model-Revision')
+    if not revision:
+        return None
+    if name not in CLIP_MODELS:
+        if revision != manifest()[name].get('revision'):
+            raise ValueError('Språkspecialistens version stämmer inte med serverns filer.')
+        return None
+    if len(revision) != 40 or any(c not in '0123456789abcdef' for c in revision):
+        raise ValueError('Ogiltig modellversion.')
+    return revision
+
+
 def activate_reader(reader, gateway):
     from faster_whisper import WhisperModel
     if not ready(reader):
@@ -234,8 +296,86 @@ def activate_reader(reader, gateway):
     return gateway['whisper']
 
 
+def weight_perf(previous, model, started):
+    elapsed = (time.monotonic_ns()-started)//1_000_000
+    return {'loaded': previous is not model, 'load_ms': elapsed if previous is not model else 0}
+
+
+def read_full_track(audio, size, sha, options, inventory_only, gateway, operation):
+    languages = []
+    observations = []
+    with wave.open(str(audio)) as wav:
+        samples, sample_rate = wav.getnframes(), wav.getframerate()
+        duration = samples/sample_rate
+    with operation.model_lock(gateway['whisper_lock']), gateway['track']('whisper-large-v3'):
+        previous = gateway.get('whisper') if gateway.get('whisper_loaded') == 'large-v3' else None
+        started = time.monotonic_ns()
+        model = gateway['activate_whisper']('large-v3')
+        pinned = gateway.get('PRIMARY_SNAPSHOT')
+        revision = Path(pinned).name if pinned else cached_revision('large-v3')
+        perf = weight_perf(previous, model, started)
+        del previous
+        device = actual_device(model, gateway)
+        from full_track_whisper import capture_segment_languages, aligned_prompt_history, language_interval
+        with aligned_prompt_history(model) as history, capture_segment_languages(model), \
+                operation.windows(model, samples):
+            segments, info = model.transcribe(str(audio), **options)
+            segments = operation.segments(segments)
+            if inventory_only:
+                for segment in segments:
+                    if segment.language_probability >= .8 and segment.language not in languages:
+                        languages.append(segment.language)
+                    interval=language_interval(segment,duration)
+                    if interval is not None:observations.append(interval)
+                rows = []
+            else:
+                native = list(segments)
+                rows = gateway['serialize_segments'](native)
+                for row, segment in zip(rows, native):
+                    row.update(language=segment.language, language_probability=segment.language_probability,
+                               all_language_probs=segment.all_language_probs)
+        if abs(float(info.duration)-duration) > .01:
+            raise RuntimeError('Whisper fick inte hela det överförda ljudet.')
+        native_options = getattr(info, 'transcription_options', None)
+        decoder = ({key:getattr(native_options,key) for key in ('beam_size','temperatures',
+                    'compression_ratio_threshold','log_prob_threshold','no_speech_threshold',
+                    'prompt_reset_on_temperature')} if native_options else None)
+    return {'status':'ok', 'device':device, 'segments':rows, 'weight_perf':perf,
+            'model':'large-v3', 'response_schema':'model-response-v1',
+            'role':'inventory' if inventory_only else 'full', 'time_source':'whisper',
+            'language':info.language, 'language_probability':info.language_probability,
+            'duration':info.duration, 'source_bytes':size, 'source_sha256':sha,
+            'samples':samples, 'sample_rate':sample_rate, **({'revision':revision} if revision else {}),
+            'transcribe_calls':1,'generator_exhausted':True,'native_decoder_options':decoder,
+            'prompt_history_resets':history.events if not inventory_only else [],
+            **({'languages':sorted(languages),'language_observations':observations} if inventory_only else {})}
+
+
+def operations(gateway):
+    with OPERATIONS_LOCK:
+        if 'full_operations' not in gateway:
+            from cloud_operations import Operations
+            gateway['full_operations'] = Operations(gateway, read_full_track, max_bytes=MAX_TRACK_BYTES,
+                                                    options=FULL_TRACK_OPTIONS)
+        return gateway['full_operations']
+
+
 def handle(handler, path, gateway):
     try:
+        if path.startswith('/full/operations/'):
+            import cloud_operations
+            cloud_operations.handle(handler, path, operations(gateway), receive)
+            return
+        if operations(gateway).unusable:
+            raise RuntimeError('Molnservern är obrukbar efter ett avbrott som inte kunde slutföras.')
+        if path == '/full/memory':
+            handler.read_body(1)
+            if gateway['DEVICE'] != 'cuda':
+                raise ValueError('CUDA krävs för minneskontrollen.')
+            from parakeet_process import owner_memory, whisper_cuda_memory, idle_cuda_memory
+            handler.respond(200, dict(status='ok', memory=dict(
+                cgroup_after=owner_memory(), cuda=whisper_cuda_memory() or idle_cuda_memory())))
+            return
         if path == '/full/models':
             handler.read_body(1)
             handler.respond(200, {'status':'ok', 'readers':{reader:ready(reader) for reader in manifest()}})
@@ -296,6 +436,7 @@ def handle(handler, path, gateway):
             if not allowed or gateway['DEVICE'] != 'cuda':
                 raise ValueError('Okänd molnklippläsare eller fel enhet.')
             options = parse_options(handler.headers.get('X-SubSynq-Options'), gateway)
+            revision = requested_revision(handler, name)
             with tempfile.NamedTemporaryFile(suffix='.wav') as audio:
                 size, sha = receive(handler, audio.name, gateway['MAX_AUDIO_BYTES'],
                                    expected_sha=handler.headers.get('X-SubSynq-Audio-SHA256'))
@@ -303,57 +444,17 @@ def handle(handler, path, gateway):
                     if (wav.getnchannels(),wav.getsampwidth(),wav.getframerate()) != (1,2,16000):
                         raise ValueError('Molnklippet kräver mono PCM16/16000 Hz.')
                 with gateway['whisper_lock'], gateway['track']('whisper-'+name):
-                    data = run_clip(audio.name, options, name, gateway)
-            handler.respond(200, {**data, 'source_bytes':size, 'source_sha256':sha})
+                    data = run_clip(audio.name, options, name, gateway, *([revision] if revision else []))
+            if data.get('model') != name:
+                raise ValueError('Molnets klipprocess svarade med fel modell.')
+            handler.respond(200, {**data, 'response_schema':'model-response-v1',
+                                  'source_bytes':size, 'source_sha256':sha})
             return
-        if path != '/full/transcribe':
-            raise ValueError('Okänd helfils-/läsaroperation.')
-        inventory_only = handler.headers.get('X-SubSynq-Language-Inventory') == '1'
-        languages = []
-        observations = []
-        options = parse_options(handler.headers.get('X-SubSynq-Options'), gateway)
-        if options != FULL_TRACK_OPTIONS:
-            raise ValueError('Helfilsavläsningen kräver hela originalljudet och native språkbesked.')
-        with tempfile.NamedTemporaryFile(suffix='.wav') as audio:
-            size, sha = receive(handler, audio.name, MAX_TRACK_BYTES,
-                                expected_sha=handler.headers.get('X-SubSynq-Audio-SHA256'))
-            with wave.open(audio.name) as wav:
-                duration = wav.getnframes()/wav.getframerate()
-            with gateway['whisper_lock'], gateway['track']('whisper-large-v3'):
-                model = gateway['activate_whisper']('large-v3')
-                device = actual_device(model, gateway)
-                from full_track_whisper import capture_segment_languages, aligned_prompt_history, language_interval
-                with aligned_prompt_history(model) as history, capture_segment_languages(model):
-                    segments, info = model.transcribe(audio.name, **options)
-                    if inventory_only:
-                        for segment in segments:
-                            if segment.language_probability >= .8 and segment.language not in languages:
-                                languages.append(segment.language)
-                            interval=language_interval(segment,duration)
-                            if interval is not None:observations.append(interval)
-                        rows = []
-                    else:
-                        native = list(segments)
-                        rows = gateway['serialize_segments'](native)
-                        for row, segment in zip(rows, native):
-                            row.update(language=segment.language, language_probability=segment.language_probability,
-                                       all_language_probs=segment.all_language_probs)
-                if abs(float(info.duration)-duration) > .01:
-                    raise RuntimeError('Whisper fick inte hela det överförda ljudet.')
-                native_options = getattr(info, 'transcription_options', None)
-                decoder = ({key:getattr(native_options,key) for key in ('beam_size','temperatures',
-                            'compression_ratio_threshold','log_prob_threshold','no_speech_threshold',
-                            'prompt_reset_on_temperature')} if native_options else None)
-        handler.respond(200, {'status':'ok', 'device':device, 'segments':rows,
-                             'language':info.language, 'language_probability':info.language_probability,
-                             'duration':info.duration, 'source_bytes':size, 'source_sha256':sha,
-                             'transcribe_calls':1,'generator_exhausted':True,'native_decoder_options':decoder,
-                             'prompt_history_resets':history.events if not inventory_only else [],
-                             **({'languages':sorted(languages),'language_observations':observations} if inventory_only else {})})
+        raise ValueError('Okänd helfils-/läsaroperation.')
     except (ValueError, OSError, RuntimeError, KeyError) as error:
         handler.respond(500, {'status':'error','error':str(error)[:500]})
 
 
 if __name__ == '__main__':
-    name, device, signal = sys.argv[1:]
-    serve_requests(int(signal), lambda audio, options: infer_clip(audio, options, name, device))
+    name, device, *pinned, signal = sys.argv[1:]
+    serve_requests(int(signal), lambda audio, options: infer_clip(audio, options, name, device, *pinned))

@@ -8,6 +8,9 @@ RUN pip install --no-cache-dir -c /tmp/constraints-worker.txt \
         nvidia-cudnn-cu12==9.10.2.21 nvidia-cuda-runtime-cu12==12.8.90 \
     && pip check
 RUN echo 'onnx-asr==0.13.0 --hash=sha256:086b6b8caf6986e23d80a992dec4066e4427df315345a0bb0f342002861141cd' | python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r /dev/stdin
+# Separate module path for the MRX subprocess. Keep Whisper's CPU ONNX package intact.
+RUN pip install --no-cache-dir --no-deps --only-binary=:all: --target /opt/mrx-cuda onnxruntime-gpu==1.26.0 \
+    && pip install --no-cache-dir nvidia-cufft-cu12==11.3.3.83 nvidia-curand-cu12==10.3.9.90
 COPY app/ /app/
 COPY ai/ /ai/
 # The image never depends on the file modes of the source tree (a source file whose mode lacked read for everyone once made
@@ -17,5 +20,5 @@ USER subsynq
 # Runtime libraries only: no Torch/Qwen dependency in the Whisper worker.
 ENV HF_HOME=/models/huggingface \
     HF_HUB_DISABLE_TELEMETRY=1 \
-    LD_LIBRARY_PATH=/usr/local/lib/python3.13/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.13/site-packages/nvidia/cudnn/lib:/usr/local/lib/python3.13/site-packages/nvidia/cuda_runtime/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
+    LD_LIBRARY_PATH=/usr/local/lib/python3.13/site-packages/nvidia/cufft/lib:/usr/local/lib/python3.13/site-packages/nvidia/curand/lib:/usr/local/lib/python3.13/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.13/site-packages/nvidia/cudnn/lib:/usr/local/lib/python3.13/site-packages/nvidia/cuda_runtime/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 ENTRYPOINT ["python", "-u", "/ai/worker.py"]

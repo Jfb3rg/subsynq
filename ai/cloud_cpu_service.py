@@ -54,7 +54,7 @@ if DEVICE not in ("cpu", "cuda"):
 MIN_RAM_BYTES = int(float(os.environ.get("SUBSYNQ_CLOUD_MIN_RAM_GIB", "16" if DEVICE == "cpu" else "12")) * 1024 ** 3)
 MIN_VRAM_BYTES = int(float(os.environ.get("SUBSYNQ_CLOUD_MIN_VRAM_GIB", "15")) * 1024 ** 3)
 MAX_AUDIO_BYTES = 32 * 1024 * 1024
-FORWARD_HEADERS = ("Content-Type", "X-SubSynq-Language")
+FORWARD_HEADERS = ("Content-Type", "X-SubSynq-Language", "X-SubSynq-Pair")
 # Exactly the keyword arguments worker.py passes to faster-whisper today.
 # Anything else is refused rather than silently ignored.
 # `hotwords` carries the short sentence-form text of a second reading (app/sentence_form.py), nothing else.
@@ -278,6 +278,26 @@ def ollama_phase(body):
     return "ollama-" + str(request["model"])[:60]
 
 
+def pinned_primary():
+    # Resolve the offline snapshot without allocating a CTranslate2 reader.
+    if os.getenv('SUBSYNQ_DEFER_PRIMARY') != '1':
+        return None
+    try:
+        from pathlib import Path
+        from faster_whisper.utils import download_model
+        folder = Path(download_model('large-v3', local_files_only=True))
+        if (folder.parent.name == 'snapshots' and len(folder.name) == 40
+                and all(c in '0123456789abcdef' for c in folder.name)
+                and all((folder/name).is_file() for name in ('model.bin','config.json','tokenizer.json'))):
+            return str(folder)
+    except Exception:
+        pass
+    return None
+
+
+PRIMARY_SNAPSHOT = pinned_primary()
+
+
 def activate_whisper(name):
     """Return the requested model, swapping out the resident one. Caller holds whisper_lock."""
     global whisper, whisper_loaded
@@ -285,7 +305,8 @@ def activate_whisper(name):
         return whisper
     from faster_whisper import WhisperModel
     clear_whisper()
-    whisper = WhisperModel(name, **whisper_arguments())
+    selected = PRIMARY_SNAPSHOT if name == 'large-v3' and PRIMARY_SNAPSHOT else name
+    whisper = WhisperModel(selected, **whisper_arguments())
     whisper_loaded = name
     return whisper
 
@@ -311,7 +332,10 @@ def release_gpu_memory():
     with whisper_lock:
         had = clear_whisper()
     answer = local_json(QWEN_PORT, "/unload?hard=1", 20, "POST")
-    return {"whisper": had, "qwen": answer.get("restarting") if isinstance(answer, dict) else None}
+    result = {"whisper": had, "qwen": answer.get("restarting") if isinstance(answer, dict) else None}
+    if isinstance(answer, dict) and answer.get('pair_protocol') == 1:
+        result.update(pair_server=answer.get('pair_server'), pair_active=answer.get('pair_active'))
+    return result
 
 
 def load_whisper():
@@ -319,16 +343,20 @@ def load_whisper():
         configure_vad()
     except Exception as error:
         whisper_state.update(status="error", error=f"Silero VAD: {str(error)[:280]}")
-        print(f"Silero VAD kunde inte starta: {error!r}", flush=True)
+        print(whisper_state["error"], flush=True)
         return
     try:
-        with whisper_lock:
-            activate_whisper(WHISPER_NAME)
+        if DEVICE == 'cuda' and os.getenv('SUBSYNQ_DEFER_PRIMARY') == '1':
+            import ctranslate2
+            if 'float16' not in ctranslate2.get_supported_compute_types(DEVICE, 0):
+                raise RuntimeError('CUDA float16')
+        else:
+            with whisper_lock:
+                activate_whisper(WHISPER_NAME)
         whisper_state.update(status="ready", error=None)
-        print(f"Whisper {WHISPER_NAME} och Silero VAD redo på {DEVICE}", flush=True)
     except Exception as error:  # reported through /health, never hidden
         whisper_state.update(status="error", error=str(error)[:300])
-        print(f"Whisper kunde inte laddas: {error!r}", flush=True)
+        print(whisper_state["error"], flush=True)
 
 
 def local_json(port, path, timeout=5, method="GET"):
@@ -402,10 +430,14 @@ def health_report():
     missing = [name for name in REQUIRED_MODELS if name not in present]
     ollama_ready = tags is not None and not missing
     report = {
-        "whisper": whisper_state["status"], "whisper_model": WHISPER_NAME,
+        "whisper": whisper_state["status"], "whisper_model": WHISPER_NAME, "weights_loaded": whisper is not None,
         "qwen": qwen_ready, "ollama": ollama_ready, "missing_models": missing,
         "ram_bytes": ram, "min_ram_bytes": MIN_RAM_BYTES, "device": DEVICE,
     }
+    if PRIMARY_SNAPSHOT:
+        report['language_reader'] = dict(model='large-v3',loaded_from='snapshot',
+            primary_revision=os.path.basename(PRIMARY_SNAPSHOT),
+            runtime=os.getenv('SUBSYNQ_CLOUD_RUNTIME_SHA256'))
     if whisper_state["error"]:
         report["error"] = whisper_state["error"]
     report["bootstrap_step"] = read_states("step")
@@ -451,14 +483,15 @@ def parse_options(header):
 
 
 def serialize_segments(segments):
+    from word_times import seconds
     result = []
     for segment in segments:
         result.append({
-            "start": float(segment.start), "end": float(segment.end), "text": str(segment.text),
+            "start": seconds(segment.start), "end": seconds(segment.end), "text": str(segment.text),
             "no_speech_prob": float(segment.no_speech_prob), "avg_logprob": float(segment.avg_logprob),
             "words": [{
-                "start": None if word.start is None else float(word.start),
-                "end": None if word.end is None else float(word.end),
+                "start": None if word.start is None else seconds(word.start),
+                "end": None if word.end is None else seconds(word.end),
                 "word": str(word.word), "probability": float(word.probability),
             } for word in (segment.words or [])],
         })

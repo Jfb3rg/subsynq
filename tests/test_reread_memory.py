@@ -77,7 +77,10 @@ class MemoryOrderTests(unittest.TestCase):
             stack.enter_context(patch.object(worker, 'reread_whisper', side_effect=lambda name: V2()))
             stack.enter_context(patch.object(worker, 'qwen_health', return_value=True))
             stack.enter_context(patch.object(worker, 'qwen_identify', side_effect=identify))
-            stack.enter_context(patch('subprocess.run', return_value=SimpleNamespace(returncode=0)))
+            def extract(args, **kw):
+                Path(args[-1]).write_bytes(b'clip')
+                return SimpleNamespace(returncode=0)
+            stack.enter_context(patch('specialist_reread.subprocess.run', side_effect=extract))
             stack.enter_context(patch('model_pause.require'))
             changed = specialist_reread.reread(worker, job, rows, [r['id'] for r in rows])
         return events, job, rows, changed

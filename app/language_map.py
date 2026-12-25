@@ -1,8 +1,10 @@
 import math
 
+import language_registry
+
 METHOD = 'whole-track-native-v1'
 MIN_LANGUAGE_PROBABILITY = .8
-LANGUAGE_CODES = frozenset('af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu ha haw he hi hr ht hu hy id is it ja jw ka kk km kn ko la lb ln lo lt lv mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl ps pt ro ru sa sd si sk sl sn so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo zh yue'.split())
+LANGUAGE_CODES = language_registry.CODES
 
 
 def number(value):
@@ -15,8 +17,9 @@ def observation(segment, total):
     start, end = number(segment.get('start')), number(segment.get('end'))
     if start is None or end is None or not 0 <= start < end <= total+.00001:
         raise ValueError('Helfilsavläsningen gav ogiltiga native segmenttider.')
-    language = str(segment.get('detected_language') or segment.get('language') or '').strip().lower()
-    language = {'nb': 'no', 'nob': 'no', 'nno': 'nn'}.get(language, language)
+    raw = segment.get('raw_language') or segment.get('detected_language') or segment.get('language')
+    # An unknown code is kept as it was heard and never becomes a known language.
+    language = language_registry.canonical(raw) or str(raw or '').strip().lower()
     probability = number(segment.get('language_probability'))
     if probability is None or not 0 <= probability <= 1:
         probability = None
@@ -26,6 +29,7 @@ def observation(segment, total):
         and not (silence > .8 and logprob < -1.)
     candidate = usable and language in LANGUAGE_CODES and probability is not None and probability >= MIN_LANGUAGE_PROBABILITY
     return {**segment, 'start': start, 'end': end, 'language_probability': probability,
+            **language_registry.raw_evidence(raw),
             'detected_language': language or None, 'language': language if candidate else None,
             'status': 'candidate' if candidate else 'uncertain', 'confirmed': False}
 
@@ -44,9 +48,10 @@ def summarize(total, readings, *, condition_on_previous_text=True):
     for start, end in zip(cuts, cuts[1:]):
         covered = [r for r in observations if r['start'] <= start and r['end'] >= end]
         languages = {r['language'] for r in covered if r['language']}
-        consistent = bool(covered) and all(r['status'] == 'candidate' for r in covered) and len(languages) == 1
-        status = 'candidate' if consistent else 'conflict' if len(languages) > 1 else 'uncertain'
-        language = next(iter(languages)) if consistent else None
+        distinct = {language_registry.macro(code) for code in languages}      # two names of Norwegian are no conflict
+        consistent = bool(covered) and all(r['status'] == 'candidate' for r in covered) and len(distinct) == 1
+        status = 'candidate' if consistent else 'conflict' if len(distinct) > 1 else 'uncertain'
+        language = next(iter(languages if len(languages) == 1 else distinct)) if consistent else None
         reason = 'native_speech' if consistent else 'no_native_segment' if not covered else 'unresolved_native_language'
         if regions and (regions[-1]['language'], regions[-1]['status'], regions[-1]['reason']) == (language, status, reason):
             regions[-1]['end'] = end

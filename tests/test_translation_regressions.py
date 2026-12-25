@@ -129,7 +129,7 @@ class FinalAttemptRereadTests(unittest.TestCase):
 
 
 class RuleTextTests(unittest.TestCase):
-    def test_the_rules_that_caused_errors_in_jobs_61_and_63_are_narrowed(self):
+    def test_overbroad_rules_are_narrowed(self):
         self.assertIn('never BUD/S', SWEDISH_MEANING_RULE)
         self.assertIn('"Och X då?"', SWEDISH_MEANING_RULE)
         self.assertIn('Iklädd en kvinnas kjol.', SWEDISH_MEANING_RULE)

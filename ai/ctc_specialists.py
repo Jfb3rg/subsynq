@@ -156,6 +156,8 @@ def infer(body,operation,device):
     else:
         items = greedy_items(logits,vocab,spec['blank'],stride)
         text = ' '.join(w['text'] for w in items)
+    from word_times import measured
+    items = [measured(w) for w in items]
     if any(not 0<=w['start']<w['end']<=len(samples)/32000 for w in items):
         raise ValueError('CTC gav ogiltiga uppmätta ordtider.')
     return {'status':'ok','device':device,'model':spec['repo'],'revision':spec['revision'],

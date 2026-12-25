@@ -59,6 +59,22 @@ model_id = None
 last_used = 0.0
 loaded_since_start = False      # a model has been loaded by this process (then a hard unload restarts it)
 model_lock = threading.Lock()
+pairs = None
+pair_init = threading.Lock()
+
+
+def pair_ready():
+    # The cloud bootstrap installs the versioned extension after the first health check.
+    global pairs
+    if not pairs and os.getenv('SUBSYNQ_REUSE_SERVICE') in ('align', 'identify', 'both'):
+        with pair_init:
+            if not pairs:
+                try:
+                    from service_pair import Pairs
+                except ImportError:
+                    return False
+                pairs = Pairs()
+    return pairs is not None
 
 
 def language_model(language):
@@ -222,6 +238,7 @@ def align_text(handler):
 
 
 def result_payload(result):
+    from word_times import seconds
     aligned = getattr(result, "time_stamps", None)
     items = getattr(aligned, "items", aligned or [])
     return {
@@ -230,11 +247,22 @@ def result_payload(result):
         "text": result.text.strip(),
         "items": [{
             "text": str(item_value(item, "text") or ""),
-            "start": float(item_value(item, "start_time")),
-            "end": float(item_value(item, "end_time")),
+            "start": seconds(item_value(item, "start_time")),
+            "end": seconds(item_value(item, "end_time")),
         } for item in items if item_value(item, "start_time") is not None
           and item_value(item, "end_time") is not None],
     }
+
+
+def answer_identity(response, language, payload, path):
+    if response.get('status') == 'ok':
+        checkpoint = language_model(language)[0]
+        response = dict(response, model=checkpoint, model_key='qwen3-asr' if checkpoint == ASR_MODEL else 'qwen3-tamil',
+                        role='qwen-reading' if path == '/transcribe' else 'qwen-identify',
+                        time_source='qwen3-forced-aligner' if path == '/transcribe' and checkpoint == ASR_MODEL else 'none',
+                        generator_exhausted=True, transcribe_calls=1,
+                        device=DEVICE, source_sha256=hashlib.sha256(payload).hexdigest(), source_bytes=len(payload))
+    return response
 
 
 def run_child(path, wav_path, language):
@@ -288,6 +316,8 @@ def child_main(arguments):
         try:
             from parakeet_process import ChildMeter
             meter = ChildMeter(os.environ["SUBSYNQ_QWEN_PERF_FILE"])
+            # Times each from_pretrained of this process separately (ASR, fine-tune, aligner).
+            meter.instrument(load_model, ASR_MODEL)
         except Exception:
             meter = None
     try:
@@ -332,13 +362,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/health":
             self.send_json(404, {"status": "not_found"})
             return
+        pair_ready()
         self.send_json(200, {
-            "status": "ready", "device": DEVICE, "model_loaded": model is not None,
+            "status": "ready", "device": DEVICE, "model_loaded": model is not None or bool(pairs and pairs.health()['pair_active']),
+            **(pairs.health() if pairs else {}),
             "aligner_loaded": model is not None and model.forced_aligner is not None,
             "asr_model": ASR_MODEL, "aligner_model": ALIGNER_MODEL, "language_models": LANGUAGE_MODELS,
         })
 
     def do_POST(self):
+        if pair_ready():
+            return pairs.post(self, globals())
+        return self.ordinary_post()
+
+    def ordinary_post(self):
         global last_used
         route, _, query = self.path.partition("?")
         if route == '/vad':
@@ -356,7 +393,8 @@ class Handler(BaseHTTPRequestHandler):
             with model_lock:
                 release_model()
             hard = "hard=1" in query.split("&") and DEVICE == "cuda" and loaded_since_start
-            self.send_json(200, {"status": "ready", "model_loaded": False, "restarting": hard})
+            self.send_json(200, {"status": "ready", "model_loaded": False, "restarting": hard,
+                                 **(pairs.health() if pairs else {})})
             if hard:
                 restart_process()
             return
@@ -389,6 +427,8 @@ class Handler(BaseHTTPRequestHandler):
                         )[0]
                         response = result_payload(result)
                     last_used = time.monotonic()
+            if self.path in ('/transcribe', '/identify'):
+                response = answer_identity(response, language, payload, self.path)
             self.send_json(200, response)
         except Exception as error:
             print(f"Qwen transcription error: {error!r}", flush=True)

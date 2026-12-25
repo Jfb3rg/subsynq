@@ -106,25 +106,51 @@ def child(model, body):
     return {'status': 'ok', 'device': 'cuda', 'model_sha256': MODEL_SHA256, 'scores': results}
 
 
-def run(model, body):
+def local_child(model, body):
+    sys.path.insert(0, '/opt/mrx-cuda')
+    import onnxruntime as ort
+    from mrx_audio import measures
+    if 'CUDAExecutionProvider' not in ort.get_available_providers():
+        raise RuntimeError('MRX saknar CUDA. Ingen CPU-reserv används.')
+    with Path(model).open('rb') as file:
+        if hashlib.file_digest(file, 'sha256').hexdigest() != MODEL_SHA256:
+            raise RuntimeError('MRX-modellens kontrollsumma stämmer inte.')
+
+    class Network:
+        def run(self, names, inputs):
+            frames = next(iter(inputs.values())).shape[-1]
+            return cuda_session(ort, model, frames).run(names, inputs)
+
+    results = []
+    for pcm, start, end, digest in decode(body):
+        score = measures(Network(), pcm, start, end)
+        results.append({**score, 'sha256': digest, 'start': start, 'end': end})
+    return {'status': 'ok', 'device': 'cuda', 'model_sha256': MODEL_SHA256, 'scores': results}
+
+
+def run(model, body, *, local=False):
     # Let the child own and release all MRX CUDA memory.
     with tempfile.TemporaryDirectory(prefix='mrx-cuda-') as folder:
         source, target = Path(folder) / 'request.json', Path(folder) / 'response.json'
         source.write_bytes(body)
         try:
-            process = subprocess.run([PYTHON, '-u', __file__, str(model), str(source), str(target)], timeout=240)
+            command = [sys.executable if local else PYTHON, '-u', __file__, str(model), str(source), str(target)]
+            if local:
+                command.append('--local')
+            process = subprocess.run(command, timeout=240)
         except subprocess.TimeoutExpired as error:
-            raise RuntimeError('Molnets musikkontroll överskred fyra minuter.') from error
+            raise RuntimeError('CUDA-kontrollen överskred fyra minuter.') from error
         result = json.loads(target.read_text()) if target.is_file() else {}
         if process.returncode or result.get('status') != 'ok':
-            raise RuntimeError(result.get('error') or 'Molnets musikkontroll gav inget svar.')
+            raise RuntimeError(result.get('error') or 'CUDA-kontrollen gav inget svar.')
         return result
 
 
 if __name__ == '__main__':
-    model, source, target = sys.argv[1:]
+    model, source, target = sys.argv[1:4]
     try:
-        answer = child(model, Path(source).read_bytes())
+        measure = local_child if sys.argv[4:] == ['--local'] else child
+        answer = measure(model, Path(source).read_bytes())
     except Exception as error:
         Path(target).write_text(json.dumps({'status': 'error', 'error': str(error)[:450]}))
         raise SystemExit(1)

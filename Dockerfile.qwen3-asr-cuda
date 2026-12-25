@@ -27,6 +27,8 @@ COPY ai/sensevoice.py ai/sensevoice_files.json /ai/
 COPY ai/qwen_asr_service.py ai/qwen_languages.py /ai/
 COPY ai/parakeet_process.py ai/resident_asr.py /ai/
 COPY ai/forced_alignment.py /ai/forced_alignment.py
+COPY ai/word_times.py /ai/word_times.py
+COPY ai/service_pair.py ai/memory_pressure.py /ai/
 COPY ai/ctc_specialists.py ai/ctc_model_files.json /ai/
 COPY ai/qwen3_asr_compare.py /ai/qwen3_asr_compare.py
 RUN chmod -R a+rX /ai

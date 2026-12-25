@@ -5,13 +5,47 @@ from pathlib import Path
 import tempfile
 
 FILE = 'model-pauses.json'
+
+
 class ModelPaused(RuntimeError):
-    pass
+    def __init__(self, message='', model_id=None, name=None):
+        super().__init__(message)
+        self.model_id, self.name = model_id, name
+
+
+class ModelStatusUnknown(RuntimeError):
+    def __init__(self, message='', model_id=None, name=None):
+        super().__init__(message)
+        self.model_id, self.name = model_id, name
+
 
 def catalogue(config):
-    path=Path(config)/'models.json'
-    if not path.exists():path=Path(__file__).with_name('models.json')
-    return json.loads(path.read_text())['models']
+    path = Path(config) / 'models.json'
+    if not path.exists():
+        path = Path(__file__).with_name('models.json')
+    models = json.loads(path.read_text())['models']
+    if not isinstance(models, list) or any(not isinstance(m, dict) or not m.get('id') or not m.get('name')
+                                           or type(m.get('paused', False)) is not bool for m in models):
+        raise ValueError('Ogiltig modellkatalog.')
+    # The manager supports explicitly configured names for the two Ollama roles.
+    from model_manager import ROLE_ENVIRONMENT
+    if any(os.getenv(key, '').strip() for key in ROLE_ENVIRONMENT.values()):
+        from model_manager import configured_specs
+        specs = configured_specs({'models': models}, os.environ)
+        original = {model['id']: model for model in models}
+        # Selecting an existing Ollama model for another role does not
+        # rename the displaced model or transfer its pause to the shared one.
+        installed_names = {m['name'] for m in models if m.get('kind') == 'ollama'}
+        models = []
+        for spec in specs:
+            row = original.get(spec.id)
+            if spec.kind == 'ollama' and spec.name in installed_names:
+                if row is not None:
+                    models.append(row)
+            else:
+                models.append(dict(row or dict(id=spec.id, kind=spec.kind, role=spec.role), name=spec.name))
+    return models
+
 
 def choices(config):
     try:data=json.loads((Path(config)/FILE).read_text())
@@ -38,22 +72,42 @@ def set_paused(config,model_id,value):
         finally:
             if os.path.exists(name):os.unlink(name)
 
-def require(config,*,model_id=None,name=None):
-    for model in catalogue(config):
-        if (model_id is not None and model['id']==model_id) or (name is not None and model['name']==name):
-            if paused(model,config):
-                raise ModelPaused(f"{model.get('label',model['name'])} är pausad. Återuppta modellen under Modeller för att köra jobbet.")
+def _choice(config, model_id, name):
+    from model_availability import valid_status
+    try:
+        models = catalogue(config)
+        selected = choices(config)
+    except (OSError, ValueError, TypeError, KeyError):
+        return 'unknown', {}
+    if not valid_status({'models': models}):
+        return 'unknown', {}
+    matches = [m for m in models if (model_id is not None or name is not None)
+               and (model_id is None or m['id'] == model_id) and (name is None or m['name'] == name)]
+    if not matches:
+        return 'unsupported', {}
+    if len(matches) > 1:
+        return 'unknown', {}
+    model = matches[0]
+    value = selected.get(model['id'], model.get('paused', False))
+    return ('paused' if value else 'active'), model
+
+
+def state(config, *, model_id=None, name=None):
+    return _choice(config, model_id, name)[0]
+
+
+def require(config, *, model_id=None, name=None, strict=False):
+    current, model = _choice(config, model_id, name)
+    if current == 'unknown' or (strict and current == 'unsupported'):
+        raise ModelStatusUnknown(f"Pausstatus för {name or model_id} kan inte läsas. Kontrollera Modeller.", model_id, name)
+    if current == 'paused':
+        label = model.get('label', model['name'])
+        raise ModelPaused(f"{label} är pausad. Återuppta modellen under Modeller för att köra jobbet.",
+                          model['id'], model['name'])
+
 
 def overlay(status,config):
-    selected=choices(config)
-    defaults={m['id']:m.get('paused',False) for m in catalogue(config)}
-    models=[]
-    for model in status.get('models',[]):
-        value=selected.get(model['id'],model.get('paused',defaults.get(model['id'],False)))
-        enabled = model.get('enabled', True)
-        if model.get('optional'):
-            model = {**model, 'pack_enabled': enabled}
-        elif model['id'] in selected and not model.get('inactive'):
-            enabled = True
-        models.append({**model, 'paused': value, 'enabled': enabled and not value})
-    return {**status,'models':models}
+    from model_manager import read_only_models
+    from model_availability import read_switches
+    from model_status import resolve
+    return resolve(status, catalogue(config), choices(config), read_switches(config), read_only=read_only_models())

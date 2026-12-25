@@ -1,12 +1,13 @@
 """Inspect container metadata without transcoding or modifying media."""
 import json
 import logging
+import math
 import re
 import subprocess
 
 ENTRIES = (
-    "format=duration,bit_rate"
-    ":stream=index,codec_type,codec_name,profile,width,height,r_frame_rate,avg_frame_rate,"
+    "format=duration,bit_rate,start_time"
+    ":stream=index,start_time,codec_type,codec_name,profile,width,height,r_frame_rate,avg_frame_rate,"
     "bit_rate,pix_fmt,bits_per_raw_sample,color_transfer,channels,channel_layout"
     ":stream_tags=language,title,BPS"
     ":stream_disposition=default,forced,hearing_impaired,comment,visual_impaired,attached_pic"
@@ -21,6 +22,14 @@ def _number(value):
     except (TypeError, ValueError):
         return None
     return number if number > 0 else None
+
+
+def _start(item):
+    try:
+        value = float(item.get("start_time"))
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def _frame_rate(stream):
@@ -84,6 +93,7 @@ def probe_media(path):
                     "height": stream.get("height"), "fps": _frame_rate(stream),
                     "bit_rate": int(bit_rate) if bit_rate else None,
                     "bit_depth": _bit_depth(stream), "hdr": _hdr_label(stream),
+                    "start_seconds": _start(stream),
                 })
                 continue
             if kind not in tracks:
@@ -96,10 +106,12 @@ def probe_media(path):
                 "hearing_impaired": bool(flags.get("hearing_impaired")),
                 "commentary": bool(flags.get("comment")),
                 "visual_impaired": bool(flags.get("visual_impaired")),
+                **({"start_seconds": _start(stream)} if kind == "audio" else {}),
             })
         total_bit_rate = _number(data.get("format", {}).get("bit_rate"))
         return {"status": "ok", "duration_seconds": data.get("format", {}).get("duration"),
                 "bit_rate": int(total_bit_rate) if total_bit_rate else None,
+                "start_seconds": _start(data.get("format", {})),
                 "video": video, **tracks}
     except subprocess.TimeoutExpired:
         return {"status": "error", "message": "Analysen tog för lång tid. Skanna igen för att försöka på nytt."}

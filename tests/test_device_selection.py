@@ -47,11 +47,11 @@ class DeviceSelectionTests(unittest.TestCase):
         probe.assert_not_called()
 
     def test_cpu_job_forces_ollama_cpu_without_mutating_input(self):
-        request = {'model': 'reviewer', 'options': {'num_ctx': 8192, 'num_gpu': 20}}
+        request = {'model': 'gemma4:12b', 'options': {'num_ctx': 8192, 'num_gpu': 20}}
         with patch.object(worker.MODEL_JOB, 'device', 'cpu', create=True), \
                 patch.object(worker.MODEL_JOB, 'job_id', None, create=True), \
                 patch.object(worker.urllib.request, 'urlopen', return_value=io.BytesIO(
-                    b'{"done_reason":"stop","response":"{}"}')) as opening, patch('builtins.print'):
+                    b'{"done":true,"model":"gemma4:12b","done_reason":"stop","response":"{}"}')) as opening, patch('builtins.print'):
             worker.call_ollama(request)
         sent = json.loads(opening.call_args.args[0].data)
         self.assertEqual(sent['options'], {'num_ctx': 8192, 'num_gpu': 0, 'use_mmap': True})
@@ -60,7 +60,7 @@ class DeviceSelectionTests(unittest.TestCase):
     def send(self, device, request):
         gpu = bool(device and device.startswith('cloud-') and not device.startswith('cloud-cpu-'))
         replies = ([{'done': True}, {'models': [{'name': 'reviewer', 'size': 1000, 'size_vram': 1000}]}]
-                   if gpu else []) + [{'done_reason': 'stop', 'response': '{}'}]
+                   if gpu else []) + [{'model': request['model'], 'done': True, 'done_reason': 'stop', 'response': '{}'}]
         with patch.object(worker.MODEL_JOB, 'device', device, create=True), \
                 patch.object(worker.MODEL_JOB, 'job_id', None, create=True), \
                 patch.object(worker, 'TRANSLATE_URL', 'https://example/token/ollama/api/generate'), \

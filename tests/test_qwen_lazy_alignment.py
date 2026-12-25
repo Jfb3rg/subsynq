@@ -152,8 +152,13 @@ class QwenRequestMemoryTests(unittest.TestCase):
         payload = {'status': 'ok', 'language': 'English', 'text': 'hi', 'items': []}
         self.service.run_child = lambda path, wav, language: calls.append((path, language)) or payload
         with patch.object(self.service, 'load_model', side_effect=AssertionError('parent loaded a model')):
-            self.assertEqual(self.post('/transcribe'), (200, payload))
-            self.assertEqual(self.post('/identify'), (200, payload))
+            for endpoint in ('/transcribe', '/identify'):
+                status, response = self.post(endpoint)
+                self.assertEqual(status, 200)
+                self.assertEqual({k: response[k] for k in payload}, payload)
+                self.assertEqual(response['model'], self.service.ASR_MODEL)
+                self.assertEqual(response['device'], self.service.DEVICE)
+                self.assertEqual(len(response['source_sha256']), 64)
         self.assertEqual(calls, [('/transcribe', None), ('/identify', None)])
 
     def test_a_child_failure_becomes_a_clear_500(self):

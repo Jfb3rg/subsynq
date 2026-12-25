@@ -46,7 +46,7 @@ class SecondRereadTests(unittest.TestCase):
                         row = source[target]
                         text = 'Another sentence was heard here.'
                         evidence = record(row, [text] * 3)
-                        evidence.update(decision='ersatt', candidate=text, start=row['start'], end=row['end'])
+                        evidence.update(applied=True, decision='ersatt', candidate=text, start=row['start'], end=row['end'])
                         job['reread_rows'].append(evidence)
                         row['source'] = text
                         return [target]

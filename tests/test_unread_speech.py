@@ -154,7 +154,8 @@ class ReadTests(unittest.TestCase):
     def test_an_empty_reading_adds_nothing_and_stops_nothing(self):
         rows_ = []
         summary, _, _, _ = self.run_read({'text': '', 'items': []}, rows_, decoded=[])
-        self.assertEqual((summary['rows'], summary['empty']), (0, 1))
+        # E4/A12: the short read and the one longer attempt (now the same for every specialist language) were both empty.
+        self.assertEqual((summary['rows'], summary['empty'], summary['long_retries']), (0, 2, 1))
         self.assertEqual(rows_, [])
 
     def test_empty_french_retry_is_reported_as_french_without_generalist(self):
@@ -213,7 +214,7 @@ class ReadTests(unittest.TestCase):
     def test_a_reading_the_timing_rejects_is_noted_and_the_job_goes_on(self):
         rows_ = []
         summary, _, models, plan = self.run_read({'text': 'x', 'items': [{}]}, rows_, error=ValueError('ogiltiga ordtider'))
-        self.assertEqual((summary['rows'], summary['rejected']), (0, 1))
+        self.assertEqual((summary['rows'], summary['rejected']), (0, 2))       # E4/A12: short read and the common longer attempt
         self.assertEqual(plan['readings'][0]['status'], 'rejected')
         models.release_whisper.assert_called()
 
@@ -221,7 +222,7 @@ class ReadTests(unittest.TestCase):
         rows_ = [row(824., 825.9)]
         new = {'start': 825.5, 'end': 827.0, 'source': 'Bonjour.', 'asr_words': []}
         summary, _, _, _ = self.run_read({'text': 'Bonjour.', 'items': [{}]}, rows_, decoded=[new])
-        self.assertEqual((len(rows_), summary['rows'], summary['dropped_overlapping']), (1, 0, 1))
+        self.assertEqual((len(rows_), summary['rows'], summary['dropped_overlapping']), (1, 0, 2))    # both attempts dropped, never squeezed
 
     def test_a_cancelled_job_is_never_swallowed(self):
         worker = Mock()

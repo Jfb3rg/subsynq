@@ -159,11 +159,12 @@ class ReadyLanguageTests(unittest.TestCase):
         self.assertIsNone(language_packs.ready("it", self.STATUS, "cpu"))
         self.assertIsNone(language_packs.ready("fr", {"models": []}, "cpu"))
 
-    def test_the_status_is_read_from_the_config_folder_and_a_missing_or_broken_file_decides_nothing(self):
+    def test_a_missing_or_broken_file_does_not_authorize_pack_use(self):
         with tempfile.TemporaryDirectory() as folder:
-            self.assertIsNone(language_packs.ready("fr", language_packs.load(folder), "cpu"))
+            self.assertFalse(language_packs.ready("fr", language_packs.load(folder), "cpu"))
             Path(folder, "models-status.json").write_text("{trasig")
-            self.assertIsNone(language_packs.ready("fr", language_packs.load(folder), "cpu"))
+            self.assertFalse(language_packs.ready("fr", language_packs.load(folder), "cpu"))
+            Path(folder, "models.json").write_text(json.dumps(self.STATUS))
             Path(folder, "models-status.json").write_text(json.dumps(self.STATUS))
             self.assertTrue(language_packs.ready("fr", language_packs.load(folder), "cpu"))
 
@@ -258,6 +259,7 @@ class StandardPageOrderTests(unittest.TestCase):
 class SwitchFileWinsTests(unittest.TestCase):
     def write(self, folder, enabled, status=None):
         Path(folder, "language-packs.json").write_text(json.dumps({"enabled": enabled}))
+        Path(folder, "models.json").write_text(json.dumps(status or ReadyLanguageTests.STATUS))
         Path(folder, "models-status.json").write_text(json.dumps(status or ReadyLanguageTests.STATUS))
 
     def test_the_pipeline_follows_the_switch_not_an_old_status(self):
@@ -275,6 +277,7 @@ class SwitchFileWinsTests(unittest.TestCase):
 
     def test_without_a_switch_file_the_status_is_used_as_it_is(self):
         with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "models.json").write_text(json.dumps(ReadyLanguageTests.STATUS))
             Path(folder, "models-status.json").write_text(json.dumps(ReadyLanguageTests.STATUS))
             self.assertTrue(language_packs.ready("fr", language_packs.load(folder), "cpu"))
 

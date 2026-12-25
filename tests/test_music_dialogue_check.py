@@ -77,7 +77,7 @@ class MusicRoutingTests(unittest.TestCase):
         import region_routing as routing
         from language_inventory import METHOD
 
-        for device in ('cpu', 'cloud-vast'):
+        for device in ('cpu', 'nvidia-cuda', 'cloud-vast'):
             with self.subTest(device=device), tempfile.TemporaryDirectory() as work:
                 source = Path(work) / 'whole-selected-track.wav'
                 with wave.open(str(source), 'wb') as sound:
@@ -92,8 +92,8 @@ class MusicRoutingTests(unittest.TestCase):
                 known = {**undecided(22., 26., context_start=22., context_end=26.),
                          'status': 'candidate', 'language': 'en'}
                 worker = Mock(STANDARD_PIPELINE=False, GENERALIST_FALLBACK_ENABLED=True,
-                              LANGUAGE_UNIT_CACHE_DIR=None, native_whisper=SimpleNamespace(DEVICE_ID='local-gpu'))
-                models = Mock(remote=None if device == 'cpu' else Mock())
+                              LANGUAGE_UNIT_CACHE_DIR=None, native_whisper=SimpleNamespace(DEVICE_ID='nvidia-cuda'))
+                models = Mock(remote=Mock() if device.startswith('cloud-') else None)
                 models.qwen.side_effect = lambda method, paths, *a: [{'language': 'en'} for _ in paths]
                 worker.whisper_language_batch.side_effect = lambda m, d, paths, **k: [
                     {'language': 'en', 'probability': .97} for _ in paths]
@@ -104,7 +104,9 @@ class MusicRoutingTests(unittest.TestCase):
                     return {**item, 'qwen': qwen, 'whisper': whisper}
                 def evidence(_, active_job, *args):
                     active_job['language_routing']['word_evidence'] = {'checked': 1}
-                def reviewed(worker_arg, job_arg, audio_arg, units_arg, *, remote):
+                expected_device = device
+                def reviewed(worker_arg, job_arg, audio_arg, units_arg, *, remote, device):
+                    self.assertEqual(device, expected_device)
                     self.assertIs(remote, models.remote)
                     return [{**uncertain, 'status': 'no_identified_speech', 'basis': UNVERIFIED_DIALOGUE}, known], {'recognized': 1}
 

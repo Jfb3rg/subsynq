@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
+import server
 from server import (
     queue_webhook_media, remap_root, render_media_settings_content, resolve_webhook_media,
     resolve_webhook_media_per_root,
@@ -117,7 +118,7 @@ class QueueWebhookMediaTests(unittest.TestCase):
                     patch("server.enqueue_job") as enqueue:
                 reason = queue_webhook_media(media, ignore_existing=True)
             probe.assert_not_called()
-            enqueue.assert_called_once_with(unittest.mock.ANY, str(media), media.name)
+            enqueue.assert_called_once_with(unittest.mock.ANY, str(media), media.name, origin='webhook', expected_video=server.publication.video_id(media), ignore_existing=True, scanned_item=unittest.mock.ANY)
         self.assertIsNone(reason)
 
     def test_queues_a_fresh_file(self):
@@ -127,7 +128,7 @@ class QueueWebhookMediaTests(unittest.TestCase):
             with patch("server.probe_media", return_value={"status": "ok", "subtitle": []}), \
                     patch("server.enqueue_job") as enqueue:
                 reason = queue_webhook_media(media, ignore_existing=False)
-            enqueue.assert_called_once_with(unittest.mock.ANY, str(media), media.name)
+            enqueue.assert_called_once_with(unittest.mock.ANY, str(media), media.name, origin='webhook', expected_video=server.publication.video_id(media), ignore_existing=False, scanned_item=unittest.mock.ANY)
         self.assertIsNone(reason)
 
 

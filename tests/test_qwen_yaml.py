@@ -31,7 +31,20 @@ class QwenYamlTests(unittest.TestCase):
         package = cloud_runtime.package()
         lock = json.loads(package['payload'])[LOCK]
         self.assertEqual(lock, Path(languages.__file__).with_name(LOCK).read_text())
-        self.assertIn(repr(LOCK), package['gateway_hook'])
+        # The gateway authenticates the whole manifest. Exercise its actual
+        # installer instead of searching for a duplicate filename in the hook.
+        namespace = {}
+        exec(package['gateway_hook'], namespace)
+        handler = type('Handler', (), {'do_POST': Mock(), 'do_GET': Mock()})
+        request = Mock()
+        request.route.return_value = '/runtime'
+        request.read_body.return_value = package['payload']
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+                'os.environ', SUBSYNQ_CLOUD_RUNTIME_SHA256=package['sha256']):
+            namespace['install_runtime_gateway']({'Handler': handler}, root)
+            handler.do_POST(request)
+            request.respond.assert_called_once_with(200, {'status': 'ok', 'runtime_sha256': package['sha256']})
+            self.assertEqual((Path(root)/LOCK).read_text(), lock)
         self.assertIn('ruamel.yaml.clib==0.2.15', lock)
         self.assertIn('python_version < "3.13"', lock)
         self.assertEqual(lock.count('--hash=sha256:'), 4)

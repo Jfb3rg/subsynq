@@ -1615,6 +1615,11 @@ def remove_adjacent_phrase_overlap(base, v3_rows, v2_rows, *, minimum_words=4, s
     return rows, changes
 
 
+def _known_boundary(first, second):
+    from speech_timing import boundary_between
+    return boundary_between(first, second) is not None
+
+
 _TITLE_ROWS = frozenset({'mr', 'mrs', 'ms', 'miss', 'dr', 'prof', 'mister', 'herr', 'frau', 'fru', 'doktor', 'sir', 'madam'})
 
 
@@ -1629,8 +1634,11 @@ def join_title_rows(merged, *, maximum_gap=.5, maximum_length=7.0):
         row = rows[index]
         following = rows[index + 1] if index + 1 < len(rows) else None
         tokens = _normalized(str(row.get('text', ''))).split()
+        # A16: the name may open with a quote or an inverted mark ("«Gunn»", "¿Gunn?"): the first LETTER must be a capital. A known speaker or
+        # language change between the rows (speech_timing.boundary_between) is never joined, whatever the gap.
+        first = next((char for char in str(following.get('text', '')) if char.isalpha()), '') if following is not None else ''
         if (following is not None and len(tokens) == 1 and tokens[0] in _TITLE_ROWS and -.1 <= following['start'] - row['end'] <= maximum_gap
-                and str(following.get('text', '')).lstrip()[:1].isupper() and following['end'] - row['start'] <= maximum_length):
+                and first.isupper() and following['end'] - row['start'] <= maximum_length and not _known_boundary(row, following)):
             combined = dict(following)
             combined['start'] = row['start']
             combined['text'] = f"{str(row['text']).strip()} {str(following['text']).strip()}"

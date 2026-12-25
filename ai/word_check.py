@@ -1,4 +1,5 @@
 from collections import Counter
+from word_times import seconds as word_seconds
 import gc
 import hashlib
 import math
@@ -9,9 +10,11 @@ from pathlib import Path
 from asr_consensus import normalized
 from cloud_runtime import CloudRequestError
 from region_routing import pcm_clip
+from language_readers import READERS, GENERALIST
 from specialist_reread import PROTECTED_KEYS, witness_allowed, _paused
 from language_gaps import whisper_language
 from source_vote import core, english_negation, vote_substitution
+from meaning_guard import is_negation, meaning_change
 from specialist_translation import language_code
 
 
@@ -33,10 +36,8 @@ GUARD = GUARD_MODE in ('1','apply','report')
 if GUARD:
     MODE = 'report' if 'report' in (MODE, GUARD_MODE) else 'apply'
 
-# Acoustic families. Variants of one family never count as independent of each other.
-FAMILIES = {'whisper-large-v2': 'whisper', 'whisper-large-v3': 'whisper', 'nb-norwegian': 'whisper',
-            'nb-whisper': 'whisper', 'whisper': 'whisper', 'qwen3-asr': 'qwen', 'qwen': 'qwen',
-            'parakeet': 'parakeet', 'parakeet-en': 'parakeet', 'pianissimo': 'parakeet'}
+# Acoustic families: one shared catalogue with the ordinary vote (app/model_families.py, E3/A09).
+from model_families import FAMILIES, family  # noqa: E402  (re-exported)
 NORWEGIAN = frozenset(('no', 'nb', 'nn', 'norwegian', 'bokmål', 'bokmal', 'nynorsk'))
 RISK_ORDER = ('isolated', 'reply', 'conflict', 'language', 'edge', 'uncertain_word')
 PER_TYPE = 2
@@ -89,7 +90,11 @@ def gpu_witness(worker, models, device, request, clip, *args):
         return models.qwen(request, clip, *args)
     if not qwen_on_gpu(worker):
         raise GpuUnverified('gpu_witness_unverified', 'Qwen-vittnet körs inte på verifierad CUDA.')
-    result = models.qwen(request, clip, *args)
+    from model_response import InvalidResponse
+    try:
+        result = models.qwen(request, clip, *args)
+    except InvalidResponse as error:
+        raise GpuUnverified('gpu_witness_unverified', str(error)) from error
     stamped = result.get('device') if isinstance(result, dict) else None
     if (stamped is not None and stamped != 'cuda') or not qwen_on_gpu(worker):
         raise GpuUnverified('gpu_witness_unverified', 'Qwen-vittnets enhet kunde inte verifieras efter läsningen.')
@@ -98,19 +103,12 @@ def gpu_witness(worker, models, device, request, clip, *args):
 
 def witness_whisper(worker, device):
     if device != LOCAL_GPU:
+        if str(device).startswith('cloud-') and not worker.cloud_base_url():
+            raise RuntimeError('Molnanslutning saknas för omläsning. Ingen lokal reserv används.')
         return worker.reread_whisper('large-v2')
+    worker.require_active_model(model_id='whisper-large-v2')
     with worker.performance.stage('load', 'large-v2', 'loads'):
         return worker.native_whisper.load_model('large-v2', 'cuda')
-
-
-def family(reader):
-    name = str(reader or '').strip().lower()
-    if name in FAMILIES:
-        return FAMILIES[name]
-    for prefix in ('whisper', 'nb-', 'qwen', 'parakeet'):
-        if name.startswith(prefix):
-            return FAMILIES.get(prefix.rstrip('-'), 'whisper')
-    return name or None
 
 
 def spoken_language(value):
@@ -122,6 +120,8 @@ def spoken_language(value):
 
 def choose_witness(worker, lang):
     if lang in NORWEGIAN:
+        if os.getenv('SUBSYNQ_PIANO') != '1':
+            return None, 'witness_disabled'
         try:
             import pianissimo_reader  # noqa: F401
         except ImportError:
@@ -263,7 +263,7 @@ def guard_replacement(row, rows, evidence, other, witness, witness_family):
         return None, 'semantic_hazard'
     for token in [tok for j in diff for tok in (before[j],after[j])]:
         if (any(c.isdigit() for c in token) or english_negation(token) or core(token) in NEGATIONS
-                or (k and token[:1].isupper())):
+                or is_negation(token) or (k and token[:1].isupper())):
             return None, 'semantic_hazard'
     if any(t[:1].isupper() for t in before[1:]+after[1:]) or any(any(c.isdigit() for c in t) for t in after):
         return None, 'semantic_hazard'
@@ -281,6 +281,8 @@ def guard_replacement(row, rows, evidence, other, witness, witness_family):
             return None, 'timing'
     if any(not (row['start']-.00001 <= w['start'] < w['end'] <= row['end']+.00001) or (j and words[j-1]['end'] > w['start']) for j, w in enumerate(words)):
         return None, 'timing'
+    if meaning_change(old, text, row.get('source_language')):
+        return None, 'semantic_hazard'        # E3/A09: the shared meaning check, also for an agreeing phrase
     timed = [dict(w, text=t) for w, t in zip(words, after)]
     return dict(source=text, asr_words=timed, source_reader='whisper-large-v2',
                 source_language=lang if language_change else row['source_language'],
@@ -326,7 +328,7 @@ def measured_words(segment, start, end, offset):
     words = []
     weak = False
     for w in segment.words or []:
-        a, b = round(offset+w.start, 3), round(offset+w.end, 3)
+        a, b = offset + word_seconds(w.start), offset + word_seconds(w.end)
         if not (start <= a < b <= end and (not words or words[-1]['end'] <= a)):
             return [], 'word_bounds'
         score = getattr(w, 'probability', None)
@@ -357,9 +359,9 @@ def replacement(row, rows, evidence, qwen):
     # Prefer abstention on semantic hazards, even with agreeing readers.
     protected = set("ikke inte nej nei ingen inga inget aldri aldrig no not never none without only".split())
     def anchors(s):
-        return Counter(core(w) for i,w in enumerate(s.split()) if core(w) in protected or english_negation(w)
+        return Counter(core(w) for i,w in enumerate(s.split()) if core(w) in protected or english_negation(w) or is_negation(w)
                        or any(c.isdigit() for c in w) or (i and w[:1].isupper() and s == old))
-    if anchors(old) != anchors(text) or any(t[:1].isupper() for t in old.split()[1:]):
+    if anchors(old) != anchors(text) or meaning_change(old, text, row.get('source_language')) or any(t[:1].isupper() for t in old.split()[1:]):
         return None
     other = [r['source'] for r in rows if r is not row]
     if len(old.split()) == len(text.split()):
@@ -548,6 +550,9 @@ def run(worker, job, models, device, rows, plan, second_state, *, shared=False):
                     rec['reads'] += 1
                     stats['model_reads'] += 1
                     stats['audio_seconds'] += right-left
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+                    from model_checks import guard
+                    guard(worker, model_id='whisper-large-v2')
                     segments, info = model.transcribe(str(path), language=None, beam_size=5, temperature=0,
                                                       condition_on_previous_text=False, word_timestamps=True)
                     segments = list(segments)
@@ -580,9 +585,10 @@ def run(worker, job, models, device, rows, plan, second_state, *, shared=False):
                     words = [] if issue else measured
                     if GUARD and issue:
                         rec['measurement'] = issue
-                    # Stable unhinted English across two crops merits an independent
-                    # diagnostic even if the word times fail. Never edit from this alone.
-                    if words or (previous and lang == 'en' and row['source_language'] != lang):
+                    # A stable switch can merit diagnosis even if the word times fail.
+                    if words or (previous and row['source_language'] != lang):
+                        from specialist_reread import witness_validation
+                        rec['validation'] = witness_validation(model, info, device, path, seg.text, digest)
                         rec['witness_window'] = [left,right]
                         if GUARD and not words and measured and previous:
                             # Only pass a complete, stable hypothesis to the timing diagnostic.
@@ -639,7 +645,7 @@ def run(worker, job, models, device, rows, plan, second_state, *, shared=False):
             if proposal:
                 rec['status'] = 'candidate'
                 if MODE == 'apply':
-                    job.setdefault('_word_proposals', {})[fingerprint(row)] = (proposal, rec)
+                    save_proposal(job, row, proposal, rec, device, other)
             elif (evidence[1] == row['source_language']
                   and normalized(evidence[0]) == normalized(other.get('text') or '') == normalized(row['source'])
                   and whisper_language(other.get('language')) == evidence[1]):
@@ -708,7 +714,7 @@ def guarded(worker, job, models, device, rows, row, rec, clip, evidence, *, prep
     if proposal:
         rec['status'] = 'candidate'
         if MODE == 'apply':
-            job.setdefault('_word_proposals', {})[fingerprint(row)] = (proposal, rec)
+            save_proposal(job, row, proposal, rec, device, other, timed=timed)
         return
     if why != 'language_change' or rec.get('decision') not in ('times_incomplete', 'times_disagree'):
         rec['decision'] = why
@@ -717,6 +723,16 @@ def guarded(worker, job, models, device, rows, row, rec, clip, evidence, *, prep
     if (evidence[1] == spoken_language(row['source_language']) and other.get('language') == evidence[1]
             and same_text and normalized(evidence[0]) == normalized(row['source'])):
         rec['status'] = 'confirmed'
+
+
+def save_proposal(job, row, proposal, record, device, other, *, timed=False):
+    from model_families import verified_vote
+    record['verified_support'] = verified_vote(
+        row.get('source_reader'), proposal.get('source_language') or row.get('source_language'), device,
+        dict(name='whisper-large-v2', validation=record.get('validation')),
+        dict(other, name=record.get('witness', 'qwen3-asr')), timed=timed,
+        original_language=row.get('source_language'))
+    job.setdefault('_word_proposals', {})[fingerprint(row)] = (proposal, record)
 
 
 def apply(job, rows, reviewed):
@@ -731,6 +747,8 @@ def apply(job, rows, reviewed):
         elif item and GUARD and any(r is not row and r['start'] < row['end'] and r['end'] > row['start']
                                     for r in rows):
             item[1].update(status='not_applied', decision='overlap')
+        elif item and (item[1].get('verified_support') or {}).get('mode') != 'verified':
+            item[1].update(status='report_only', decision='unverified_support')
         elif item:
             result, record = item
             row.update(result)

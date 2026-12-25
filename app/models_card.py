@@ -4,7 +4,6 @@ import os
 from datetime import datetime, timezone
 from html import escape
 import re
-from pathlib import Path
 
 from i18n import t
 from model_manager import read_only_models
@@ -14,17 +13,32 @@ STALE_SECONDS = 15 * 60
 
 def load_status(config):
     try:
-        data = json.loads((Path(config) / "models-status.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        from model_status import load
+        status = load(config)
+    except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
-    if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+    if not isinstance(status, dict) or not isinstance(status.get('models'), list) or any(not isinstance(m, dict) for m in status['models']):
         return None
-    from language_packs import with_switches
-    data = with_switches(data, config)
-    if os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard':
-        from model_pause import overlay
-        return overlay(data,config)
-    return data
+    if status.get('status_error') and not status['models']:
+        # Nothing to show per model (missing or unreadable inventory): the public form stays as before, None, so the page says no status is available,
+        # /api/models serves {} and no caller can mistake it for a list of usable models.
+        return None
+    return status
+
+
+def _availability(model, status=None):
+    from model_availability import decide
+    return decide(model, status if isinstance(status, dict) else {}, 'cpu')
+
+
+def _read_only(status=None):
+    # Either source saying read-only locks the storage controls; neither can unlock what the other locks.
+    return read_only_models() or bool(isinstance(status, dict) and status.get('read_only'))
+
+
+def _blocked(model, status=None):
+    from model_availability import UNKNOWN, UNSUPPORTED
+    return _availability(model, status) in (UNKNOWN, UNSUPPORTED)
 
 
 def needs_banner(status):
@@ -42,6 +56,8 @@ def _age_seconds(status, now=None):
 
 
 def _state_text(model, lang):
+    if model.get("status_unknown"):
+        return t("models_state_unknown", lang)
     if model.get("inactive") and model.get("state") in ("present", "pending"):
         disk = t("models_on_disk" if model["state"] == "present" else "models_off_disk", lang)
         return (t("models_state_paused", lang) + " · " if model.get("paused") else "") + disk
@@ -164,11 +180,15 @@ def _standard_function(model):
                 model.get('role'), (5, 0, 'models_function_unknown'))
 
 
-def _pause_button(model, token, lang):
-    if not model.get("id"):
+def _pause_button(model, token, lang, status=None):
+    from model_availability import UNKNOWN, UNSUPPORTED
+    state = _availability(model, status)
+    if not model.get("id") or state == UNSUPPORTED:
         return ""
-    value = "0" if model.get("paused") else "1"
-    label = t("models_resume" if model.get("paused") else "models_pause", lang)
+    # With an unknown status only the safe direction is offered: pausing never lets a model run, resuming could.
+    resume = model.get("paused") is True and state != UNKNOWN
+    value = "0" if resume else "1"
+    label = t("models_resume" if resume else "models_pause", lang)
     return ("<form action='/models/pause' method='post' style='display:inline'>"
             f"<input type='hidden' name='token' value='{escape(token,quote=True)}'>"
             f"<input type='hidden' name='id' value='{escape(str(model['id']),quote=True)}'>"
@@ -184,30 +204,34 @@ def _locked_button(label, lang, danger=False):
             f"title='{hint}' aria-describedby='model-lock-note'>{escape(t(label, lang))}</button>")
 
 
-def _language_switch(model, token, lang, pack):
-    """Pause acts on a single model. Changing a language affects the full pack."""
+def _language_switch(model, token, lang, pack, status=None):
     if not model.get("optional") or not model.get("language"):
         return ""
     fields = (f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
               f"<input type='hidden' name='language' value='{escape(str(model['language']), quote=True)}'>")
+    if any(_blocked(m, status) for m in [model, *pack]):
+        # The whole pack is switched and removed together, so one uncertain member locks it (the row says why). Only the safe direction stays:
+        # switching the language off keeps every file and never lets a model run; nothing is switched on, fetched or removed.
+        return _pack_off_form(fields, lang)
     enabled = model.get("pack_enabled", model.get("enabled"))
     installed = [m for m in pack if m.get("state") == "present"]
     form = "<form action='/models/pack' method='post'>" + fields
+    locked = _read_only(status)
     if not enabled:
         missing = [m for m in pack if m not in installed]
         confirm = ""
-        if missing and not read_only_models():
+        if missing and not locked:
             gb = round(sum(float(m.get('size_gb') or 0) for m in missing), 1)
             prompt = escape(t("models_pack_enable_confirm", lang).format(gb=gb), quote=True)
             confirm = f' onclick="return confirm(this.dataset.prompt)" data-prompt="{prompt}"'
         label = t("models_download" if missing else "models_activate", lang)
         switch = (form + "<input type='hidden' name='enabled' value='1'>"
                   f"<button class='small-button' type='submit'{confirm}>{escape(label)}</button></form>")
-        if missing and read_only_models():
+        if missing and locked:
             switch = _locked_button("models_download", lang)
         if model not in installed:
             return switch
-        return switch + _disk_button(model, token, lang)
+        return switch + _disk_button(model, token, lang, status)
 
     form += "<input type='hidden' name='enabled' value='0'>"
     if not installed:
@@ -216,7 +240,7 @@ def _language_switch(model, token, lang, pack):
     keys = "".join(f"<input type='hidden' name='remove' value='{escape(str(m.get('kind', '')) + '|' + str(m.get('name', '')), quote=True)}'>"
                    for m in pack)
     title = escape(t("models_remove_pack", lang))
-    if read_only_models():
+    if locked:
         remove = _locked_button("models_pack_remove", lang, danger=True)
         remove += f"<p class='model-lock-note'>{escape(t('models_read_only', lang))}</p>"
     else:
@@ -230,17 +254,24 @@ def _language_switch(model, token, lang, pack):
             + remove + "</dialog>")
 
 
-def _storage_action(model, token, lang):
+def _pack_off_form(fields, lang):
+    return ("<form action='/models/pack' method='post'>" + fields + "<input type='hidden' name='enabled' value='0'>"
+            f"<button type='submit' class='small-button'>{escape(t('models_pack_disable', lang))}</button></form>")
+
+
+def _storage_action(model, token, lang, status=None):
     # Older, static inventories have no inactive field. Use their display group for previews only.
-    preview = read_only_models() and _standard_function(model)[2] == "models_function_inactive"
+    preview = _read_only(status) and _standard_function(model)[2] == "models_function_inactive"
     if not (model.get("inactive") or preview) or model.get("state") not in ("present", "pending", "error"):
         return ""
-    return _disk_button(model, token, lang)
+    return _disk_button(model, token, lang, status)
 
 
-def _disk_button(model, token, lang):
+def _disk_button(model, token, lang, status=None):
+    if _blocked(model, status):
+        return ""
     remove = model["state"] == "present"
-    if read_only_models():
+    if _read_only(status):
         return _locked_button("models_pack_remove" if remove else "models_fetch", lang, danger=remove)
     action, field = ("remove", "key") if remove else ("update", "fetch")
     key = escape(model.get("kind", "") + "|" + model.get("name", ""), quote=True)
@@ -254,21 +285,57 @@ def _disk_button(model, token, lang):
             f"{escape(label)}</button></form>")
 
 
-def _actions(model, token, lang, models):
+def _actions(model, token, lang, models, status=None):
     pack = [m for m in models if m.get('optional') and m.get('language') == model.get('language')]
-    return f"<div class='mactions'>{_pause_button(model, token, lang)}{_language_switch(model, token, lang, pack)}{_storage_action(model, token, lang)}</div>"
+    blocked = ''
+    if _blocked(model, status) or (model.get('optional') and any(_blocked(m, status) for m in pack)):
+        blocked = f"<small class='muted model-blocked'>{escape(t('models_actions_blocked', lang))}</small>"
+    return (f"<div class='mactions'>{_pause_button(model, token, lang, status)}{_language_switch(model, token, lang, pack, status)}"
+            f"{_storage_action(model, token, lang, status)}{blocked}</div>")
 
 
-def _row_state(model, lang):
-    """Report pause, installation and language-pack state independently."""
-    if model.get("paused"):
+def _disk_text(model, lang):
+    state = model.get("state")
+    if state == "present":
+        return t("models_on_disk", lang)
+    if state == "downloading":
+        percent = model.get("percent")
+        return t("models_state_downloading", lang) + (f" {percent} %" if percent is not None else "")
+    if state == "error":
+        return t("models_download_error", lang)
+    if state in ("pending", "missing", "absent"):
+        return t("models_off_disk", lang)
+    return ""
+
+
+def _row_state(model, lang, status=None):
+    from model_availability import READY, INSTALLING, PAUSED, UNKNOWN, UNSUPPORTED
+    state = _availability(model, status)
+    disk = _disk_text(model, lang)
+    if state == READY:
+        return t("models_state_present", lang)
+    if state == INSTALLING:
+        if _read_only(status) and model.get("state") != "downloading":
+            return " · ".join(p for p in (t("models_reason_read_only_missing", lang), disk) if p)
         return _state_text(model, lang)
-    if model.get("optional") and not model.get("enabled"):
-        return t("models_pack_off_disk", lang) if model.get("state") == "present" else t("models_pack_off", lang)
-    return _state_text(model, lang)
+    if state == UNKNOWN:
+        parts = [t("models_state_unknown", lang)]
+    elif state == UNSUPPORTED:
+        parts = [t("models_reason_unsupported", lang)]
+    else:
+        parts = [t("models_state_paused", lang)] if state == PAUSED else []
+        if model.get("optional") and not model.get("pack_enabled", model.get("enabled")):
+            parts.append(t("models_pack_off_disk" if model.get("state") == "present" else "models_pack_off", lang))
+            disk = ""                   # the pack text already says whether the files are on the disk
+        elif model.get("inactive"):
+            if state != PAUSED:         # a paused inactive model keeps its function column and group as the role reason
+                parts.append(t("models_reason_inactive", lang))
+        elif not parts:
+            parts.append(t("models_reason_disabled", lang))
+    return " · ".join(p for p in (*parts, disk) if p)
 
 
-def _model_table_body(models, lang, standard, token=""):
+def _model_table_body(models, lang, standard, token="", status=None):
     ordered = sorted(models, key=lambda model: _standard_function(model)[:2]) if standard else models
     rows, previous_group = [], None
     for model in ordered:
@@ -285,9 +352,9 @@ def _model_table_body(models, lang, standard, token=""):
             purpose = str(model.get('used_by', ''))
         rows.append(
             f"<tr><td>{escape(str(model.get('label', '')))}<br><small class='muted'>{escape(str(model.get('name', '')))}</small></td>"
-            f"<td class='muted' data-tags='{_filters(model)}'>{escape(purpose)}</td>"
-            f"<td>{escape(str(model.get('size_gb', '')))} GB</td><td>{escape(_row_state(model, lang))}</td>"
-            f"<td>{_version_text(model, lang)}{_actions(model, token, lang, models) if standard else ''}</td></tr>")
+            f"<td class='muted' data-tags='{_filters(model, status)}'>{escape(purpose)}</td>"
+            f"<td>{escape(str(model.get('size_gb', '')))} GB</td><td data-model-state>{escape(_row_state(model, lang, status))}</td>"
+            f"<td>{_version_text(model, lang)}{_actions(model, token, lang, models, status) if standard else ''}</td></tr>")
     body = ''.join(rows)
     return body + '</tbody>' if standard and models else '<tbody>' + body + '</tbody>'
 
@@ -309,15 +376,23 @@ def _wanted(model):
     return not model.get('inactive') and (not model.get('optional') or model.get('pack_enabled', model.get('enabled', True)))
 
 
-def _filters(model):
+def _filters(model, status=None):
+    from model_availability import READY, INSTALLING, PAUSED, UNKNOWN, UNSUPPORTED
+    state = _availability(model, status)
     tags = []
     if model.get('state') == 'present':
         tags.append('installed')
-    if model.get('paused'):
+    if state == PAUSED:
         tags.append('paused')
-    if _wanted(model) and model.get('state') in ('error', 'pending', 'downloading'):
+    if state not in (READY, INSTALLING):
+        tags.append('unavailable')
+    if state in (UNKNOWN, UNSUPPORTED) or (state == INSTALLING and _read_only(status) and model.get('state') != 'downloading') \
+            or (_wanted(model) and model.get('state') in ('error', 'pending', 'downloading')):
         tags.append('attention')
     return ' '.join(tags)
+
+
+_FILTERS = ('all', 'installed', 'paused', 'unavailable', 'attention')
 
 
 def _toolbar(lang):
@@ -325,42 +400,44 @@ def _toolbar(lang):
     filters = ''.join(
         f"<button type='button' data-filter='{key}' aria-pressed='{'true' if key == 'all' else 'false'}'>"
         f"{escape(t('models_' + key, lang))}</button>"
-        for key in ('all', 'installed', 'paused', 'attention'))
+        for key in _FILTERS)
     return ("<div class='model-tools' data-model-tools>"
             f"<input type='search' aria-label='{search}' placeholder='{search}' autocomplete='off'>"
             f"<div class='model-tabs'>{filters}</div></div>"
             f"<p data-model-empty hidden>{escape(t('models_empty', lang))}</p>")
 
 
-def _model_card(model, models, lang, standard, token):
+def _model_card(model, models, lang, standard, token, status=None):
+    from model_availability import READY, INSTALLING, PAUSED, UNKNOWN, UNSUPPORTED
     label = escape(str(model.get('label', '')))
     language = escape(str(model.get('language', '')).upper()).replace('/', '/<wbr>')
     icon = language or ("<svg viewBox='0 0 24 24' width='20' height='20' fill='none' stroke='currentColor' "
                         "stroke-linecap='round' stroke-width='2'><path d='M4 10v4m4-8v12m4-15v18m4-14v10m4-7v4'/></svg>")
     purpose = t(_standard_function(model)[2], lang) if standard else str(model.get('used_by', ''))
     state = model.get('state')
-    text = _row_state(model, lang)
+    decided = _availability(model, status)
+    text = _row_state(model, lang, status)          # the same words as the table row: cards and table never disagree
     tone = 'idle'
-    if model.get('paused'):
+    if decided in (UNKNOWN, UNSUPPORTED):
+        tone = 'error'
+    elif decided == PAUSED:
         tone = 'paused'
-    elif _wanted(model):
+    elif decided == READY:
+        tone = 'ready'
+    elif decided == INSTALLING:
         if state == 'error':
             tone, text = 'error', t('models_download_error', lang)
-        elif state == 'present':
-            tone = 'ready'
         elif state == 'downloading':
             tone, text = 'loading', t('models_state_downloading', lang)
-    elif model.get('optional'):
-        text = t('models_on_disk' if state == 'present' else 'models_disabled', lang)
     detail = escape(str(model.get('detail') or '')) if state == 'error' else ''
     version = _version_text(model, lang)
-    actions = _actions(model, token, lang, models) if standard else ''
+    actions = _actions(model, token, lang, models, status) if standard else ''
     size_gb = float(model.get('size_gb') or 0)
     size = f'{size_gb * 1000:g} MB' if size_gb < 1 else f'{size_gb:.3g} GB'
     if lang == 'sv':
         size = size.replace('.', ',')
     return ("<div class='mcard'>"
-            f"<span class='msymbol' aria-hidden='true' data-tags='{_filters(model)}'>{icon}</span>"
+            f"<span class='msymbol' aria-hidden='true' data-tags='{_filters(model, status)}'>{icon}</span>"
             f"<details class='mname'><summary>{label}</summary>"
             f"<small class='muted'>{escape(str(model.get('name', '')))}</small> · {version}"
             f"<div class='error'>{detail}</div></details>"
@@ -370,7 +447,7 @@ def _model_card(model, models, lang, standard, token):
 
 
 
-def render_model_groups(models, lang="sv", standard=None, token=""):
+def render_model_groups(models, lang="sv", standard=None, token="", status=None):
     if standard is None:
         standard = os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard'
     if standard:
@@ -388,7 +465,7 @@ def render_model_groups(models, lang="sv", standard=None, token=""):
     for label_key, name in order:
         if not groups[name]:
             continue
-        cards = "".join(_model_card(m, members, lang, standard, token) for m in groups[name])
+        cards = "".join(_model_card(m, members, lang, standard, token, status) for m in groups[name])
         blocks.append(f"<div class='mgroup'><h3>{escape(t(label_key, lang))}</h3><div class='mgrid'>{cards}</div></div>")
     return f"<div class='model-groups'>{''.join(blocks)}</div>" if blocks else ""
 
@@ -419,6 +496,10 @@ def render_models_page(status, token, lang="sv", requested=""):
                f"<h2>{escape(t('models_page_heading', lang))}</h2>"+render_storage_summary(lang)+"</div>")
     if not status:
         return (f"<div class='card'>{heading}<p class='muted'>{escape(t('models_page_no_status', lang))}</p></div>")
+    status_problem = _status_problem(status, lang)
+    if status.get('status_error') and not status.get('models'):
+        return (f"<div class='card'>{heading}{status_problem}"
+                f"<p class='muted'>{escape(t('models_page_no_status', lang))}</p></div>")
     standard = os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard'
     models = list(status.get("models", [])) if standard else [m for m in status.get("models", []) if not m.get("optional")]
     # Older saved catalogues may still contain the original experiment label.
@@ -426,23 +507,23 @@ def render_models_page(status, token, lang="sv", requested=""):
               if m.get("id") == "translategemma-translation" and m.get("name") == "translategemma:12b"
               and re.fullmatch(r"TranslateGemma 12B \(\w+\.\d+ översättning\)", str(m.get("label", "")))
               else m for m in models]
-    rows = _model_table_body(models, lang, standard, token)
-    groups_html = render_model_groups(models, lang, standard, token)
-    errors = "".join(f"<p class='error'>{escape(t('models_catalogue_error', lang).format(error=e))}</p>"
-                     for e in status.get("catalogue_errors", []))
+    rows = _model_table_body(models, lang, standard, token, status)
+    groups_html = render_model_groups(models, lang, standard, token, status)
+    errors = status_problem + "".join(f"<p class='error'>{escape(t('models_catalogue_error', lang).format(error=e))}</p>"
+                                      for e in status.get("catalogue_errors", []))
     notices = ""
     if requested in _REQUEST_NOTICE:
         notices += f"<p class='success' role='status'>{escape(t(_REQUEST_NOTICE[requested], lang))}</p>"
     if status.get("notice"):
         notices += f"<p class='success' role='status'>{escape(str(status['notice']))}</p>"
     footer = render_models_banner(status, lang)
-    snapshot = [[m.get("id"), m.get("state"), m.get("update")] for m in status.get("models", [])]
-    snapshot = escape(json.dumps([status.get('state'), status.get('notice'), snapshot], separators=(',', ':'), ensure_ascii=False), quote=True)
-    locked = read_only_models()
+    snapshot = escape(json.dumps(status_snapshot(status), separators=(',', ':'), ensure_ascii=False), quote=True)
+    fields = escape(json.dumps(SNAPSHOT_FIELDS, separators=(',', ':')), quote=True)
+    locked = _read_only(status)
     lock_note = (f"<p class='model-lock-note' id='model-lock-note'>{escape(t('models_read_only', lang))}</p>"
                  if locked else "")
     listed = (
-        f"<div class='card model-library' data-model-library='{snapshot}'>{heading}"
+        f"<div class='card model-library' data-model-library='{snapshot}' data-model-fields='{fields}'>{heading}"
         f"<details class='model-about'><summary>{escape(t('models_about', lang))}</summary>"
         f"<p class='muted'>{escape(t('models_standard_intro' if standard else 'models_page_intro', lang))}</p>"
         f"<p class='muted'>{escape(t('models_page_source', lang).format(path=status.get('source') or '–'))}</p>"
@@ -453,8 +534,8 @@ def render_models_page(status, token, lang="sv", requested=""):
         f"<th>{escape(t('models_col_version', lang))}</th></tr></thead>"
         f"{rows}</table></div>")
 
-    # --- newer versions
-    available = [m for m in models if m.get("update") == "available"]
+    # --- newer versions (never offered for a model whose status cannot be confirmed: an update replaces its files)
+    available = [m for m in models if m.get("update") == "available" and not _blocked(m, status)]
     checked = status.get("update_checked_at") or ""
     token_field = f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
     check_form = ("<form action='/models/update' method='post' style='display:inline'>" + token_field
@@ -502,11 +583,38 @@ def render_models_page(status, token, lang="sv", requested=""):
                + f"<table><tbody>{boxes}</tbody></table>"
                f"<p><button type='submit' class='danger small-button' onclick=\"return confirm('{confirm}')\">"
                f"{escape(t('models_remove_button', lang))}</button></p></form></div>")
-    if locked:
-        # Keep all sections visible without providing any live storage controls.
+    if locked or status.get("status_error"):
+        # Keep all sections visible without providing any live storage controls (read-only storage, or a status that cannot be read).
         update = f"<fieldset class='model-preview' disabled>{update}</fieldset>"
         old = f"<fieldset class='model-preview' disabled>{old}</fieldset>"
     return listed + ('' if standard else render_language_packs(status, token, lang)) + update + old + footer
+
+
+# What the page shows depends on these fields; the page script compares the same list from /api/models and reloads when any of them changes.
+SNAPSHOT_FIELDS = ("id", "state", "update", "paused", "enabled", "pack_enabled", "inactive", "status_unknown", "unsupported")
+
+
+def status_snapshot(status):
+    status = status if isinstance(status, dict) else {}
+    models = status.get("models") if isinstance(status.get("models"), list) else []
+    return [status.get("state"), status.get("notice"), status.get("status_error"), status.get("read_only"),
+            [[m.get(key) for key in SNAPSHOT_FIELDS] if isinstance(m, dict) else None for m in models]]
+
+
+def _status_problem(status, lang):
+    from model_availability import UNKNOWN
+    if status.get("status_error"):
+        causes = [t(key, lang) for flag, key in (("pause_error", "models_status_error_pauses"), ("packs_error", "models_status_error_packs"))
+                  if status.get(flag)]
+        return f"<p class='error' role='alert'>{escape(' '.join([*causes, t('models_status_error', lang)]))}</p>"
+    html = ""
+    unknown = sum(1 for m in status.get("models") or [] if isinstance(m, dict) and _availability(m, status) == UNKNOWN)
+    if unknown:
+        html += f"<p class='error' role='alert'>{escape(t('models_status_unknown_rows', lang).format(count=unknown))}</p>"
+    missing = [str(name) for name in status.get("missing_ids") or [] if name]
+    if missing:
+        html += f"<p class='error'>{escape(t('models_status_missing', lang).format(names=', '.join(missing)))}</p>"
+    return html
 
 
 _LANGUAGE_NAMES = {
@@ -531,10 +639,25 @@ def render_language_packs(status, token, lang="sv"):
         return ""
     token_field = f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
     blocks = []
+    locked = _read_only(status)
     for language, models in groups:
         size = round(sum(float(m.get("size_gb") or 0) for m in models), 1)
-        enabled = all(m.get("enabled") for m in models)
+        # The pack switch itself; `enabled` is also false while a model is paused, and a pause is not a switched-off pack.
+        enabled = all(m.get("pack_enabled", m.get("enabled")) for m in models)
         on_disk = [m for m in models if m.get("state") == "present"]
+        name = _LANGUAGE_NAMES.get(language, {}).get(lang) or language
+        listing = "".join(f"<li>{escape(str(m.get('label', '')))} <small class='muted'>{escape(str(m.get('name', '')))} · "
+                          f"{escape(str(m.get('size_gb', '')))} GB</small></li>" for m in models)
+        if any(_blocked(m, status) for m in models):
+            # Neither switched nor removed on an uncertain basis; the local disk stays visible.
+            state = t("models_state_unknown", lang) + (" · " + t("models_on_disk", lang) if on_disk else "")
+            blocks.append(f"<div class='language-pack' style='padding:12px 0;border-top:1px solid var(--bd)'>"
+                          f"<strong>{escape(name)}</strong> <small class='muted'>{escape(str(size))} GB · <span data-pack-state>{escape(state)}</span></small>"
+                          f"<ul class='muted' style='margin:4px 0 10px;padding-left:18px'>{listing}</ul>"
+                          f"<p class='muted'>{escape(t('models_actions_blocked', lang))}</p>"
+                          + _pack_off_form(token_field + f"<input type='hidden' name='language' value='{escape(language, quote=True)}'>", lang)
+                          + "</div>")
+            continue
         if enabled:
             state = (_state_text(models[0], lang) if len(models) == 1 else
                      _state_text(next((m for m in models if m.get("state") != "present"), models[0]), lang))
@@ -554,15 +677,12 @@ def render_language_packs(status, token, lang="sv"):
             remove = ("<form action='/models/remove' method='post' style='display:inline'>" + token_field + keys
                       + f"<button type='submit' class='danger small-button' onclick=\"return confirm('{confirm}')\">"
                       f"{escape(t('models_pack_remove', lang))}</button></form>")
-        if read_only_models() and not enabled:
+        if locked and not enabled:
             if len(on_disk) < len(models):
                 switch = _locked_button("models_pack_enable", lang)
             if on_disk:
                 remove = _locked_button("models_pack_remove", lang, danger=True)
-        name = _LANGUAGE_NAMES.get(language, {}).get(lang) or language
-        listing = "".join(f"<li>{escape(str(m.get('label', '')))} <small class='muted'>{escape(str(m.get('name', '')))} · "
-                          f"{escape(str(m.get('size_gb', '')))} GB</small></li>" for m in models)
-        # Stacked blocks, not a table: a row of buttons beside four columns is cut off on a phone (390/360 px).
+
         blocks.append(f"<div class='language-pack' style='padding:12px 0;border-top:1px solid var(--bd)'>"
                       f"<strong>{escape(name)}</strong> <small class='muted'>{escape(str(size))} GB · <span data-pack-state>{escape(state)}</span></small>"
                       f"<ul class='muted' style='margin:4px 0 10px;padding-left:18px'>{listing}</ul>"

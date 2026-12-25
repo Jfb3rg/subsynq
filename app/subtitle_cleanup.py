@@ -1,15 +1,13 @@
-"""Find old .srt files and move them to a recoverable trash ("Städa undertexter").
-
-Nothing here ever deletes a file directly. Selected subtitles are moved to
-<config>/trash/<batch>/ together with a manifest, so a batch can be put back
-or the trash emptied later. Only real (non-symlink) *.srt files below the
-media roots can be touched; video files are never considered.
-"""
+import contextlib
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
+import subtitle_publication as publication
+import subtitle_trash
+from subtitle_publication import locked
 import tempfile
 import threading
 import time
@@ -35,35 +33,61 @@ def classify(name):
     return "ai" if "ai" in tokens[1:] else "other"
 
 
+# Tokens that may sit between a video's name and ".srt" besides the language: variants, SubSynq's ".ai" and SubSynq's ".preview" marker.
+TARGET_FLAGS = SIDECAR_FLAGS | {"preview"}
+# Scans whose duplicate keys use the full video identity carry this marker. Older cached scans compared names without the video's
+# extension (MKV and MP4 with the same name looked like duplicates), so their duplicate counts are not trusted by the filter.
+IDENTITY_VERSION = 2
+
+
 def guess_language(name):
-    tokens = name.lower()[:-len(".srt")].split(".")
-    for token in tokens[1:]:
-        language = _language_class(token)
-        if language:
-            return language
-    return ""
+    tokens = name.lower()[:-len(".srt")].split(".")[1:]
+    while tokens and tokens[-1] in TARGET_FLAGS:
+        tokens.pop()
+    return (_language_class(tokens[-1]) or "") if tokens else ""
+
+
+def _matching_videos(srt_name, filenames):
+    lowered = srt_name.lower()[:-len(".srt")]
+    candidates = []
+    for name in filenames:
+        video = name.lower()
+        if Path(video).suffix not in VIDEO_EXTENSIONS:
+            continue
+        for identity in (video, Path(video).stem):
+            if lowered == identity or lowered.startswith(identity + "."):
+                candidates.append((identity, name))
+    if not candidates:
+        return set(), []
+    longest = max(len(identity) for identity, _ in candidates)
+    owners = {name for identity, name in candidates if len(identity) == longest}
+    tokens = lowered[longest:].strip(".").split(".") if len(lowered) > longest else []
+    return owners, tokens
+
+
+def ambiguous_subtitle(name, filenames):
+    owners, tokens = _matching_videos(name, filenames)
+    return len(owners) > 1 or len({_language_class(token) for token in tokens} - {None}) > 1
+
+
+def video_identity(srt_name, filenames):
+    owners, tokens = _matching_videos(srt_name, filenames)
+    if len(owners) != 1:
+        return None
+    languages = {_language_class(token) for token in tokens} - {None}
+    if len(languages) != 1 or not all(_language_class(token) or token in TARGET_FLAGS for token in tokens):
+        return None
+    return owners.pop(), tokens
 
 
 def duplicate_key(srt_name, directory, filenames):
-    """Key shared by subtitles for the same video, language and variant ('' if it cannot be told).
-
-    Forced/SDH/etc. variants are kept apart, but SubSynq's own ".ai" tag is not a
-    variant: Film.sv.srt and Film.ai.sv.srt count as the same Swedish subtitle.
-    Only Swedish and English are recognised, same as the rest of the app.
-    """
-    lowered = srt_name.lower()[:-len(".srt")]
-    matching = [Path(name).stem.lower() for name in filenames
-                if Path(name).suffix.lower() in VIDEO_EXTENSIONS
-                and (lowered == Path(name).stem.lower() or lowered.startswith(Path(name).stem.lower() + "."))]
-    if not matching:
+    found = video_identity(srt_name, filenames)
+    if not found:
         return ""
-    stem = max(matching, key=len)
-    tokens = lowered[len(stem):].strip(".").split(".") if lowered != stem else []
-    languages = {_language_class(token) for token in tokens} - {None}
-    if len(languages) != 1:
-        return ""
-    flags = sorted(token for token in tokens if token in SIDECAR_FLAGS - {"ai"})
-    return "|".join([str(directory), stem, languages.pop(), ",".join(flags)])
+    video, tokens = found
+    language = ({_language_class(token) for token in tokens} - {None}).pop()
+    flags = sorted(token for token in tokens if token in TARGET_FLAGS - {"ai"})
+    return "|".join([str(directory), video.lower(), language, ",".join(flags)])
 
 
 def has_video_sibling(srt_name, filenames):
@@ -138,6 +162,7 @@ def scan_srt(roots):
                     "problems": inspect_srt(path),
                     "rewrap": needs_rewrap(path) if is_subsynq_subtitle(filename) else False,
                     "dup_key": duplicate_key(filename, directory, files),
+                    "identity": IDENTITY_VERSION, "ambiguous": ambiguous_subtitle(filename, files),
                 })
     group_sizes = {}
     for item in items:
@@ -148,16 +173,19 @@ def scan_srt(roots):
     return items
 
 
-def write_atomically(target, text):
-    """Replace `target` in one step. The temporary file has its own unique name: with one shared name, two saves at the same
-    moment (several scan clicks) both wrote it and the first rename took it from the other ("cleanup-scan.json.tmp" not found)."""
+def write_atomically(target, text, *, durable=False):
     target = Path(target)
     descriptor, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text)
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
         os.chmod(name, 0o644)       # mkstemp creates 0600; the saved file stays readable like a normally created one
         os.replace(name, target)
+        if durable:
+            publication._sync_parent(target)
     except BaseException:
         try:
             os.unlink(name)
@@ -247,22 +275,21 @@ AI_NAME_SUFFIX =re.compile(r"\.(?:ai\.[a-z]{2,3}|[a-z]{2,3}\.ai)$", re.IGNORECAS
 
 
 def mark_stale(items, jobs):
-    """Flag SubSynq's own subtitles whose video was replaced after they were made.
-
-    Uses the size/mtime fingerprint the completed job recorded when it wrote
-    the subtitle. Other subtitles have no such record, so they stay unflagged.
-    """
-    by_stem = {str(Path(media_path).with_suffix("")): job for media_path, job in jobs.items()}
+    by_stem = {}
+    for media_path, job in jobs.items():
+        by_stem.setdefault(str(Path(media_path).with_suffix("")), []).append(job)
     for item in items:
         item["stale"] = False
-        if item["kind"] != "ai":
+        if item["kind"] != "ai" or item.get("ambiguous"):
             continue
         stem = AI_NAME_SUFFIX.sub("", item["name"][:-len(".srt")])
         if isolated():
             media = preview_media_for_subtitle(item['path'])
             job = jobs.get(str(media)) if media else None
         else:
-            job = by_stem.get(str(Path(item["path"]).parent / stem))
+
+            owners = by_stem.get(str(Path(item["path"]).parent / stem), [])
+            job = owners[0] if len(owners) == 1 else None
         if (not job or job.get("status") != "completed"
                 or job.get("media_size_bytes") is None or job.get("media_mtime_ns") is None):
             continue
@@ -280,6 +307,8 @@ def apply_filters(items, filters, now=None):
     needle = filters["q"].lower()
     result = []
     for item in items:
+        if item.get("ambiguous"):
+            continue
         # "Videon bytt", "trasig" and "dubblett" are problem filters: when any is
         # ticked the item must match every ticked one and the type filter is ignored
         # (the stale check only matches SubSynq's own files, which the default
@@ -289,7 +318,7 @@ def apply_filters(items, filters, now=None):
                 continue
             if filters["broken"] and not item.get("problems"):
                 continue
-            if filters["dupes"] and not item.get("dups"):
+            if filters["dupes"] and (not item.get("dups") or item.get("identity") != IDENTITY_VERSION):
                 continue
         elif filters["kind"] != "all" and item["kind"] != filters["kind"]:
             continue
@@ -321,30 +350,69 @@ def checked_path(path, roots):
     raise ValueError("Filen ligger utanför mediamapparna")
 
 
-def trash_files(paths, roots, trash_dir, now=None):
-    """Move subtitles into a new trash batch. Returns (batch_id, moved, failed)."""
-    trash_dir = Path(trash_dir)
+def _new_batch(trash_dir, now):
     stamp = datetime.fromtimestamp(now or time.time()).strftime("%Y%m%d-%H%M%S")
     batch_id, counter = stamp, 0
     while (trash_dir / batch_id).exists():
         counter += 1
         batch_id = f"{stamp}-{counter}"
-    batch = trash_dir / batch_id
-    moved, failed, entries = 0, [], []
-    for path in dict.fromkeys(paths):
-        try:
-            source, root = checked_path(path, roots)
-            destination = batch / root.name / source.relative_to(root)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            size = source.stat().st_size
-            shutil.move(str(source), str(destination))
-            entries.append({"original": str(source), "trashed": str(destination), "size": size})
-            moved += 1
-        except (ValueError, OSError) as error:
-            failed.append((str(path), str(error)))
-    if entries:
-        (batch / "manifest.json").write_text(json.dumps({"files": entries}), encoding="utf-8")
-    return batch_id, moved, failed
+    return batch_id, trash_dir / batch_id
+
+
+def _checked_target(path, roots):
+    source, root = checked_path(path, roots)
+    if ambiguous_subtitle(source.name, os.listdir(source.parent)):
+        raise ValueError("Undertextens video eller målspråk är tvetydigt.")
+    return source, root
+
+
+def _plan_entry(batch, source, root, **extra):
+    return {"original": str(source), "trashed": str(batch / root.name / source.relative_to(root)),
+            "size": source.stat().st_size, "sha256": publication.digest(source), "identity": subtitle_trash.identity(source),
+            "held": str(source.with_name(f".subsynq-{secrets.token_hex(16)}.held")), **extra}
+
+
+def trash_files(paths, roots, trash_dir, now=None):
+    with subtitle_trash.guard(trash_dir) as trash_dir:
+        subtitle_trash.settle(trash_dir)
+        batch_id, batch = _new_batch(trash_dir, now)
+        plan, moved, failed = [], [], []
+        for path in dict.fromkeys(paths):
+            try:
+                source, root = _checked_target(path, roots)
+                with locked(source.parent):
+                    plan.append((path, _plan_entry(batch, source, root)))
+            except (ValueError, OSError) as error:
+                failed.append((str(path), str(error)))
+        if not plan:
+            return batch_id, 0, failed
+        batch.mkdir()
+        subtitle_trash.write_manifest(batch, [entry for _, entry in plan], state="moving")
+        unclear = False
+        for path, entry in plan:
+            source, destination = Path(entry["original"]), Path(entry["trashed"])
+            try:
+                with locked(source.parent):
+                    _checked_target(path, roots)
+                    if subtitle_trash.identity(source) != entry["identity"]:
+                        raise ValueError("Undertexten har ändrats. Den är kvar på sin plats.")
+                    subtitle_trash.store(source, destination, entry["sha256"], batch)
+                    subtitle_trash.remove_original(source, Path(entry["held"]), entry["sha256"])
+                moved.append(entry)
+            except (ValueError, OSError) as error:
+                failed.append((str(path), str(error)))
+                try:
+                    if subtitle_trash.settle_entry(entry):
+                        moved.append(entry)
+                except (ValueError, OSError):
+                    unclear = True
+        if unclear:
+            return batch_id, len(moved), failed
+        if moved:
+            subtitle_trash.write_manifest(batch, moved)
+        else:
+            subtitle_trash.discard(batch)
+        return batch_id, len(moved), failed
 
 
 # SubSynq names its own subtitles Film.ai.sv.srt (Film.sv.ai.srt in older versions). classify() calls every name with an "ai" token "ai", which
@@ -388,48 +456,121 @@ def _sha(text):
 
 
 def rewrap_files(paths, roots, trash_dir, now=None):
-    """Lay out SubSynq's own subtitles (".ai." files) with at most two lines of 42 characters, like a newly written one. The original is first
-    copied into a new trash batch, so "Restore" brings it back; a file that already fits, or cannot be read as SRT, is left as it is.
-    Returns (batch_id, changed, unchanged, failed)."""
-    trash_dir = Path(trash_dir)
-    stamp = datetime.fromtimestamp(now or time.time()).strftime("%Y%m%d-%H%M%S")
-    batch_id, counter = stamp, 0
-    while (trash_dir / batch_id).exists():
-        counter += 1
-        batch_id = f"{stamp}-{counter}"
-    batch = trash_dir / batch_id
-    changed, unchanged, failed, entries = 0, 0, [], []
-    for path in dict.fromkeys(paths):
-        try:
-            source, root = checked_path(path, roots)
-            if not written_by_subsynq(source):
-                raise ValueError("Bara SubSynqs egna undertexter (bredvid sin video) formas om")
-            text = source.read_text(encoding="utf-8-sig")
-            if parse_srt(text) is None:
-                raise ValueError("Filen kunde inte läsas som SRT; den lämnades orörd")
-            laid_out = relayout_srt(text)
-            if laid_out is None:
-                unchanged += 1
-                continue
-            destination = batch / root.name / source.relative_to(root)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(source), str(destination))
-            write_atomically(source, laid_out)
-            entries.append({"original": str(source), "trashed": str(destination), "size": source.stat().st_size,
-                            "rewrapped": True, "written_sha": _sha(laid_out)})
-            changed += 1
-        except (ValueError, OSError, UnicodeDecodeError) as error:
-            failed.append((str(path), str(error)))
-    if entries:
-        (batch / "manifest.json").write_text(json.dumps({"files": entries}), encoding="utf-8")
-    return batch_id, changed, unchanged, failed
+    with subtitle_trash.guard(trash_dir) as trash_dir:
+        subtitle_trash.settle(trash_dir)
+        batch_id, batch = _new_batch(trash_dir, now)
+        changed, unchanged, failed, entries = 0, 0, [], []
+        for path in dict.fromkeys(paths):
+            try:
+                source, root = checked_path(path, roots)
+                with locked(source.parent):
+                    source, root = _checked_target(path, roots)
+                    if not written_by_subsynq(source):
+                        raise ValueError("Bara SubSynqs egna undertexter (bredvid sin video) formas om")
+                    before = publication.read_file(source)
+                    text = before.decode("utf-8-sig")
+                    if parse_srt(text) is None:
+                        raise ValueError("Filen kunde inte läsas som SRT; den lämnades orörd")
+                    laid_out = relayout_srt(text)
+                    if laid_out is None:
+                        unchanged += 1
+                        continue
+                    # The original is safe and listed before the visible file changes.
+                    entry = _plan_entry(batch, source, root, rewrapped=True, written_sha=_sha(laid_out))
+                    entry.pop("held")
+                    if entry["sha256"] != hashlib.sha256(before).hexdigest():
+                        raise ValueError("Undertexten ändrades. Den lämnades orörd.")
+                    batch.mkdir(exist_ok=True)
+                    subtitle_trash.write_manifest(batch, entries + [entry], state="copying")
+                    subtitle_trash.store(source, Path(entry["trashed"]), entry["sha256"], batch)
+                    state = {}
+
+                    def journal(exchange=None):
+                        state.clear()
+                        state.update(entry, **({"exchange": exchange} if exchange else {}))
+                        subtitle_trash.write_manifest(batch, entries + [dict(state)])
+                    try:
+                        _journaled_exchange(source, laid_out.encode("utf-8"), entry["sha256"], entry, journal)
+                    except (ValueError, OSError):
+                        if state.get("exchange"):
+                            entries.append(dict(state))      # still open: settled later, and never emptied before that
+                        elif publication._present(source) and publication.digest(source) == entry["sha256"]:
+                            Path(entry["trashed"]).unlink(missing_ok=True)
+                            subtitle_trash.write_manifest(batch, entries)
+                        else:
+                            entries.append(entry)
+                        raise
+                    entries.append(entry)
+                    changed += 1
+            except (ValueError, OSError, UnicodeDecodeError) as error:
+                failed.append((str(path), str(error)))
+        if not entries and batch.exists():
+            subtitle_trash.discard(batch)
+        return batch_id, changed, unchanged, failed
+
+
+def _journaled_exchange(target, content, expected_sha, entry, journal):
+    temporary = subtitle_trash.restore_name(entry)
+    if publication._present(temporary) or publication._present(subtitle_trash.exchange_folder(entry)):
+        journal()
+        raise ValueError(f"En okänd arbetsfil finns kvar och bevaras: {temporary.name}")
+    exchange = {"old": expected_sha, "new": hashlib.sha256(content).hexdigest(),
+                "prior_inode": target.lstat().st_ino}
+    journal(exchange)
+
+    def created(inode):
+        exchange["working_inode"] = inode
+        journal(exchange)
+
+    try:
+        _exchange(target, content, expected_sha, temporary, created, entry)
+    except (ValueError, OSError) as exc:
+        if isinstance(exc, FileExistsError) and "working_inode" not in exchange:
+            # Lost the O_EXCL race. Never examine or unlink the winner as ours.
+            journal()
+            raise
+        with contextlib.suppress(ValueError, OSError):
+            subtitle_trash.settle_exchange(dict(entry, exchange=exchange))
+            journal()
+        raise
+    journal()
+
+
+def _exchange(target, content, expected_sha, temporary, created=None, entry=None):
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        inode = os.fstat(fd).st_ino
+        if created:
+            created(inode)
+        handle.write(content)
+        os.fchmod(fd, target.stat().st_mode & 0o777)
+        handle.flush()
+        os.fsync(fd)
+    if temporary.lstat().st_ino != inode or temporary.is_symlink():
+        raise ValueError("Arbetsfilen byttes under skrivningen.")
+    try:
+        publication._swap(temporary, target, True)
+    except OSError:
+        if (not publication._present(temporary.with_suffix(".swap"))
+                and publication._present(temporary) and temporary.lstat().st_ino == inode
+                and publication.digest(temporary) == hashlib.sha256(content).hexdigest()):
+            temporary.unlink()
+        raise
+    if entry and not subtitle_trash.identified(entry):
+        raise ValueError("Säkerhetskopian ändrades under filbytet. Båda versionerna bevaras.")
+    if publication.digest(temporary) != expected_sha:
+        publication._swap(temporary, target, True)
+        if (not temporary.is_symlink() and temporary.lstat().st_ino == inode
+                and publication.digest(temporary) == hashlib.sha256(content).hexdigest()):
+            temporary.unlink()
+        raise ValueError("Undertexten ändrades samtidigt. Den senaste versionen är kvar.")
+    temporary.unlink()
+    publication._sync_parent(target)
 
 
 def _manifest_files(batch):
-    try:
-        return json.loads((Path(batch) / "manifest.json").read_text(encoding="utf-8"))["files"]
-    except (OSError, ValueError, KeyError):
-        return []
+    data = subtitle_trash.read_manifest(batch)
+    return data["files"] if data else []
 
 
 def list_trash(trash_dir):
@@ -444,6 +585,9 @@ def list_trash(trash_dir):
         if files:
             batches.append({"id": batch.name, "count": len(files),
                             "size": sum(entry.get("size", 0) for entry in files)})
+        elif batch.is_dir() and subtitle_trash.protected(batch):
+            # Files without a valid manifest cannot be identified. They are shown but never emptied.
+            batches.append({"id": batch.name, "count": 0, "size": 0, "protected": True})
     return batches
 
 
@@ -451,47 +595,108 @@ def restore_batch(batch_id, roots, trash_dir):
     """Put a batch back where it came from; never overwrites an existing file."""
     if not BATCH_ID.fullmatch(batch_id):
         raise ValueError("Okänd papperskorgsomgång")
-    batch = Path(trash_dir) / batch_id
-    restored, skipped = 0, []
-    for entry in _manifest_files(batch):
-        original, trashed = Path(entry["original"]), Path(entry["trashed"])
-        try:
-            if not trashed.resolve().is_relative_to(batch.resolve()):
-                raise ValueError("Ogiltig sökväg i papperskorgen")
-            if not any(original.resolve().is_relative_to(Path(root).resolve()) for root in roots):
-                raise ValueError("Ursprungsmappen ligger utanför mediamapparna")
-            if isolated() and preview_media_for_subtitle(original) is None:
-                raise ValueError('SubSynq får endast återställa sina egna separat undertexter.')
-            if entry.get("rewrapped") and original.exists():
-                # The file there is the one rewrap_files wrote: put the original back only if nobody has changed it since.
-                if _sha(original.read_text(encoding="utf-8-sig")) != entry.get("written_sha"):
-                    raise ValueError("Filen har ändrats efter omformningen; originalet ligger kvar i papperskorgen")
-                shutil.copy2(str(trashed), str(original))
-                trashed.unlink()
+    with subtitle_trash.guard(trash_dir) as trash_dir:
+        subtitle_trash.settle(trash_dir)
+        batch = trash_dir / batch_id
+        data = subtitle_trash.read_manifest(batch)
+        if data is None:
+            return 0, [(batch_id, "Omgången saknar giltigt manifest och är skyddad.")] if batch.is_dir() else []
+        restored, skipped, remaining = 0, [], []
+        files = list(subtitle_trash.upgrade(batch, data)["files"])
+        state = {"state": data["state"]} if data.get("state") else {}
+        for position, entry in enumerate(files):
+            def journal(exchange=None):
+                files[position] = dict(entry, **({"exchange": exchange} if exchange else {}))
+                subtitle_trash.write_manifest(batch, files, **state)
+            try:
+                if entry.get("exchange"):
+                    raise ValueError("Ett avbrutet filbyte väntar på avstämning. Alla versioner bevaras.")
+                _restore_entry(entry, batch, roots, journal)
                 restored += 1
-                continue
-            if original.exists():
+            except (ValueError, OSError) as error:
+                skipped.append((str(entry["original"]), str(error)))
+                remaining.append(files[position])
+        if remaining:
+            subtitle_trash.write_manifest(batch, remaining, **state)
+        else:
+            subtitle_trash.discard(batch)
+        return restored, skipped
+
+
+def _restore_entry(entry, batch, roots, journal):
+    original, trashed = Path(entry["original"]), Path(entry["trashed"])
+    if not trashed.resolve().is_relative_to(batch.resolve()):
+        raise ValueError("Ogiltig sökväg i papperskorgen")
+    if not any(original.resolve().is_relative_to(Path(root).resolve()) for root in roots):
+        raise ValueError("Ursprungsmappen ligger utanför mediamapparna")
+    if isolated() and preview_media_for_subtitle(original) is None:
+        raise ValueError('SubSynq får endast återställa sina egna separat undertexter.')
+    if not subtitle_trash.identified(entry):
+
+        # durable exchange but not yet rewritten the manifest.
+        if (entry.get("sha256") and not publication._present(trashed)
+                and original.parent.is_dir()):
+            with locked(original.parent):
+                if publication._present(original) and publication.digest(original) == entry["sha256"]:
+                    return
+        raise ValueError("Filen i papperskorgen saknas eller avviker. Den bevaras.")
+    original.parent.mkdir(parents=True, exist_ok=True)
+    temporary = subtitle_trash.restore_name(entry)
+    sha = publication.digest(trashed)
+    with locked(original.parent):
+        if publication._present(temporary) and ((entry.get("rewrapped") and publication._present(original))
+                                                or not _own_leftover(temporary, entry, sha)):
+            raise ValueError(f"En okänd arbetsfil finns kvar och bevaras: {temporary.name}")
+        temporary.unlink(missing_ok=True)
+        if publication._present(original):
+            if publication.digest(original) == sha:
+                pass      # an interrupted restore had already put the same text back
+            elif entry.get("rewrapped"):
+                # The file there is the one rewrap_files wrote: put the original back only if nobody has changed it since.
+                current = publication.read_file(original)
+                if _sha(current.decode("utf-8-sig")) != entry.get("written_sha"):
+                    raise ValueError("Filen har ändrats efter omformningen; originalet ligger kvar i papperskorgen")
+                _journaled_exchange(original, publication.read_file(trashed), hashlib.sha256(current).hexdigest(), entry, journal)
+                shutil.copystat(trashed, original, follow_symlinks=False)
+            else:
                 raise ValueError("Det finns redan en fil på den platsen")
-            original.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(trashed), str(original))
-            restored += 1
-        except (ValueError, OSError) as error:
-            skipped.append((str(original), str(error)))
-    if not skipped:
-        shutil.rmtree(batch, ignore_errors=True)
-    return restored, skipped
+        else:
+
+            subtitle_trash.store(trashed, temporary, sha)
+            publication._swap(temporary, original, False)
+            publication._sync_parent(original)
+        trashed.unlink()
+
+
+def _own_leftover(temporary, entry, sha):
+    try:
+        content = publication.read_file(temporary)
+        return hashlib.sha256(content).hexdigest() == sha or _sha(content.decode("utf-8-sig")) == entry.get("written_sha")
+    except (OSError, ValueError):
+        return False
+
+
+def settle_trash(trash_dir):
+    if not Path(trash_dir).is_dir():
+        return []
+    with subtitle_trash.guard(trash_dir) as folder:
+        return subtitle_trash.settle(folder)
+
+
+def _empty(trash_dir, chosen):
+    removed = 0
+    if not Path(trash_dir).is_dir():
+        return removed
+    with subtitle_trash.guard(trash_dir) as folder:
+        subtitle_trash.settle(folder)
+        for batch in sorted(folder.iterdir()):
+            if BATCH_ID.fullmatch(batch.name) and batch.is_dir() and not batch.is_symlink() and chosen(batch):
+                removed += subtitle_trash.empty_batch(batch)
+    return removed
 
 
 def empty_trash(trash_dir):
-    removed = 0
-    trash_dir = Path(trash_dir)
-    if not trash_dir.is_dir():
-        return removed
-    for batch in trash_dir.iterdir():
-        if BATCH_ID.fullmatch(batch.name) and batch.is_dir() and not batch.is_symlink():
-            removed += len(_manifest_files(batch))
-            shutil.rmtree(batch, ignore_errors=True)
-    return removed
+    return _empty(trash_dir, lambda batch: True)
 
 
 def batch_time(batch_id):
@@ -515,23 +720,16 @@ def save_retention(config, days):
 
 
 def purge_old(trash_dir, days, now=None):
-    """Remove trash batches older than `days` days. 0 days keeps everything."""
-    removed = 0
-    trash_dir = Path(trash_dir)
-    if days <= 0 or not trash_dir.is_dir():
-        return removed
+    if days <= 0:
+        return 0
     cutoff = (now or time.time()) - days * 86400
-    for batch in trash_dir.iterdir():
-        if not BATCH_ID.fullmatch(batch.name) or not batch.is_dir() or batch.is_symlink():
-            continue
+
+    def old(batch):
         try:
-            if batch_time(batch.name) >= cutoff:
-                continue
+            return batch_time(batch.name) < cutoff
         except ValueError:
-            continue
-        removed += len(_manifest_files(batch))
-        shutil.rmtree(batch, ignore_errors=True)
-    return removed
+            return False
+    return _empty(trash_dir, old)
 
 
 def preview_text(path, roots, limit=6000):
@@ -663,6 +861,8 @@ def render_cleanup_content(scan, filters, trash_batches, token, notice="", page=
             return "–"
 
     trash_rows = "".join(
+        f"<tr><td>{escape(batch['id'])}</td><td colspan='4'>{escape(T('cleanup_trash_protected'))}</td></tr>"
+        if batch.get("protected") else
         f"<tr><td>{escape(batch['id'])}</td><td>{escape(T('cleanup_files_count', n=batch['count']))}</td>"
         f"<td>{escape(format_size(batch['size']))}</td><td>{escape(expires(batch))}</td>"
         "<td><form action='/cleanup/restore' method='post'>"

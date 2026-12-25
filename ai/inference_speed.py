@@ -20,6 +20,10 @@ class Profile:
 
 PROFILES = {}
 
+# Only populated after independent calibration of the exact local engine.
+
+TEXT_PROFILES = {}
+
 
 def _count(value):
     return value if type(value) is int and value >= 0 else None
@@ -197,11 +201,81 @@ def batch_trial(request, *, pipeline, job_id, device, cloud, value):
 
 
 def measured_prompt(result):
-    if not isinstance(result,dict):
-        return None
-    computed = _count(result.get('prompt_eval_computed_count'))
-    duration = _count(result.get('prompt_eval_duration'))
+    pair, _ = verified_prompt(result)
+    return (pair.tokens, pair.nanoseconds) if pair else None
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------
+
+# class above keeps its behaviour. ai/pipeline_text_speed.py builds the report-only monitor, the guarded comparison and the per-block counts on these helpers.
+
+@dataclass(frozen=True)
+class VerifiedPrompt:
+    tokens: int
+    nanoseconds: int
+    reported: int
+    source: str
+
+    @property
+    def tokens_per_second(self):
+        return self.tokens * 1e9 / self.nanoseconds
+
+
+VERIFY_REASONS = ('response', 'engine', 'invalid', 'missing', 'not_integer', 'no_duration', 'nothing_computed', 'exceeds_reported')
+
+
+def check_prompt_pair(tokens, nanoseconds, reported, source):
+    tokens, nanoseconds, reported = _count(tokens), _count(nanoseconds), _count(reported)
+    if tokens is None or nanoseconds is None or reported is None:
+        return None, 'not_integer'
+    if nanoseconds <= 0:
+        return None, 'no_duration'
+    if tokens == 0:
+        return None, 'nothing_computed'
+    if tokens > reported:
+        return None, 'exceeds_reported'
+    return VerifiedPrompt(tokens, nanoseconds, reported, source), source
+
+
+def verified_prompt(result):
+    if not isinstance(result, dict):
+        return None, 'invalid'
     reported = _count(result.get('prompt_eval_count'))
-    if computed is not None and duration and reported and computed <= reported:
-        return computed, duration
-    return None
+    direct = 'prompt_eval_computed_count' in result
+    computed = _count(result.get('prompt_eval_computed_count'))
+    if 'prompt_eval_cached_count' in result:
+        cached = _count(result['prompt_eval_cached_count'])
+        if reported is None or cached is None or cached > reported:
+            return None, 'invalid'
+        if direct and computed != reported - cached:
+            return None, 'invalid'
+        computed = reported - cached
+    elif not direct:
+        return None, 'missing'
+    return check_prompt_pair(computed, result.get('prompt_eval_duration'), reported, 'response')
+
+
+def reported_speed(result):
+    if not isinstance(result, dict):
+        return None
+    count, duration = _count(result.get('prompt_eval_count')), _count(result.get('prompt_eval_duration'))
+    if count is None or not duration:
+        return None
+    return count * 1e9 / duration
+
+
+ENGINE_SHAPE_FIELDS = ('engine_num_ctx', 'engine_num_batch', 'engine_num_ubatch')
+
+
+def engine_shape(result, request):
+    values = [_count(result.get(name)) if isinstance(result, dict) else None for name in ENGINE_SHAPE_FIELDS]
+    if all(values):
+        return values[0], values[1], values[2], 'engine'
+    options = (request.get('options') or {}) if isinstance(request, dict) else {}
+    return options.get('num_ctx'), options.get('num_batch'), None, 'requested'
+
+
+def engine_identity(result):
+    info = result if isinstance(result, dict) else {}
+    identity = (info.get('model_digest'), info.get('engine_instance'))
+    return identity if all(isinstance(v, str) and 0 < len(v) <= 128 for v in identity) else None

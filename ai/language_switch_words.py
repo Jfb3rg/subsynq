@@ -44,10 +44,9 @@ def route_continuous(units, report, strict_speech, read, check):
             index, _ = possible[0]
             pending.setdefault(index, []).append((low, high, candidate))
 
-    choices, attempted = [], 0
+    from speech_intervals import distribute
+    eligible = []
     for index, proposals in pending.items():
-        if attempted == MAX_WORD_CHECKS:
-            break
         if len(proposals) != 1:
             continue
         low, high, candidate = proposals[0]
@@ -61,8 +60,16 @@ def route_continuous(units, report, strict_speech, read, check):
                                for span in strict_speech)
                            for a,b in ((max(start, low-1.), low), (high, min(end, high+1.))))):
             continue
-        attempted += 1
+        eligible.append(dict(start=start, end=end, index=index, low=low, high=high, candidate=candidate))
+    choices = []
+    stats = report['word_budget'] = {}
+    for item in distribute(eligible, MAX_WORD_CHECKS, stats, risk=lambda i:i['high']-i['low']):
+        index, start, end = item['index'], item['start'], item['end']
+        low, high, candidate = item['low'], item['high'], item['candidate']
+        stats['performed'] += 1
         languages = candidate['word_check']['languages']
+        missing = getattr(read, 'unavailable', None)
+        missing_before = len(missing) if missing is not None else 0
         left, right = [], []
         for pad in CONTEXT_EXTENSIONS:
             a, b = max(start, low-pad), min(end, high+pad)
@@ -73,6 +80,10 @@ def route_continuous(units, report, strict_speech, read, check):
                 # An edge at the clip boundary may be a word cut by the probe.
                 inside = found and (last-found[-1]['end'] >= .15 if before else found[0]['start']-first >= .15)
                 results.append(found if inside else [])
+        if missing is not None and len(missing) > missing_before:
+            # E4/A12: a paused or missing specialist is reported as such, not as an unclear switch.
+            candidate.update(word_check_result='reader_unavailable', unavailable=missing[missing_before:])
+            continue
         at = stable_cut(left, right, low, high)
         if at is None or any(not MIN_EXACT_SIDE_SECONDS <= b-a <= MAX_EXACT_SIDE_SECONDS
                              for a,b in ((start, at), (at, end))):
@@ -80,7 +91,9 @@ def route_continuous(units, report, strict_speech, read, check):
             continue
         candidate['word_check_result'] = 'timed'
         choices.append((index, at, candidate, [(start, at), (at, end)], languages))
-    return route_verified_splits(units, choices, check, 'verified_continuous_language_switch')
+    result = route_verified_splits(units, choices, check, 'verified_continuous_language_switch')
+    stats['recovered'] = sum(bool(c.get('used_for_routing')) for c in report['checks'] if c.get('word_check'))
+    return result
 
 
 def word_reader(worker, job, media, models, device, audio, folder):
@@ -94,9 +107,13 @@ def word_reader(worker, job, media, models, device, audio, folder):
         nonlocal serial
         worker.check_cancelled(job['id'])
         reader = reader_for(language)
+        if reader is None:
+            read.unavailable.append({'language': language, 'reason': 'no_specialist'})
+            return []
         try:
             require('/config', name=reader['name'])
         except ModelPaused:
+            read.unavailable.append({'language': language, 'reason': 'model_paused', 'reader': reader.get('label')})
             return []
         serial += 1
         region = {'start': round(start*16000)/16000, 'end': round(end*16000)/16000,
@@ -112,4 +129,5 @@ def word_reader(worker, job, media, models, device, audio, folder):
             models.release_qwen()
             worker.release_cloud_gpu_memory()
 
+    read.unavailable = []
     return read

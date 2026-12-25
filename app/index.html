@@ -1008,7 +1008,7 @@ if(library){
   const filters=[...library.querySelectorAll('[data-filter]')];
   const rows=[...library.querySelectorAll('[data-tags]')].map(tag=>{
     const row=tag.closest('.mcard, tr');
-    const text=[...row.querySelectorAll('.mname, .mpurpose, .msymbol, td:first-child, td:nth-child(2)')]
+    const text=[...row.querySelectorAll('.mname, .mpurpose, .msymbol, .mstate, td:first-child, td:nth-child(2), td[data-model-state]')]
       .map(node=>node.textContent).join(' ').toLowerCase();
     return {row,text,tags:tag.dataset.tags.split(' ')};
   });
@@ -1049,14 +1049,22 @@ if(library){
       const response=await fetch('/api/models',{cache:'no-store'});
       if(!response.ok)return;
       const status=await response.json();
-      if(!Array.isArray(status.models)||status.state==='checking')return;
-      const snapshot=JSON.stringify([status.state,status.notice,status.models.map(m=>[m.id,m.state,m.update])]);
-      if(snapshot!==library.dataset.modelLibrary){
+      if(status.state==='checking')return;
+      // The status can no longer be read ({}): do not keep showing rows as if they were still usable; the reloaded page says why.
+      const unreadable=!Array.isArray(status.models);
+      const refreshModels=()=>{
         if(!library.querySelector('dialog[open]') && document.activeElement!==search &&
            !document.querySelector('form[action="/models/update"] input:checked, form[action="/models/remove"] input:checked'))
           autoReload('models');
-        return;
-      }
+      };
+      if(unreadable){refreshModels();return}
+      // The same fields as models_card.status_snapshot: a pause, a pack switch or an unknown status reloads the rows and filters, not only a download.
+      let fields=['id','state','update'];
+      try{fields=JSON.parse(library.dataset.modelFields||'null')||fields}catch(error){}
+      const value=v=>v===undefined?null:v;
+      const snapshot=JSON.stringify([value(status.state),value(status.notice),value(status.status_error),value(status.read_only),
+        status.models.map(m=>m&&typeof m==='object'?fields.map(k=>value(m[k])):null)]);
+      if(snapshot!==library.dataset.modelLibrary){refreshModels();return}
       if(!modelsCard)return;
       for(const row of modelsCard.querySelectorAll('[data-model]')){
         const model=status.models.find(m=>m.id===row.dataset.model);
@@ -1089,6 +1097,12 @@ if(scanCard&&scanCard.dataset.state==='running')setInterval(async()=>{
 const bulkBar=document.querySelector('[data-bulk-bar]');
 if(bulkBar){
   const extra=bulkBar.closest('.extra-library');
+  bulkBar.addEventListener('formdata', event=>{
+    for(const box of boxes())if(box.checked && box.dataset.deleteVersion)
+      event.formData.append('delete_version',box.dataset.deleteVersion);
+    for(const box of boxes())if(box.checked && box.dataset.viewVersion)
+      event.formData.append('view_version',box.dataset.viewVersion);
+  });
   const boxes=()=>Array.from(document.querySelectorAll(extra?'.extra-library .bulk-check:enabled':'.bulk-check'))
     .filter(box=>!extra||!box.closest('[hidden],details.series-group:not([open]),details.season-group:not([open])'));
   const count=bulkBar.querySelector('[data-bulk-count]');

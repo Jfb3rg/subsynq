@@ -1,9 +1,11 @@
 import json
 import os
 import sqlite3
+from contextlib import closing
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path[:0] = ['/app', '/ai']
@@ -25,7 +27,7 @@ class DeleteNowTests(unittest.TestCase):
         self.media.write_bytes(b'video')
         self.subtitle = self.media.with_suffix('.ai.sv.srt')
         self.subtitle.write_text('1\n00:00:01,000 --> 00:00:02,000\nHej\n', encoding='utf-8')
-        with sqlite3.connect(self.database) as db:
+        with closing(sqlite3.connect(self.database)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_scan', ?)", (json.dumps({'items': [
                 {'path': str(self.media), 'name': self.media.name, 'kind': 'episode', 'ai_sv_exists': True,
@@ -39,7 +41,7 @@ class DeleteNowTests(unittest.TestCase):
         self.assertFalse(self.subtitle.exists())
         self.assertTrue(self.media.exists())
         self.assertEqual(latest_jobs(self.database)[str(self.media)]['status'], 'deleted')
-        with sqlite3.connect(self.database) as db:
+        with closing(sqlite3.connect(self.database)) as db, db:
             item = json.loads(db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()[0])['items'][0]
         self.assertEqual((item['ai_sv_exists'], item['ai_sv_path']), (False, None))
 
@@ -71,7 +73,8 @@ class DeleteNowTests(unittest.TestCase):
 class RereadOnTheRentedServerTests(unittest.TestCase):
     """regression case(Example Series): rereads loaded Whisper on the home CPU although the job ran on a rented GPU."""
 
-    def test_the_rented_server_reads_again_when_the_job_runs_there(self):
+    @patch('model_pause.choices', return_value={'whisper-large-v2': False})
+    def test_the_rented_server_reads_again_when_the_job_runs_there(self, active_v2):
         saved = worker.TRANSLATE_URL
         try:
             worker.TRANSLATE_URL = 'https://1.2.3.4:41000/secret/ollama/api/generate'

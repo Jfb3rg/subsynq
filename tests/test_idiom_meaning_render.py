@@ -69,8 +69,7 @@ class MeaningRenderTests(unittest.TestCase):
             result = worker.render_whole_cue_meanings({'id': -1}, rows, flags, answer, 'sv', 'Swedish')
         self.assertEqual(result[0]['edits'], [{'before': 'Inte jag.', 'after': 'Inte min.'}])
 
-    def test_the_real_job_48_repair_now_changes_the_line(self):
-        """The phase and render answers are the ones stored in regression case's quality report."""
+    def test_idiom_repair_now_changes_the_line(self):
         rows = [{'id': 9, 'source': 'Ich brauche jetzt einen Weg, ihn zu verteidigen.', 'sv': 'Jag behöver nu ett sätt att försvara honom.'},
                 {'id': 10, 'source': 'Meine nicht.', 'sv': 'Inte jag.'},
                 {'id': 11, 'source': 'Ich und ihr Vater, äh, wir sind seit Wartes zusammen in den Teams.',

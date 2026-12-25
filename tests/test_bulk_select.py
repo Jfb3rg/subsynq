@@ -102,6 +102,22 @@ class BulkRouteTests(unittest.TestCase):
         self.assertEqual(set(jobs), {MISSING["path"]})
         self.assertEqual(jobs[MISSING["path"]]["status"], "queued")
 
+    def test_delete_passes_the_displayed_version_and_skips_an_inaccessible_file(self):
+        item = dict(HAS_AI, video_id='video', video_ctime_ns=123, content_proof='shown',
+                    sidecar_versions={'har-ai.ai.sv.srt': {'file': 'file', 'ctime_ns': 456, 'sha256': 'a' * 64}})
+        version = server.removal_version(item)
+        self.assertTrue(version)
+        row = server.render_media_row(item, token="safe")
+        self.assertIn(f"data-delete-version='{version}'", row)
+        self.assertIn(f"name='delete_version' value='{version}'", row)
+        with mock.patch.object(server, 'delete_subtitle_now', side_effect=PermissionError) as remove:
+            status, location = self.post({"token": server.SCAN_TOKEN, "action": "delete", "return_kind": "movie",
+                                          "media_path": [item["path"]], "delete_version": [version]})
+        self.assertEqual(status, 303)
+        self.assertIn("done=0&skipped=1", location)
+        self.assertEqual(remove.call_args.kwargs['confirmed'], {version})
+        self.assertFalse(latest_jobs(self.database))
+
     def test_delete_queues_only_files_with_an_ai_subtitle(self):
         status, location = self.post({"token": server.SCAN_TOKEN, "action": "delete", "return_kind": "movie",
                                       "media_path": [MISSING["path"], HAS_AI["path"]]})
@@ -116,7 +132,16 @@ class BulkRouteTests(unittest.TestCase):
         self.assertIn("done=0", location)
 
     def test_recreate_queues_a_safe_delete_and_rerun_only_for_files_with_an_ai_subtitle(self):
+
+        _, location = self.post({"token": server.SCAN_TOKEN, "action": "recreate", "return_kind": "movie",
+                                 "media_path": [HAS_AI["path"]]})
+        self.assertIn("done=0", location)
+        self.assertEqual(latest_jobs(self.database), {})
+        shown = mock.patch.object(server.publication, "disk_view", return_value="shown")
+        shown.start()
+        self.addCleanup(shown.stop)
         status, location = self.post({"token": server.SCAN_TOKEN, "action": "recreate", "return_kind": "movie",
+                                      "view_version": ["shown"],
                                       "media_path": [MISSING["path"], HAS_AI["path"], EMBEDDED["path"]]})
         self.assertEqual(status, 303)
         self.assertIn("bulk_action=recreate", location)

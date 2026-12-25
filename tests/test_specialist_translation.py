@@ -187,7 +187,8 @@ class SpecialistTranslationTests(unittest.TestCase):
             return {'response': 'Tack.', 'done_reason': 'stop'}
         output = self.translate(model)
         self.assertEqual(self.rows, original)
-        self.assertEqual(output, [{**original[0], 'sv': 'Tack.'}, {**original[1], 'sv': original[1]['source']}])
+        self.assertEqual(output, [{**original[0], 'sv': 'Tack.', 'translation_source_language': 'en'},
+                                  {**original[1], 'sv': original[1]['source'], 'translation_source_language': 'sv'}])
         self.assertEqual(len(calls), 1)
         self.assertNotIn('system', calls[0])
         self.assertNotIn('format', calls[0])
@@ -323,7 +324,10 @@ class StandardRoutingTests(unittest.TestCase):
             result = worker.translate(job, rows)
         self.assertEqual([r['model'] for r in calls], ['gemma4:12b', 'gemma4:12b', 'translategemma:12b'])
         self.assertEqual([{k: r[k] for k in rows[0]} for r in result], rows)
-        self.assertEqual(job['spoken_swedish_ids'], [4])
+
+        self.assertEqual(result[1]['sv'], 'Tack.')
+        self.assertEqual(result[1]['translation_origins']['sv']['language_basis'], 'judgment')
+        self.assertEqual(job['spoken_swedish_ids'], [])
 
     @separate_translator
     def test_cloud_plan_and_reporting_do_not_alias_gemma4_as_translategemma(self):
@@ -355,7 +359,7 @@ class StandardRoutingTests(unittest.TestCase):
         network.assert_not_called()
 
     def test_cpu_translation_uses_local_endpoint_and_forces_cpu_options(self):
-        response = io.BytesIO(json.dumps({'response': 'Tack.', 'done_reason': 'stop'}).encode())
+        response = io.BytesIO(json.dumps({'model': 'translategemma:12b', 'done': True, 'response': 'Tack.', 'done_reason': 'stop'}).encode())
         with patch.object(worker, 'STANDARD_PIPELINE', True), patch.object(worker, 'require_active_model'), \
                 patch.object(worker.MODEL_JOB, 'device', 'cpu', create=True), \
                 patch.object(worker.MODEL_JOB, 'job_id', None, create=True), \
@@ -402,7 +406,8 @@ class ContextTranslationTests(unittest.TestCase):
         output, requests = self.run_translation(rows)
         passage = '\n'.join(r['source'] for r in rows)
         for row, translated, request in zip(rows, output, requests):
-            self.assertIn('CONTEXT:\n'+passage+'<end_of_turn>', request['prompt'])
+            self.assertIn('CONTEXT:\n'+passage+'\nTranslate line ', request['prompt'])
+            self.assertIn(f"ID={row['id']} ",request['prompt'])
             self.assertTrue(request['raw'])
             self.assertEqual(request['prompt'].split('<start_of_turn>user\n')[-1], build_request('translategemma:12b',row['source'],'en','sv')['prompt']+'<end_of_turn>\n<start_of_turn>model\n')
             self.assertIn(row['source']+'<end_of_turn>',request['prompt'])

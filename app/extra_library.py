@@ -6,7 +6,7 @@ from collections import Counter
 from html import escape
 from pathlib import Path
 from i18n import t
-from library import is_image_subtitle
+from library import is_image_subtitle, subtitle_sources
 from presentation import format_file_size, format_bit_rate
 
 
@@ -207,11 +207,6 @@ def _quality(w, h):
     return f'{h}p'
 
 
-def _sources(item):
-    return [key for key, field in (('ai', 'ai_sv_exists'), ('embedded', 'embedded_sv_exists'),
-                                   ('opensub', 'opensub_sv_exists')) if item.get(field)]
-
-
 def _codec(track):
     codec = str(track.get('codec') or '').upper()
     return {'EAC3': 'DD+', 'AC3': 'Dolby Digital', 'TRUEHD': 'TrueHD', 'H265': 'HEVC',
@@ -225,7 +220,7 @@ def search_fields(item):
     w, h = int(video.get('width') or 0), int(video.get('height') or 0)
     codes = list(dict.fromkeys(_language(a) for a in probe.get('audio') or []))
     return dict(quality=_quality(w, h), language=' / '.join(filter(None, codes)),
-                format=Path(item['name']).suffix[1:].upper(), source=' '.join(_sources(item)) or 'none',
+                format=Path(item['name']).suffix[1:].upper(), source=' '.join(subtitle_sources(item)) or 'none',
                 unknown='' in codes or not codes)
 
 
@@ -323,7 +318,7 @@ def _tracks(item, lang):
 
     audio = [track_line(track) for track in probe.get('audio') or []]
     subs = [track_line(track) for track in probe.get('subtitle') or []]
-    for key in _sources(item):
+    for key in subtitle_sources(item):
         if key != 'embedded' or not subs:
             subs.append(t('extra_' + key, lang) + ' · SV')
     if item.get('ai_en_exists'):

@@ -164,7 +164,7 @@ class ClipTests(unittest.TestCase):
             handler=Mock();handler.headers={'Content-Length':str(len(body)),'X-SubSynq-Options':json.dumps(options),
                 'X-SubSynq-Audio-SHA256':hashlib.sha256(body).hexdigest()};handler.rfile=io.BytesIO(body)
             state={**vars(gateway),'DEVICE':'cuda','whisper':None,'whisper_loaded':None,'track':lambda *a:nullcontext()}
-            with patch.object(clip,'run_clip',return_value={'status':'ok','device':'cuda'}) as child:
+            with patch.object(clip,'run_clip',return_value={'status':'ok','device':'cuda','model':'large-v2'}) as child:
                 clip.handle(handler,'/full/clip/large-v2',state)
             self.assertEqual(child.call_args.args[1],options)
             response=handler.respond.call_args.args;self.assertEqual(response[0],200)

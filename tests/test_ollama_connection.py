@@ -35,7 +35,7 @@ class OllamaConnectionTests(unittest.TestCase):
 
     @classic_pipeline
     def test_a_crashed_model_runner_is_asked_again(self):
-        answer = Response(json.dumps({'done_reason': 'stop', 'response': 'Hej.'}).encode())
+        answer = Response(json.dumps({'model': 'test', 'done': True, 'done_reason': 'stop', 'response': 'Hej.'}).encode())
         with patch.object(worker.urllib.request, 'urlopen', side_effect=[self.crash(), answer]) as opening, patch.object(worker.time, 'sleep') as sleeping:
             result = worker.call_ollama({'model': 'test'})
         self.assertEqual(result['response'], 'Hej.')
@@ -45,7 +45,7 @@ class OllamaConnectionTests(unittest.TestCase):
     @classic_pipeline
     def test_the_other_runner_crash_wordings_are_asked_again_too(self):
         for text in ('llama runner process has terminated: exit status 2', 'model runner terminated unexpectedly'):
-            answer = Response(json.dumps({'done_reason': 'stop', 'response': 'Hej.'}).encode())
+            answer = Response(json.dumps({'model': 'test', 'done': True, 'done_reason': 'stop', 'response': 'Hej.'}).encode())
             with self.subTest(text=text), patch.object(worker.urllib.request, 'urlopen', side_effect=[self.crash(text), answer]) as opening, \
                     patch.object(worker.time, 'sleep'):
                 self.assertEqual(worker.call_ollama({'model': 'test'})['response'], 'Hej.')
@@ -116,7 +116,7 @@ class OllamaConnectionTests(unittest.TestCase):
         with patch.object(worker.MODEL_JOB, 'job_id', 99, create=True), \
                 patch.object(worker, 'check_cancelled', side_effect=[None, worker.JobCancelled('stop')]), \
                 patch.object(worker.urllib.request, 'urlopen', return_value=Response(
-                    b'{"done_reason":"stop","response":"text"}')):
+                    b'{"done":true,"model":"test","done_reason":"stop","response":"text"}')):
             with self.assertRaises(worker.JobCancelled):
                 worker.call_ollama({'model': 'test'})
 

@@ -2,6 +2,9 @@ import math
 import hashlib
 import re
 
+from language_registry import canonical, raw_evidence
+from subtitle_layout import ends_sentence, has_content, is_wide, width
+
 PARAKEET = {
     'id': 'parakeet-en-v2', 'kind': 'parakeet', 'language': 'en',
     'name': 'nvidia/parakeet-tdt-0.6b-v2', 'label': 'Parakeet TDT v2 (engelska)',
@@ -65,6 +68,7 @@ SPANISH_MEXICAN = {'id':'ctc-spanish-mx','kind':'ctc','language':'es',
 
 
 def reader_for(language, reader_id=None):
+    language = canonical(language)
     choices = [READERS[language]] if language in READERS else []
     if language=='es':choices.append(SPANISH_MEXICAN)
     if reader_id is not None:
@@ -107,6 +111,10 @@ def plan(language_map, *, collect_unresolved=False):
                 or abs(start-previous) > .00001 or end <= start):
             raise ValueError('Språkavsnitten täcker inte ljudspåret sammanhängande.')
         language = region.get('language')
+        code = canonical(language)
+        if code and code != language:
+            region = {**raw_evidence(language), **region, 'language': code}
+            language = code
         if region.get('status') == 'no_detected_speech':
             from language_routing import checked_nonspeech
             if not checked_nonspeech(language_map, region):
@@ -143,17 +151,128 @@ def plan(language_map, *, collect_unresolved=False):
 TITLE_ABBREVIATIONS = frozenset({'mr.', 'mrs.', 'ms.', 'dr.', 'prof.', 'sgt.', 'capt.', 'lt.', 'col.', 'gen.', 'maj.', 'mme.', 'mlle.'})
 
 
+class TimingUnitError(ValueError):
+    def __init__(self, code, message='Specialisten gav ogiltiga eller överlappande ordtider.', **detail):
+        super().__init__(message)
+        self.code, self.detail = code, detail
+
+
+def unit_issue(items, duration, *, time_unit='s'):
+    if not items:
+        return ('empty', None, {})
+    if time_unit not in (None, 's'):
+        return ('timebase', None, {'unit': str(time_unit)[:8]})
+    previous = 0.
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            return ('non_finite', index, {})
+        start, end = item.get('start'), item.get('end')
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in (start, end)):
+            return ('non_finite', index, {})
+        if end < start:
+            return ('backwards', index, {})
+        if start < 0 or (duration is not None and end > duration+.00001):
+            excess = max(0., end-duration) if duration is not None else 0.
+            return ('outside_audio', index, {'excess_ms': round(1000*excess, 3) if excess else 0, 'end_s': end})
+        if start < previous-.00001:
+            return ('overlap', index, {})
+        previous = end
+    return None
+
+
 ZERO_LENGTH_SHARE = .2            # words with a measured instant but no length: at most this share of the words a region owns (one word in five)
+UTTERANCE_PAUSE_SECONDS = 1.2     # the ordinary row grouping's measured pause; also where a boundary run stops
 
 
-def timed_rows(reading, region):
+def text_offsets(text, words):
+    if not isinstance(text, str) or not words:
+        return None
+    spans, cursor = [], 0
+    for word in words:
+        token = word.get('text') if isinstance(word, dict) else None
+        if not isinstance(token, str) or not token or token != token.strip():
+            return None
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if not text.startswith(token, cursor):
+            return None
+        spans.append((cursor, cursor+len(token)))
+        cursor += len(token)
+    return spans if not text[cursor:].strip() else None
+
+
+def offsets_hold(row):
+    words = row.get('asr_words') if isinstance(row, dict) else None
+    if not isinstance(words, list) or not words or not all(isinstance(w, dict) and 'source_start' in w and 'source_end' in w for w in words):
+        return False
+    spans = text_offsets(row.get('source'), words)
+    return spans is not None and all((w['source_start'], w['source_end']) == span for w, span in zip(words, spans))
+
+
+def refresh_text_offsets(row):
+    words = row.get('asr_words')
+    if not isinstance(words, list):
+        return dict(row)
+    bare = [{k: v for k, v in w.items() if k not in ('source_start', 'source_end')} if isinstance(w, dict) else w for w in words]
+    spans = text_offsets(row.get('source'), bare)
+    if spans is None:
+        return {**row, 'asr_words': bare}
+    return {**row, 'asr_words': [{**w, 'source_start': a, 'source_end': b} for w, (a, b) in zip(bare, spans)]}
+
+
+def _edge_runs(words, first, last, region, switches, full_text, positions):
+    def ends(word):
+        tail = word['text'].split()[-1:]
+        return bool(tail) and ends_sentence(tail[0]) and tail[0].casefold() not in TITLE_ABBREVIATIONS
+    def broken(left, right):
+        if ends(left):
+            return 'utterance_boundary'
+        if right['start'] - left['end'] >= UTTERANCE_PAUSE_SECONDS:
+            return 'pause'
+        if left.get('language') != right.get('language') or any(left['end'] <= a < b <= right['start'] for a, b in switches):
+            return 'language_switch'
+        return None
+    def run(indices, pairs):
+        taken, stop = [], 'reading_edge'
+        for index, (left, right) in zip(indices, pairs):
+            reason = broken(left, right)
+            if reason:
+                stop = reason
+                break
+            taken.append(index)
+        while taken and words[taken[-1]]['end'] <= words[taken[-1]]['start']:
+            taken.pop()
+            stop = 'zero_length_edge'
+        return taken, stop
+    before = list(range(first-1, -1, -1))
+    prefix, prefix_stop = run(before, [(words[i], words[i+1]) for i in before])
+    after = list(range(last+1, len(words)))
+    suffix, suffix_stop = run(after, [(words[i-1], words[i]) for i in after])
+    base = region['start']
+    def absolute(index):
+        word = words[index]
+        span = positions.get(id(word))
+        return {'index': index, 'text': word['text'], 'start': base+word['start'], 'end': base+word['end'],
+                **({'language': word['language']} if 'language' in word else {}),
+                **({'reading_start': span[0], 'reading_end': span[1]} if span and full_text[span[0]:span[1]] == word['text'] else {})}
+    return {'core': True, 'first_owned': first, 'last_owned': last,
+            'words': [absolute(i) for i in range(len(words))],
+            'prefix': [absolute(i) for i in prefix], 'suffix': [absolute(i) for i in suffix],
+            'prefix_stop': prefix_stop, 'suffix_stop': suffix_stop,
+            'region_start': region['start'], 'region_end': region['end'],
+            'owner_start': region.get('owner_start', region['start']), 'owner_end': region.get('owner_end', region['end'])}
+
+
+def timed_rows(reading, region, *, edges=None):
     items = reading.get('items') or []
     if not items and not str(reading.get('text') or '').strip() and region.get('allow_empty_specialist'):
         return []  # A whole assigned audio interval can contain no specialist speech.
     if not items:
         raise ValueError('Primärläsaren gav inga tidsatta ord; språkområdet kräver ytterligare ljudkontroll.')
+    if reading.get('time_unit') not in (None, 's'):
+        raise TimingUnitError('timebase', unit=str(reading.get('time_unit'))[:8])   # never rescaled by guess
     words, previous, cursor, positions = [], 0., 0, {}
-    preserve = (reading.get('preserve_word_boundaries') is True and region.get('language') in ('ja','zh','yue')
+    preserve =(reading.get('preserve_word_boundaries') is True and region.get('language') in ('ja','zh','yue')
                 and reading.get('alignment') == 'qwen3-forced-aligner')
     full_text = str(reading.get('text') or '')
     duration = region['end']-region['start']
@@ -164,15 +283,20 @@ def timed_rows(reading, region):
                 or not isinstance(start, (int, float)) or not isinstance(end, (int, float))
                 or not math.isfinite(start) or not math.isfinite(end)
                 or start < 0 or start < previous-.00001 or end < start or end > duration+.00001):
-            raise ValueError('Specialisten gav ogiltiga eller överlappande ordtider.')
+            issue = unit_issue(items, duration, time_unit=reading.get('time_unit'))
+            raise TimingUnitError(issue[0] if issue else ('empty' if not text else 'overlap'),
+                                  **(dict(index=issue[1], **issue[2]) if issue else {}))
         if not preserve and words:
             # word before it, exactly where the full text has it; no time and no letter changes, and a token that does not match the text is refused as before.
-            lead = re.match(r'^[.,;:!?…]+', text)
+            lead = re.match(r'^[.,;:!?…।॥]+', text)
             at = cursor
             while at < len(full_text) and full_text[at].isspace():
                 at += 1
             if lead and not full_text.startswith(text, at) and full_text.startswith(lead.group(), cursor):
+                span = positions.get(id(words[-1]))
                 words[-1] = {**words[-1], 'text': words[-1]['text']+lead.group()}
+                if span:
+                    positions[id(words[-1])] = (span[0], cursor+len(lead.group()))
                 cursor += len(lead.group())
                 text = text[len(lead.group()):]
                 if not text:
@@ -194,11 +318,18 @@ def timed_rows(reading, region):
         # including zero-duration pieces. Join ONLY where the original text
         # has no whitespace. An ordinary zero-duration word remains invalid.
         positions[id(piece)] = (next_cursor,next_cursor+len(text))
-        if words and next_cursor == cursor and not preserve:
+        # A16: a script written without spaces (Japanese, Chinese) has no whitespace between words at all, so the rule above would make 13.5 s of
+        # Japanese ONE word and one row. There the native token boundaries are kept as words; only a piece without letters (punctuation) or without a
+        # measured length is joined to the word before it, so no zero-length piece stands alone. Latin contractions join exactly as before.
+        wide_boundary = bool(words) and (is_wide(words[-1]['text'][-1:]) or is_wide(text[:1]))
+        if (words and next_cursor == cursor and not preserve and words[-1].get('language') == piece.get('language')
+                and (not wide_boundary or not has_content(text) or end <= start or words[-1]['end'] <= words[-1]['start'])):
             previous_word = words[-1]
             pieces = previous_word.get('native_pieces') or [dict(previous_word)]
-            words[-1] = {'text': previous_word['text']+text, 'start': previous_word['start'],
+            span = positions.get(id(previous_word), (next_cursor, next_cursor))
+            words[-1] = {**previous_word, 'text': previous_word['text'] + text,
                          'end': end, 'native_pieces': [*pieces, piece]}
+            positions[id(words[-1])] = (span[0], next_cursor+len(text))
         else:
             words.append(piece)
         cursor = next_cursor+len(text)
@@ -214,8 +345,22 @@ def timed_rows(reading, region):
     if full_text[cursor:].strip() or len(unlengthened) > ZERO_LENGTH_SHARE * len(owned_words) + 1e-9:
         raise ValueError('Specialistens avskrift har otidsatta eller saknade ord.')
     tokens = lambda text: re.findall(r'[^\W_]+', str(text).casefold())
-    if not preserve and tokens(' '.join(w['text'] for w in words)) != tokens(reading.get('text', '')):
+    spoken = tokens(' '.join(w['text'] for w in words))
+    written = tokens(reading.get('text', ''))
+    if any(is_wide(w['text']) for w in words):
+        spoken, written = [''.join(spoken)], [''.join(written)]      # no spaces between Japanese/Chinese words: compare the letters in order
+    if not preserve and spoken != written:
         raise ValueError('Specialistens ordtider motsvarar inte hela dess avskrift.')
+    if edges is not None:
+        edges.clear()
+        indices = [i for i, w in enumerate(words) if owned(w)]
+        if indices:
+            switches_seen = ([(o['start'], o['end']) for o in reading.get('language_observations') or []
+                              if o.get('language') not in (None, 'nospeech', 'zh', 'yue')]
+                             if reading.get('native_language_items') else [])
+            edges.update(_edge_runs(words, indices[0], indices[-1], region, switches_seen, full_text, positions))
+        else:
+            edges.update(core=False, prefix=[], suffix=[], words=[])
     words = [w for w in words if owned(w)]
     if not words:
         raise ValueError('Primärläsaren gav bara ord utanför eget ljudområde; ytterligare ljudkontroll krävs.')
@@ -223,30 +368,78 @@ def timed_rows(reading, region):
             max(span['start'], region['start']+w['start']) < min(span['end'], region['start']+w['end'])
             for span in region['speech_spans']) for w in words):
         raise ValueError('Primärläsaren gav text i ett negativt talkontrollerat ljudområde; ytterligare ljudkontroll krävs.')
+    def wide(group):
+        return any(is_wide(w['text']) for w in group)
     def render(group):
         if preserve:
             return full_text[positions[id(group[0])][0]:positions[id(group[-1])][1]].strip()
-        return re.sub(r'\s+([,.;:!?…])', r'\1', ' '.join(w['text'] for w in group))
+        if wide(group):           # written exactly as the reader wrote it: no spaces inserted between Japanese/Chinese words
+            return ' '.join(full_text[positions[id(group[0])][0]:positions[id(group[-1])][1]].split())
+        return re.sub(r'\s+([,.;:!?…।॥])', r'\1', ' '.join(w['text'] for w in group))
+    def closes(group):
+        # A16: sentence ends of every writing system (. ! ? … । ॥ 。 ！ ？) via subtitle_layout.ends_sentence; an ordinal ("3. maj"), a title ("Dr.")
+        # and a lone mark without letters do not end a row. A Hindi danda written after a space ("घर ।") closes the word before it.
+        tail = render(group).split()[-1:]
+        return bool(tail) and ends_sentence(tail[0]) and tail[0].casefold() not in TITLE_ABBREVIATIONS
+    # A measured foreign segment between two words must remain free for
+    # independent verification, even when both words fit on one line.
+    switches = [(o['start'], o['end']) for o in reading.get('language_observations') or []
+                if o.get('language') not in (None, 'nospeech', 'zh', 'yue')] if reading.get('native_language_items') else []
     groups, group = [], []
     for word in words:
         if group and (word.get('language')!=group[-1].get('language') or word['start']-group[-1]['end'] >= 1.2
+                      or any(group[-1]['end'] <= a < b <= word['start'] for a,b in switches)
                       or word['end']-group[0]['start'] > 7
-                      or len(render(group+[word]) if preserve else ' '.join(w['text'] for w in group+[word])) > 84):
+                      or (width(render(group+[word])) if wide(group+[word]) else len(render(group+[word]) if preserve else ' '.join(w['text'] for w in group+[word]))) > 84):
             groups.append(group);group=[]
         group.append(word)
-        punctuation = ('.','?','!','…','。','？','！') if preserve else ('.','?','!','…')
-        if word['text'].endswith(punctuation) and word['text'].casefold() not in TITLE_ABBREVIATIONS:
+        if closes(group):
             groups.append(group);group=[]
     if group:groups.append(group)
+    # Keep an isolated instant only beside measured speech. Respect the same bounds as the first pass.
+    index = 0
+    while index < len(groups):
+        group = groups[index]
+        if len(group) == 1 and group[0]['end'] == group[0]['start']:
+            options = []
+            for other in (index - 1, index + 1):
+                if not 0 <= other < len(groups):
+                    continue
+                left, right = groups[min(index, other)], groups[max(index, other)]
+                pause = right[0]['start'] - left[-1]['end']
+                if (pause >= 1.2 or left[-1].get('language') != right[0].get('language')
+                        or any(left[-1]['end'] <= a < b <= right[0]['start'] for a, b in switches)
+                        or not 0 < right[-1]['end'] - left[0]['start'] <= 7
+                        or width(render(left + right)) > 84
+                        or not any(w['end'] > w['start'] for w in groups[other])):
+                    continue
+                options.append((pause, other))
+            if options:
+                _, other = min(options)
+                groups[other] = groups[other] + group if other < index else group + groups[other]
+                del groups[index]
+                continue
+        index += 1
+    from speech_intervals import speaker, SPEAKER_CARRIED
+    scope = {k: region[k] for k in SPEAKER_CARRIED if k in region and k not in ('source_reader','speaker_id','speaker')}
+    who = speaker(region)
     rows = []
     for group in groups:
         text = render(group)
-        if region['language'] == 'es' and re.fullmatch(r'[¡¿\s]+', text):
-            continue  # An opening mark on its own cannot be a subtitle cue.
+        if not has_content(text):
+            continue  # A mark on its own (¡, ¿, …, ।) cannot be a subtitle cue in any language; it has no word to keep.
+        spans = text_offsets(text, group)
+        if spans is not None:
+            group = [{**w, 'source_start': a, 'source_end': b} for w, (a, b) in zip(group, spans)]
         rows.append({'start': round(region['start']+group[0]['start'], 3),
                      'end': round(region['start']+group[-1]['end'], 3), 'source': text,
                      'source_reader': region['reader']['id'], 'source_language': group[0].get('language',region['language']),
+                     **scope, **({'speaker': who} if who is not None else {}),
+                     **({'routed_language': region['language']} if reading.get('native_language_items')
+                        or reading.get('generalist_language_items') else {}),
                      **({'source_alignment':reading['alignment']} if reading.get('alignment') else {}),
+                     **({'time_quantization':dict(reading['time_quantization'])}
+                        if isinstance(reading.get('time_quantization'),dict) and not reading.get('alignment') else {}),
                      **({'language_pack_missing': region['missing_pack']} if region.get('missing_pack') else {}),
                      **({'language_specialist_missing': region['missing_specialist']} if region.get('missing_specialist') else {}),
                      'asr_source_sha256': hashlib.sha256(text.encode()).hexdigest(),
@@ -317,21 +510,26 @@ def boundary_comparison(probes):
             'wordings_agree': agrees, 'max_word_time_difference_seconds': delta}
 
 
-def choose_full_audio_track(tracks, manual=None):
+def choose_full_audio_track(tracks, manual=None, wanted=None):
     from audio_tracks import usable_audio_tracks
     tracks = list(tracks)
     if not tracks:
         return None
     selected = next((track for track in tracks if track['index'] == manual), None) if manual is not None else None
     stale_manual = manual is not None and selected is None
+    from track_choice import identify, identity
+    identified = identify(tracks, wanted) if selected is None and wanted else None
     candidates = tracks if selected is not None else usable_audio_tracks(tracks)
     if selected is not None:
         method = 'manual'
+    elif identified is not None:
+        selected, method = identified, 'manual_identity'
     else:
         selected = min(candidates, key=lambda track:(not track.get('default'), -(track.get('channels') or 0), track['index']))
         method = 'only' if len(candidates) == 1 else 'default' if selected.get('default') else 'first'
     return {'index':selected['index'], 'language':None, 'metadata_language':selected.get('language'),
-            'method':method, 'stale_manual':stale_manual, 'readings':{},
+            'method':method, 'stale_manual':stale_manual or bool(wanted and method not in ('manual','manual_identity')),
+            'identity':identity(selected), 'readings':{},
             'selection_scope':'metadata_without_language_probes',
             'considered':[{'index':track['index'],'tag':track.get('language') or 'und',
                            'heard':None,'title':track.get('title') or ''} for track in candidates]}

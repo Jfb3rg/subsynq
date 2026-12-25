@@ -1,3 +1,4 @@
+import contextlib
 import sqlite3
 from html import escape
 
@@ -21,7 +22,7 @@ def read_mode(db):
 
 
 def load(database):
-    with sqlite3.connect(database, timeout=5) as db:
+    with contextlib.closing(sqlite3.connect(database, timeout=5)) as connection, connection as db:
         return read_mode(db)
 
 
@@ -51,7 +52,7 @@ def restore_local_default(db):
 
 def save(database, mode):
     validate(mode)
-    with sqlite3.connect(database, timeout=5) as db:
+    with contextlib.closing(sqlite3.connect(database, timeout=5)) as connection, connection as db:
         row = db.execute("SELECT value FROM metadata WHERE key='hardware_preference'").fetchone()
         previous = row[0] if row else ''
         preference = {'auto':'auto', 'cpu':'cpu',

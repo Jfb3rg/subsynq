@@ -24,7 +24,7 @@ class ThreadCountTests(unittest.TestCase):
                 patch.object(worker, 'TRANSLATE_URL', 'https://example/token/ollama/api/generate'), \
                 patch.object(worker, 'cloud_base_url', return_value='https://example' if device.startswith('cloud-') else ''), patch.object(worker, 'require_active_model'), \
                 patch.object(worker.urllib.request, 'urlopen', side_effect=lambda *a, **k: io.BytesIO(
-                    b'{"done_reason":"stop","response":"{}"}')) as opening, patch('builtins.print'):
+                    b'{"done":true,"model":"gemma4:12b","done_reason":"stop","response":"{}"}')) as opening, patch('builtins.print'):
             worker.send_ollama(request)
         return json.loads(opening.call_args.args[0].data)['options']
 
@@ -44,7 +44,7 @@ class ThreadCountTests(unittest.TestCase):
 
     def test_a_rented_gpu_is_not_touched_by_the_local_setting(self):
         request = {'model': 'gemma4:12b', 'options': {'num_ctx': 8192, 'num_thread': 6}}
-        with patch('gpu_policy.require_cloud_gpu', side_effect=lambda url, req, name: req):
+        with patch('gpu_policy.require_cloud_gpu', side_effect=lambda url, req, name, *check: req):
             options = self.sent('cloud-gpu-1', request, 8)
         self.assertEqual(options['num_thread'], 6)
 

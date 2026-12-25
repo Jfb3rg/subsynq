@@ -192,7 +192,7 @@ class WorkerTranslationTests(unittest.TestCase):
             with self.subTest(focused=focused), \
                     patch.object(worker, 'FOCUSED_REVIEW', focused), \
                     patch.object(worker, 'call_ollama',
-                                 return_value={'response': json.dumps(comparison_verdict(rows))}) as call:
+                                 return_value={'response': json.dumps(comparison_verdict(rows) if focused else {'flags': []})}) as call:
                 worker.assess_translation_quality(rows)
                 system = call.call_args.args[0]['system']
                 self.assertIn('Preserve intentional repetition and emphasis', system)
@@ -345,8 +345,8 @@ class WorkerTranslationTests(unittest.TestCase):
                 requests.append(request) or response)):
             with self.assertRaisesRegex(worker.SourceQualityError, 'innan någon SRT skrevs'):
                 worker.assess_source_quality(rows, 'Trailer (på tyska).mp4')
-        self.assertEqual(json.loads(requests[0]['prompt'])['media_name'],
-                         'Trailer (på tyska).mp4')
+        self.assertEqual(json.loads(requests[0]['prompt'])['media_name'], '')
+        self.assertNotIn('Trailer (på tyska)', requests[0]['prompt'])
 
     def test_source_quality_gate_accepts_normal_dialogue(self):
         response = {'response': json.dumps({
@@ -666,16 +666,21 @@ class RestartJobTests(unittest.TestCase):
             media = Path(folder) / 'f.mkv'
             media.touch()
             subtitle = media.with_suffix('.ai.sv.srt')
-            subtitle.write_text('old subtitle')
+            subtitle.write_text('1\n00:00:00,000 --> 00:00:01,000\nHej\n')
             database = Path(folder) / 'test.db'
             library = {'items': [{'path': str(media), 'ai_sv_exists': True,
                                    'ai_sv_path': str(subtitle)}]}
             with sqlite3.connect(database) as db:
                 db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 db.execute("INSERT INTO metadata VALUES ('library_scan', ?)", (json.dumps(library),))
-            job = {'id': 99, 'output_path': str(subtitle)}
+            from jobs import enqueue_delete, initialize_jobs
             with patch.object(worker, 'DATABASE', database):
-                worker.remove_existing_subtitle(job, media)
+                with self.assertRaisesRegex(ValueError, 'bekräftelse'):
+                    worker.remove_existing_subtitle({'id': 99, 'output_path': str(subtitle)}, media)
+                self.assertTrue(subtitle.exists())
+                initialize_jobs(database)
+                job_id = enqueue_delete(database, str(media), media.name, str(subtitle))
+                worker.remove_existing_subtitle({'id': job_id, 'output_path': str(subtitle)}, media)
             self.assertFalse(subtitle.exists())
             with sqlite3.connect(database) as db:
                 saved = json.loads(db.execute(

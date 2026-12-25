@@ -173,7 +173,7 @@ class ApprovedRetryRowsTests(unittest.TestCase):
     def test_keeps_only_explicitly_approved_rows_even_after_a_failed_phrase_edit(self):
         report = self.report()
         report['rows'][1]['sv'] = 'Håll utkik.'
-        self.assertEqual(self.approved(report), {0: translation('x')[0]})
+        self.assertEqual(self.approved(report), {})  # the approved row read a different neighbour
 
     def test_later_flags_and_unreviewed_rows_are_not_retained(self):
         report = self.report()

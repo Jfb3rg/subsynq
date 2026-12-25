@@ -2,6 +2,7 @@ from pipeline_profiles import classic_pipeline
 import io
 import json
 import sys
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -16,8 +17,9 @@ class ThinkingIsOffTests(unittest.TestCase):
 
         def fake_urlopen(http_request, timeout=0):
             sent.append(json.loads(http_request.data))
-            return io.BytesIO(json.dumps({'response': '{}', 'done_reason': 'unload' if request.get('keep_alive') == 0 else 'stop'}).encode())
-        with patch.object(worker.urllib.request, 'urlopen', side_effect=fake_urlopen), patch.object(worker, 'log_model_timing'):
+            return io.BytesIO(json.dumps({'model': request['model'], 'done': True, 'response': '{}', 'done_reason': 'unload' if request.get('keep_alive') == 0 else 'stop'}).encode())
+        with patch.object(worker, 'MODEL_JOB', threading.local()), \
+                patch.object(worker.urllib.request, 'urlopen', side_effect=fake_urlopen), patch.object(worker, 'log_model_timing'):
             worker.call_ollama(request)
         return sent[0]
 

@@ -5,7 +5,9 @@ import hashlib
 import logging
 import os
 import re
+import contextlib
 import sqlite3
+import subtitle_publication as publication
 import uuid
 import secrets
 import threading
@@ -15,11 +17,13 @@ from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit, parse_qs, quote
+from library import full_track_language, needs_swedish_subtitle, subtitle_sources
 from library import SEASON_FOLDER, VIDEO_EXTENSIONS, episode_identity, has_embedded_swedish_subtitle, scan_library, subtitle_coverage
 from probe import probe_media
 from presentation import LANGUAGES as TRACK_LANGUAGES, format_file_size, render_tracks
 from hardware import allowed_preferences, hardware_signature, load_hardware, render_hardware
 import cloud_session
+import cloud_lease
 import extra_library
 import extra_details
 import extra_preview
@@ -32,7 +36,7 @@ import opensubtitles
 from cloud_cost import load_profile, parse_profile, render_cloud_cost, render_cloud_market
 from cloud_market import (PROVIDERS, catalog, load_keys, save_key, remove_key, normalize_gpu_query,
                           normalize_vram_bands)
-from jobs import (ACTIVE, CANCELLABLE, CANCELLABLE_WAITING, delete_subtitle_now,
+from jobs import (deletion_version, ACTIVE, CANCELLABLE, CANCELLABLE_WAITING, delete_subtitle_now,
                   enqueue_delete, enqueue_job, enqueue_restart, initialize_jobs,
                   latest_events, latest_jobs, recent_events, request_cancel)
 from i18n import LANGUAGES, t
@@ -41,13 +45,15 @@ import doubtful_report
 import acoustic_report
 import acoustic_view
 import job_performance
+import source_audit_view
 import models_card
 import scan_state
 import auth
 import subtitle_cleanup
-from subtitle_paths import subtitle_candidates, isolated as isolated_outputs
+from file_generation import same_generation
+from subtitle_paths import existing_targets, is_target, subtitle_candidates, isolated as isolated_outputs  # noqa: F401
 
-VERSION = "0.8.556"
+VERSION = "0.8.581"
 CLEANUP_ROOTS = (Path("/movies"), Path("/tv"), Path("/extra"))
 # Vast.ai and Runpod.io can both rent a server running the whole AI chain
 # (ai/worker.py rent_cloud_chain() via cloud_gpu.py's provider facade). A saved
@@ -169,18 +175,18 @@ def jobs_signature(jobs):
     return hashlib.sha256(json.dumps(visible, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
-def needs_swedish_subtitle(item, ignore_existing=False):
-    """A file still without a Swedish subtitle. One fetched from OpenSubtitles counts like an embedded one (the user, 2026-11-04: such a
-    row should not be red); with "ignore existing subtitles" on, only SubSynq's own AI subtitle counts."""
-    if item.get("ai_sv_exists"):
-        return False
-    return ignore_existing or not (item.get("embedded_sv_exists") or item.get("opensub_sv_exists"))
+def removal_version(item):
+    path = item.get('ai_sv_path')
+    if not path:
+        return ''
+    entry = item.get('sidecar_versions', {}).get(Path(path).name, {})
+    return deletion_version(item['path'], path, item.get('video_id'), entry.get('file'),
+                            item.get('video_ctime_ns'), entry.get('ctime_ns'), entry.get('sha256'), item.get('content_proof'))
 
 
 def subtitle_is_stale(item, job):
-    """True when the video's own size/mtime no longer match what the
-    completed job recorded when it wrote the current .ai.sv.srt -- the file
-    under this name was replaced or re-encoded after the subtitle was made."""
+    if item.get('ai_sv_state') == 'stale':
+        return True
     if not job or job.get("status") != "completed":
         return False
     fingerprint_size = job.get("media_size_bytes")
@@ -192,13 +198,13 @@ def subtitle_is_stale(item, job):
 
 
 def remember_opensubtitles_notice(text):
-    with sqlite3.connect(DATABASE) as db:
+    with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
         db.execute("INSERT OR REPLACE INTO metadata VALUES ('opensubtitles_notice', ?)", (str(text)[:600],))
 
 
 def opensubtitles_notice():
     try:
-        with sqlite3.connect(DATABASE) as db:
+        with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
             row = db.execute("SELECT value FROM metadata WHERE key='opensubtitles_notice'").fetchone()
         return row[0] if row else ''
     except sqlite3.Error:
@@ -233,8 +239,7 @@ def requested_audio_track(value, item):
 AUDIO_TRACK_TITLE_LIMIT = 40
 
 
-def render_audio_track_choice(item, lang="sv"):
-    """A drop-down in the start form for a file with several audio tracks: automatic or one named track."""
+def render_audio_track_choice(item, lang="sv", *, selected=None):
     probe = item.get('probe') or {}
     tracks = probe.get('audio', []) if probe.get('status') == 'ok' else []
     if len(tracks) < 2:
@@ -249,9 +254,19 @@ def render_audio_track_choice(item, lang="sv"):
             # A long track name must not make the drop-down (and with it the table) as wide as the name.
             title = ' '.join(str(track['title']).split())
             parts.append(title if len(title) <= AUDIO_TRACK_TITLE_LIMIT else title[:AUDIO_TRACK_TITLE_LIMIT - 1].rstrip() + '…')
-        options.append(f"<option value='{int(track['index'])}'>{escape(' · '.join(part for part in parts if part))}</option>")
+        chosen = ' selected' if selected == track['index'] else ''
+        options.append(f"<option value='{int(track['index'])}'{chosen}>{escape(' · '.join(part for part in parts if part))}</option>")
     return (f"<label class='audio-pick'>{escape(t('audio_track_label', lang))} "
             f"<select name='audio_track'>{''.join(options)}</select></label> ")
+
+
+def sync_track_choice(item, job, lang):
+    job = job or {}
+    chosen = job.get('audio_track')
+    if (not job.get('queued_proof') or job['queued_proof'] != item.get('content_proof')
+            or job.get('queued_video') != item.get('video_id')):
+        chosen = None
+    return render_audio_track_choice(item, lang, selected=chosen)
 
 
 class BusyError(Exception):
@@ -273,7 +288,7 @@ def perform_library_scan(choice=scan_state.ALL, quick=False):
         try:
             overrides_path = CONFIG / "kind-overrides.json"
             overrides = json.loads(overrides_path.read_text(encoding="utf-8-sig")) if overrides_path.exists() else {}
-            with sqlite3.connect(DATABASE) as db:
+            with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                 saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
                 saved_directories = db.execute("SELECT value FROM metadata WHERE key='library_directories'").fetchone()
             earlier = json.loads(saved[0]) if saved else {}
@@ -282,10 +297,16 @@ def perform_library_scan(choice=scan_state.ALL, quick=False):
             items = scan_library(roots, probe=probe_media, kind_overrides=overrides, progress=SCAN_STATUS.progress,
                                  previous=earlier.get("items") or [], directories=known_directories if quick else None, state=state)
             extra_library.remember_additions(items, earlier.get("items") or [], time.time_ns() // 1_000_000)
-            result = scan_state.merge_scan(earlier, roots, items, datetime.now(timezone.utc).isoformat(), choice == scan_state.ALL)
+            unread = state.get("unread") or []
+            result = scan_state.merge_scan(earlier, roots, items, datetime.now(timezone.utc).isoformat(), choice == scan_state.ALL, unread)
+            if unread:
+                logging.warning("Biblioteksskanning: %d mappar kunde inte läsas, tidigare uppgifter behålls där: %s",
+                                len(unread), ", ".join(unread[:5]))
             directories = {path: record for path, record in known_directories.items() if not scan_state._under(path, roots)}
             directories.update(state.get("directories") or {})
-            with sqlite3.connect(DATABASE) as db:
+            with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
+                db.execute("BEGIN IMMEDIATE")
+                publication.annotate(db, result['items'])
                 db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_scan', ?)", (json.dumps(result),))
                 db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_directories', ?)", (json.dumps(directories),))
             logging.info("Biblioteksskanning%s: %d mappar lästa, %d oförändrade hoppades över, %d filer undersökta, %d återanvända",
@@ -333,6 +354,30 @@ def run_background_scan(choice):
         logging.exception("Library scan failed")
 
 
+def _automatic_start(item, ignore_existing, origin):
+    if item.get("unavailable"):
+        return "Mappen kunde inte läsas vid senaste skanningen."
+    if item.get("ai_sv_exists"):
+        return "En AI-undertext finns redan för filen."
+    if item.get("ambiguous_stem") and not isolated_outputs():
+        return "Flera videor delar undertextens filnamn."
+    # External tracks are checked against disk inside the queue transaction.
+    if not ignore_existing and "embedded" in subtitle_sources(item):
+        return "Filen har redan en inbäddad svensk undertext."
+    if not ignore_existing and (item.get("probe") or {}).get("status") in ("error", "pending"):
+        return "Spåranalysen behöver göras om."
+    try:
+        if not ignore_existing and not needs_swedish_subtitle(item):
+            from library import known_external_tracks
+            if known_external_tracks(item):
+                return "Filen har redan en extern svensk undertext."
+        enqueue_job(DATABASE, item["path"], item["name"], origin=origin,
+                    expected_video=item.get("video_id"), ignore_existing=ignore_existing, scanned_item=item)
+    except (ValueError, OSError) as error:
+        return str(error)
+    return None
+
+
 def auto_start_missing_jobs(items, ignore_existing=False):
     """Queue a job for every scanned file that has never had one and still
     needs a Swedish subtitle. Files with a previous job (failed, cancelled,
@@ -342,12 +387,14 @@ def auto_start_missing_jobs(items, ignore_existing=False):
     for item in items:
         if item.get("kind") not in {"episode", "movie", "media"}:
             continue
-        if not needs_swedish_subtitle(item, ignore_existing):
-            continue
-        if item["path"] in jobs:
-            continue
+        previous = jobs.get(item["path"])
+        if previous and ((not previous.get("queued_video") and previous.get("status") != "deleted")
+                         or (previous.get("queued_video") and same_generation(
+                             previous["queued_video"], item.get("video_id"), previous.get("queued_proof"),
+                             item.get("content_proof")) is not False)):
+            continue      # the same film, or no proof that it is another one
         try:
-            enqueue_job(DATABASE, item["path"], item["name"])
+            _automatic_start(item, ignore_existing, "scan")
         except (sqlite3.Error, OSError):
             logging.exception("Automatisk köning misslyckades för %s", item["path"])
 
@@ -401,26 +448,36 @@ def resolve_webhook_media_per_root(path_str, root_prefixes):
         "Kontrollera rotmapparna under Inställningar.")
 
 
-def add_media_to_library(media):
-    """A file a Radarr/Sonarr/Emby/Jellyfin webhook reported is added to the stored library at once (one file inspected, its folder read),
-    so it shows in SubSynq without waiting for a scan. Its folder record is dropped, so the next quick scan reads that folder again.
-    Returns the new item, or None when the file is not under a library folder."""
+def refresh_changed_view(media_path):
+    try:
+        return add_media_to_library(Path(media_path), wait=2) is not None
+    except (OSError, sqlite3.Error, ValueError):
+        logging.exception("Den ändrade filen kunde inte läsas in igen")
+        return False
+
+
+def shown_versions(form):
+    return {value for value in form.get('view_version', []) if value}
+
+
+def add_media_to_library(media, wait=60):
     root = next((Path(root) for root in scan_state.LIBRARY_ROOTS.values()
                  if str(media) == root or str(media).startswith(root.rstrip("/") + "/")), None)
     if root is None or not media.is_file():
         return None
     overrides_path = CONFIG / "kind-overrides.json"
     overrides = json.loads(overrides_path.read_text(encoding="utf-8-sig")) if overrides_path.exists() else {}
-    if not SCAN_LOCK.acquire(timeout=60):
+    if not SCAN_LOCK.acquire(timeout=wait):
         return None              # a long scan is running; it finds the file itself
     try:
-        with sqlite3.connect(DATABASE) as db:
+        with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
             saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
             saved_directories = db.execute("SELECT value FROM metadata WHERE key='library_directories'").fetchone()
         library = json.loads(saved[0]) if saved else {"items": []}
         directories = json.loads(saved_directories[0]) if saved_directories else {}
         found = [item for item in scan_library([media.parent], probe=probe_media, kind_overrides=overrides,
-                                               previous=library.get("items") or [], recursive=False) if item["path"] == str(media)]
+                                               previous=library.get("items") or [], recursive=False,
+                                               reread=(str(media),)) if item["path"] == str(media)]
         if not found:
             return None
         item = {**found[0], "kind": overrides.get(str(media), "episode" if root.name == "tv" else "movie" if root.name == "movies" else "media"),
@@ -432,7 +489,9 @@ def add_media_to_library(media):
                          or (scan_state._rank(existing) == scan_state._rank(item) and str(existing.get("path")) > str(media))), len(items))
         library["items"] = items[:position] + [item] + items[position:]
         directories.pop(str(media.parent), None)
-        with sqlite3.connect(DATABASE) as db:
+        with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
+            db.execute("BEGIN IMMEDIATE")
+            publication.annotate(db, [item])
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_scan', ?)", (json.dumps(library),))
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_directories', ?)", (json.dumps(directories),))
     finally:
@@ -441,20 +500,27 @@ def add_media_to_library(media):
 
 
 def queue_webhook_media(media, ignore_existing, item=None):
-    """Queue a single file discovered via a Radarr/Sonarr webhook. Returns a
-    human-readable reason when nothing was queued, or None on success -- the
-    caller always answers the webhook with 200 either way, since 'skipped
-    because it already has a subtitle' is not a webhook delivery failure."""
-    preferred, legacy = subtitle_candidates(media)
-    if preferred.is_file() or legacy.is_file():
-        return "En AI-undertext finns redan för filen."
-    if not ignore_existing and has_embedded_swedish_subtitle(item.get("probe") if item else probe_media(media)):
-        return "Filen har redan en inbäddad svensk undertext."
+    if item is None:
+        # The incremental library update can be busy. Use the same sidecar parser for the fallback.
+        if any(path.is_file() for path in existing_targets(media)):
+            return "En AI-undertext finns redan för filen."
+        item = next((entry for entry in scan_library([media.parent], recursive=False)
+                     if entry["path"] == str(media)), None)
+        if item is None:
+            return "Filen finns inte längre i biblioteket."
+        if not ignore_existing:
+            item["probe"] = probe_media(media)
+    return _automatic_start(item, ignore_existing, 'webhook')
+
+
+def settle_interrupted_files():
     try:
-        enqueue_job(DATABASE, str(media), media.name)
-    except ValueError as error:
-        return str(error)
-    return None
+        publication.settle_removals(DATABASE)
+        waiting = subtitle_cleanup.settle_trash(CONFIG / "trash")
+        if waiting:
+            logging.warning("Papperskorgen: %d omgångar väntar på åtkomst och är skyddade", len(waiting))
+    except (OSError, sqlite3.Error, ValueError):
+        logging.exception("Avbrutna filsteg kunde inte stämmas av")
 
 
 def trash_purge_loop():
@@ -473,8 +539,9 @@ def auto_scan_loop():
     interval_seconds = 300
     while True:
         time.sleep(interval_seconds)
+        settle_interrupted_files()
         try:
-            with sqlite3.connect(DATABASE) as db:
+            with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                 metadata = dict(db.execute(
                     "SELECT key, value FROM metadata WHERE key IN "
                     "('auto_scan_enabled', 'auto_start_jobs', 'ignore_existing_subtitle')"))
@@ -506,6 +573,7 @@ def asr_display(job, lang):
 
 
 def render_media_row(item, nested=False, token="", job=None, ignore_existing=False, lang="sv", show="all", *, extra=False):
+    sources = subtitle_sources(item)
     missing = needs_swedish_subtitle(item, ignore_existing)
     from_opensubtitles = bool(item.get("opensub_sv_exists")) and not item.get("ai_sv_exists") and not item.get("embedded_sv_exists")
     row_class = (" class='subtitle-missing'" if missing and not from_opensubtitles
@@ -513,22 +581,21 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
     episode = (f"<strong>{escape(item.get('episode_code') or t('episode_fallback', lang))}</strong> · "
               if nested else "")
     status_class = "opensub" if from_opensubtitles else "missing" if missing else "available"
-    if item.get("ai_sv_exists"):
+    if "ai" in sources:
         status = t("status_ai_exists", lang)
-    elif item.get("embedded_sv_exists"):
+    elif "embedded" in sources:
         status = t("status_embedded_exists", lang)
     elif from_opensubtitles:
         status = t("status_opensub_exists", lang)
+    elif "external" in sources:
+        status = t("status_external_exists", lang)
     else:
         status = t("status_missing", lang)
     job_html = ""
     cancel = view = fallback = ""
     if item.get("embedded_sv_exists") and not item.get("ai_sv_exists"):
         swedish_tracks = [track for track in item.get("probe", {}).get("subtitle", [])
-                          if str(track.get("language", "")).lower().replace("_", "-")
-                          in ("sv", "swe", "sv-se", "swe-se")
-                          or "swedish" in str(track.get("title", "")).lower()
-                          or "svenska" in str(track.get("title", "")).lower()]
+                          if full_track_language(track) == "sv"]
         formats = ", ".join(sorted({str(track.get("codec", "undertext")).replace("hdmv_pgs_subtitle", "PGS")
                                     for track in swedish_tracks}))
         skip_note = t("skip_note_forced" if ignore_existing else "skip_note_default", lang)
@@ -593,6 +660,7 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
             f"onsubmit=\"return confirm('{escape(t('confirm_restart', lang), quote=True)}')\">"
             f"<input type='hidden' name='token' value='{escape(token)}'>"
             f"<input type='hidden' name='media_path' value='{escape(item['path'])}'>"
+            f"<input type='hidden' name='view_version' value='{publication.item_view(item)}'>"
             f"<input type='hidden' name='return_kind' value='{escape(item['kind'])}'>{show_input(show)}"
             f"<button type='submit' class='small-button'>{escape(t('action_rerun', lang))}</button></form>"
         )
@@ -602,6 +670,7 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
         visible_delete = (
             "<form action='/jobs/delete' method='post' class='delete-job-form preserve-seasons' "
             f"onsubmit=\"return confirm('{escape(t('confirm_delete', lang), quote=True)}')\">"
+            f"<input type='hidden' name='delete_version' value='{removal_version(item)}'>"
             f"<input type='hidden' name='token' value='{escape(token)}'>"
             f"<input type='hidden' name='media_path' value='{escape(item['path'])}'>"
             f"<input type='hidden' name='return_kind' value='{escape(item['kind'])}'>{show_input(show)}"
@@ -616,6 +685,7 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
             f"<input type='hidden' name='token' value='{escape(token)}'>"
             f"<input type='hidden' name='media_path' value='{escape(item['path'])}'>"
             f"<input type='hidden' name='return_kind' value='{escape(item['kind'])}'>{show_input(show)}"
+            f"<input type='hidden' name='view_version' value='{publication.item_view(item)}'>"
             "<input type='hidden' name='recreate' value='1'>"
             f"<button type='submit' class='small-button'>{escape(t('action_recreate', lang))}</button></form>"
         )
@@ -625,12 +695,31 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
                 f"{escape(t('extra_view' if extra else 'action_view_subtitle', lang))}</a>")
         if not extra:
             job_html += view
+    if item.get('unavailable'):
+        job_html += f"<span class='small-note'>{escape(t('library_unavailable', lang))}</span>"
+    for target in item.get('conflicts', []):
+        job_html += f"<span class='small-note'>{escape(target.upper())} · {escape(t('conflict_note', lang))}</span>"
+        if token and not_active:
+            job_html += (
+                "<form action='/jobs/conflict' method='post' class='conflict-form preserve-seasons' "
+                f"onsubmit=\"return confirm('{escape(t('conflict_confirm', lang), quote=True)}')\">"
+                f"<input type='hidden' name='token' value='{escape(token)}'>"
+                f"<input type='hidden' name='media_path' value='{escape(item['path'])}'>"
+                f"<input type='hidden' name='language' value='{escape(target)}'>"
+                f"<input type='hidden' name='return_kind' value='{escape(item['kind'])}'>{show_input(show)}"
+                f"<button type='submit' class='small-button'>{escape(t('conflict_keep', lang))}</button></form>")
+    for target in ('sv', 'en'):
+        state = item.get(f'ai_{target}_state')
+        if item.get(f'ai_{target}_exists') and state in ('stale', 'unknown'):
+            label = t('output_' + state, lang)
+            job_html += f"<span class='small-note'>{target.upper()} · {escape(label)}</span>"
     if item.get('ai_en_exists'):
         media_query = quote(item['path'], safe='')
         job_html += (f"<a class='small-link' href='/subtitles/view?media={media_query}&lang=en'>"
                      f"{escape(t('action_view_english_subtitle', lang))}</a>")
     # A subtitle from OpenSubtitles is only the emergency fallback: SubSynq's own AI subtitle can still be made.
-    can_start = (missing or from_opensubtitles) and (not job or job.get("status") in (
+    shared = item.get("ambiguous_stem") and not isolated_outputs()
+    can_start = not shared and not item.get("ai_sv_exists") and (missing or from_opensubtitles or ("external" in sources and "embedded" not in sources)) and (not job or job.get("status") in (
         "failed", "quality_failed", "completed", "deleted", "cancelled"))
     start_html = ""
     if can_start and token:
@@ -640,23 +729,25 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
             "<form action='/jobs/start' method='post' class='start-job-form preserve-seasons'>"
             f"<input type='hidden' name='token' value='{escape(token)}'>"
             f"<input type='hidden' name='media_path' value='{escape(item['path'])}'>{show_input(show)}"
+            f"<input type='hidden' name='view_version' value='{publication.item_view(item)}'>"
             f"{render_audio_track_choice(item, lang)}"
             f"<button type='submit' class='small-button'>{escape(t(start_label, lang))}</button></form>"
         )
-    if token and not_active and not item.get('ai_sv_exists') and opensubtitles.enabled(CONFIG):
-        # The emergency fallback on the file itself (the user, 2026-11-02: to test it on a real film or series), next to "create".
-        fallback = opensubtitles.render_button(item['path'], token, return_kind=item.get('kind', ''),
+    if token and not_active and not item.get('ambiguous_stem') and not item.get('ai_sv_exists') and opensubtitles.enabled(CONFIG):
+
+        fallback = opensubtitles.render_button(item['path'], token, track_choice=sync_track_choice(item, job, lang),
+                                                  return_kind=item.get('kind', ''),
                                                   return_show=show if show != 'all' else '')
     kind_label_keys = {'episode': 'kind_label_episode', 'movie': 'kind_label_movie'}
     kind_label = t(kind_label_keys.get(item.get('kind'), 'kind_label_media'), lang)
-    can_delete = bool(item.get('ai_sv_exists')) and not_active
+    can_delete = bool(item.get('ai_sv_exists')) and not_active and not shared
     bulk_box = ""
     if token and (can_start or can_delete):
         # Belongs to the single bulk form above the list (form= attribute), since
         # every row already holds its own forms and HTML forms cannot nest.
         bulk_box = (f"<input type='checkbox' class='bulk-check' name='media_path' form='bulk-form' "
                     f"value='{escape(item['path'], quote=True)}' data-start='{int(bool(can_start))}' "
-                    f"data-delete='{int(can_delete)}' data-recreate='{int(can_delete)}' aria-label='{escape(item['name'], quote=True)}'> ")
+                    f"data-delete='{int(can_delete)}' data-recreate='{int(can_delete)}' data-delete-version='{removal_version(item)}' data-view-version='{publication.item_view(item)}' aria-label='{escape(item['name'], quote=True)}'> ")
     if extra:
         primary = cancel if not not_active else view or start_html
         if not not_active:
@@ -821,7 +912,7 @@ def extra_resource(resource, query):
     kind = library_kind(query)
     roots = tuple(scan_state.LIBRARY_ROOTS.values())
     keys = set(query.get('ids', [''])[0].split(','))
-    with sqlite3.connect(DATABASE, timeout=2) as db:
+    with contextlib.closing(sqlite3.connect(DATABASE, timeout=2)) as connection, connection as db:
         db.row_factory = sqlite3.Row
         items = extra_details.lookup(db, keys, roots, kind)
         if resource == 'reviews':
@@ -850,7 +941,7 @@ def artwork_busy():
         return True
     working = ACTIVE_JOB_STATUSES - {'queued','restart_queued','delete_queued'}
     marks = ','.join('?' for _ in working)
-    with sqlite3.connect(DATABASE,timeout=1) as db:
+    with contextlib.closing(sqlite3.connect(DATABASE,timeout=1)) as connection, connection as db:
         return bool(db.execute(f'SELECT 1 FROM subtitle_jobs WHERE status IN ({marks}) LIMIT 1',
                                tuple(working)).fetchone())
 
@@ -870,7 +961,7 @@ def series_stamp(items, jobs, ignore):
     return extra_library._digest((ignore, [
         (m['_id'], m.get('series'), m.get('season'), m.get('episode_code'), m.get('mtime_ns'),
          m.get('size_bytes'), m.get('probe'), m.get('ai_sv_exists'), m.get('embedded_sv_exists'),
-         m.get('opensub_sv_exists'), (jobs.get(m['path']) or {}).get('status') in ('failed', 'quality_failed'))
+         subtitle_sources(m), m.get('ambiguous_stem'), (jobs.get(m['path']) or {}).get('status') in ('failed', 'quality_failed'))
         for m in items]))
 
 
@@ -920,7 +1011,7 @@ def extra_rows(query):
     requested = set(filter(None, query.get('ids', [''])[0].split(',')))
     if len(requested) > 60:
         raise ValueError('Too many rows')
-    with sqlite3.connect(DATABASE) as db:
+    with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
         data = dict(db.execute("SELECT key,value FROM metadata WHERE key IN "
                                "('library_scan','ui_language','ignore_existing_subtitle')"))
     jobs = latest_jobs(DATABASE)
@@ -951,7 +1042,7 @@ def render_extra_page(library, paths, items, jobs, ignore_existing, show, token,
         items, jobs, ignore_existing, show, ACTIVE_JOB_STATUSES, needs_swedish_subtitle)
     percent = round(100 * coverage / len(items)) if items else 0
     labels = {key: t('extra_' + key, lang) for key in
-              ('ai', 'embedded', 'opensub', 'none', 'unknown', 'eta', 'empty', 'no_match',
+              ('ai', 'embedded', 'opensub', 'external', 'none', 'unknown', 'eta', 'empty', 'no_match',
                'trailers', 'bonus', 'versions', 'other', 'approved', 'unrated', 'uncertain', 'retry',
                'loading', 'load_error', 'earlier', 'no_jobs', 'report', 'time', 'time_missing', 'remove',
                'saved', 'storage_error', 'full', 'no_video')}
@@ -1048,7 +1139,7 @@ def render_library(items, selected, token="", jobs=None, ignore_existing=False, 
 
 def initialize():
     CONFIG.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DATABASE) as db:
+    with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
         db.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.executemany("INSERT OR IGNORE INTO metadata VALUES (?, ?)", [
             ("instance_id", str(uuid.uuid4())),
@@ -1071,13 +1162,16 @@ def initialize():
             ("ui_language", "sv"),
         ])
     initialize_jobs(DATABASE)
+    settle_interrupted_files()
+    if os.getenv('SUBSYNQ_PIPELINE','standard') == 'standard':
+        cloud_lease.initialize(DATABASE)
 
 
 def library_counts(items):
     counts = {}
     for kind, _label in LIBRARY_KIND_LABELS:
         matching = [item for item in items if item.get("kind", "media") == kind]
-        with_subtitle = sum(1 for item in matching if item.get("ai_sv_exists") or item.get("embedded_sv_exists"))
+        with_subtitle = sum(not needs_swedish_subtitle(item) for item in matching)
         counts[kind] = (len(matching), with_subtitle)
     return counts
 
@@ -1343,10 +1437,8 @@ def queue_status_label(status, lang="sv"):
 RERUNNABLE_STATUSES = ('failed', 'quality_failed', 'completed', 'cancelled', 'deleted')
 
 
-def retry_failed_job(database, media_path, job_id, *, replace_existing=False):
-    """Run a file again from its latest finished run, using normal library/queue guards. An existing AI subtitle is only replaced
-    (moved to the trash by the restart) after the user's explicit confirmation."""
-    with sqlite3.connect(database) as db:
+def retry_failed_job(database, media_path, job_id, *, replace_existing=False, shown=None):
+    with contextlib.closing(sqlite3.connect(database)) as connection, connection as db:
         saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
         ignore = db.execute("SELECT value FROM metadata WHERE key='ignore_existing_subtitle'").fetchone()
     library = json.loads(saved[0]) if saved else {'items': []}
@@ -1360,10 +1452,11 @@ def retry_failed_job(database, media_path, job_id, *, replace_existing=False):
     if item.get('ai_sv_exists'):
         if not replace_existing or not item.get('ai_sv_path'):
             raise ValueError('En AI-undertext finns redan. Ladda om sidan och bekräfta omkörningen.')
-        return enqueue_restart(database, item['path'], item['name'], item['ai_sv_path'])
+        return enqueue_restart(database, item['path'], item['name'], item['ai_sv_path'], shown=shown)
     if item.get('embedded_sv_exists') and not (ignore and ignore[0] == '1'):
         raise ValueError('Filen har redan en inbäddad svensk undertext.')
-    return enqueue_job(database, item['path'], item['name'], job.get('audio_track'))
+    return enqueue_job(database, item['path'], item['name'], job.get('audio_track'), origin='retry', expected_video=item.get('video_id'),
+                       shown=shown if item.get('video_id') else None)
 
 
 def render_message_badges(message, status):
@@ -1383,7 +1476,7 @@ def render_message_badges(message, status):
 
 def current_layout():
     try:
-        with sqlite3.connect(DATABASE) as db:
+        with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
             row = db.execute("SELECT value FROM metadata WHERE key='layout'").fetchone()
     except sqlite3.Error:
         row = None
@@ -1393,7 +1486,7 @@ def current_layout():
 
 def render_status_strip(jobs, hardware, lang="sv"):
     try:
-        with sqlite3.connect(DATABASE) as db:
+        with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
             row = db.execute("SELECT value FROM metadata WHERE key='hardware_preference'").fetchone()
         preference = row[0] if row else "auto"
     except sqlite3.Error:
@@ -1458,18 +1551,20 @@ def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv")
             f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
             f"<input type='hidden' name='media_path' value='{escape(job.get('media_path') or '', quote=True)}'>"
             f"<input type='hidden' name='job_id' value='{int(job.get('id') or 0)}'>"
+            f"<input type='hidden' name='view_version' value='{publication.item_view(item)}'>"
             f"<input type='hidden' name='replace_existing' value='{int(replace)}'>"
             f"<button type='submit' class='small-button'>{escape(t('action_retry_failed', lang))}</button></form>")
     delete_html = ""
     if (not cancellable and status in ('quality_failed', 'failed') and token and item and not item.get('ai_sv_exists')
             and opensubtitles.enabled(CONFIG)):
-        # The user's emergency fallback (2026-11-02): a subtitle for exactly this file from OpenSubtitles, never by title.
-        retry_html += opensubtitles.render_button(job.get('media_path'), token)
+
+        retry_html += opensubtitles.render_button(job.get('media_path'), token, track_choice=sync_track_choice(item, job, lang))
     if not cancellable and status in RERUNNABLE_STATUSES and token and item and item.get('ai_sv_exists') and item.get('ai_sv_path'):
         # The user 2026-10-25: delete the subtitle from the queue page too, not only from the library lists.
         delete_html = (
             "<form action='/jobs/delete' method='post' "
             f"onsubmit=\"return confirm('{escape(t('confirm_delete', lang), quote=True)}')\">"
+            f"<input type='hidden' name='delete_version' value='{removal_version(item)}'>"
             f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
             f"<input type='hidden' name='media_path' value='{escape(job.get('media_path') or '', quote=True)}'>"
             "<input type='hidden' name='return_kind' value='queue'>"
@@ -1499,6 +1594,9 @@ def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv")
         f"<div class='title'>{job_number_html(job.get('id'), lang)}{escape(job.get('media_name') or job.get('media_path') or '')}"
         f"<span class='job-msg-wrap{' has-badges' if badges_html else ''}'><br><small class='muted job-msg'>{message}</small>{badges_html}</span>{progress_html}"
         + (f"<br><small class='muted'>{escape(details)}</small>" if details else "")
+        + (source_audit_view.queue_summary(CONFIG, job, job['_audit_instance'], lang)
+           if job.get('_audit_instance') and status not in ('deleted', 'queued', 'restart_queued') else "")
+        + (doubtful_report.queue_review(CONFIG, job.get('id'), lang) if status == 'completed' else "")
         + ("<br><small>" + doubtful_report.report_link(
             job['id'], lang, job_report=os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard') + "</small>"
            if status == 'completed' and doubtful_report.has_report(CONFIG, job.get('id') or 0) else "")
@@ -1898,7 +1996,7 @@ def render_log_content(events, page, total_pages, lang="sv"):
 def auth_settings():
     """(password hash, session secret); the hash is empty when no password is set."""
     try:
-        with sqlite3.connect(f"{DATABASE.as_uri()}?mode=ro", uri=True, timeout=5) as db:
+        with contextlib.closing(sqlite3.connect(f"{DATABASE.as_uri()}?mode=ro", uri=True, timeout=5)) as connection, connection as db:
             stored = dict(db.execute("SELECT key, value FROM metadata WHERE key IN "
                                      "('auth_password_hash', 'auth_secret', 'ui_language')"))
     except sqlite3.Error:
@@ -1908,7 +2006,7 @@ def auth_settings():
 
 def ui_language_setting():
     try:
-        with sqlite3.connect(f"{DATABASE.as_uri()}?mode=ro", uri=True, timeout=5) as db:
+        with contextlib.closing(sqlite3.connect(f"{DATABASE.as_uri()}?mode=ro", uri=True, timeout=5)) as connection, connection as db:
             row = db.execute("SELECT value FROM metadata WHERE key='ui_language'").fetchone()
     except sqlite3.Error:
         return "sv"
@@ -1917,7 +2015,7 @@ def ui_language_setting():
 
 def confirm_actions_enabled():
     try:
-        with sqlite3.connect(f"{DATABASE.as_uri()}?mode=ro", uri=True, timeout=5) as db:
+        with contextlib.closing(sqlite3.connect(f"{DATABASE.as_uri()}?mode=ro", uri=True, timeout=5)) as connection, connection as db:
             row = db.execute("SELECT value FROM metadata WHERE key='confirm_actions'").fetchone()
     except sqlite3.Error:
         return True
@@ -1945,7 +2043,7 @@ def render_page(page_title, active_nav, content, theme, accent, jobs, hardware, 
 
 def status(*, read_only=False):
     mode = "ro" if read_only else "rw"
-    with sqlite3.connect(f"{DATABASE.as_uri()}?mode={mode}", uri=True, timeout=2) as db:
+    with contextlib.closing(sqlite3.connect(f"{DATABASE.as_uri()}?mode={mode}", uri=True, timeout=2)) as connection, connection as db:
         # A real write verifies that /config is still usable, without changing metadata.
         if not read_only:
             db.execute("UPDATE metadata SET value=value WHERE key='instance_id'")
@@ -2036,6 +2134,11 @@ def format_client_timing(form):
             + (f", långsammast {slowest} {slowest_ms} ms" if slowest and slowest_ms is not None else ""))
 
 
+class WebServer(ThreadingHTTPServer):
+    # Accept a burst before its first short scan finishes so concurrent requests can share that scan.
+    request_queue_size = max(16, ThreadingHTTPServer.request_queue_size)
+
+
 class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         parsed = super().parse_request()
@@ -2057,10 +2160,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/scan", '/hardware', '/settings', '/settings/automation',
                              '/settings/media', '/settings/artwork', '/api/art/refresh', '/settings/webhook-token', '/settings/language',
                              '/cloud-cost', '/cloud-key', '/cloud-key/remove', '/cloud-refresh',
-                             '/cloud-offer', '/jobs/start', '/jobs/retry', '/jobs/delete', '/jobs/restart', '/jobs/cancel', '/jobs/execution',
+                             '/cloud-offer', '/jobs/start', '/jobs/retry', '/jobs/delete', '/jobs/restart', '/jobs/conflict', '/jobs/cancel', '/jobs/execution',
                              '/cleanup/trash', '/cleanup/restore', '/cleanup/empty', '/cleanup/retention', '/cleanup/rewrap',
                              '/jobs/bulk', '/jobs/history/clear', '/jobs/history/show', '/models/remove', '/models/update', '/models/pack', '/models/pause', '/login', '/settings/security',
-                             '/api/client-timing', '/cloud/session/start', '/cloud/session/stop',
+                             '/api/client-timing', '/cloud/session/start', '/cloud/session/stop', '/cloud/session/check',
                              '/settings/opensubtitles', '/jobs/opensubtitles'):
             self.respond(404, "text/plain", "Sidan saknas")
             return
@@ -2120,9 +2223,13 @@ class Handler(BaseHTTPRequestHandler):
                 gpu_query = normalize_gpu_query(form.get('gpu_query', [''])[0]) if provider == 'vast' else ''
                 vram_bands = normalize_vram_bands(form.get('vram', []))
                 if self.path == '/cloud-key':
-                    save_key(CONFIG, provider, form.get('api_key', [''])[0].strip())
+                    new_key = form.get('api_key', [''])[0].strip()
+                    try:
+                        cloud_lease.change_key(DATABASE, CONFIG, provider, new_key)
+                    except cloud_lease.Blocked:
+                        cloud_lease.recover_key(DATABASE, CONFIG, provider, new_key)
                 elif self.path == '/cloud-key/remove':
-                    remove_key(CONFIG, provider)
+                    cloud_lease.change_key(DATABASE, CONFIG, provider, None)
                 elif self.path == '/cloud-refresh':
                     catalog(CONFIG, provider, force=True, gpu_query=gpu_query, vram_bands=vram_bands)
                 else:
@@ -2137,7 +2244,7 @@ class Handler(BaseHTTPRequestHandler):
                     if offer is None:
                         self.respond(409, 'text/plain', 'Erbjudandet finns inte längre. Uppdatera listan och välj igen.')
                         return
-                    with sqlite3.connect(DATABASE) as db:
+                    with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                         row = db.execute("SELECT value FROM metadata WHERE key='cloud_cost_profile'").fetchone()
                         profile = load_profile(row[0] if row else None)
                         # The offer's own country and machine travel with the price: the rental tries that
@@ -2150,6 +2257,9 @@ class Handler(BaseHTTPRequestHandler):
                                        vram_gb=offer.get('vram_gb'))
                         db.execute("INSERT OR REPLACE INTO metadata VALUES ('cloud_cost_profile', ?)",
                                    (json.dumps(profile, ensure_ascii=False),))
+            except cloud_lease.Blocked as error:
+                self.respond(409, 'text/plain', str(error))
+                return
             except (ValueError, OSError, sqlite3.Error):
                 self.respond(400, 'text/plain', 'Molninställningen kunde inte sparas.')
                 return
@@ -2190,7 +2300,7 @@ class Handler(BaseHTTPRequestHandler):
             if return_to not in ('/', '/settings'):
                 return_to = '/'
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     if os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard':
                         job_execution.save_preference(db, preference)
                     else:
@@ -2210,7 +2320,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(400, 'text/plain', 'Ogiltiga kostnadsuppgifter.')
                 return
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     db.execute("INSERT OR REPLACE INTO metadata VALUES ('cloud_cost_profile', ?)",
                                (json.dumps(profile, ensure_ascii=False),))
             except sqlite3.Error:
@@ -2229,7 +2339,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(400, 'text/plain', 'Ogiltigt utseendeval.')
                 return
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     saved_rows = [('theme', theme), ('accent', accent)] + ([('layout', layout)] if layout else [])
                     db.executemany("INSERT OR REPLACE INTO metadata VALUES (?, ?)", saved_rows)
             except sqlite3.Error:
@@ -2250,7 +2360,7 @@ class Handler(BaseHTTPRequestHandler):
             include_english = '1' if form.get('include_english_subtitle', [''])[0] == '1' else '0'
             confirm_actions = '1' if form.get('confirm_actions', [''])[0] == '1' else '0'
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     db.executemany("INSERT OR REPLACE INTO metadata VALUES (?, ?)", [
                         ('ignore_existing_subtitle', ignore_existing),
                         ('auto_scan_enabled', auto_scan),
@@ -2276,7 +2386,7 @@ class Handler(BaseHTTPRequestHandler):
                       'emby_movies_root_prefix', 'emby_tv_root_prefix')
             updates = [(key, form[key][0].strip()) for key in fields if key in form]
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     db.executemany("INSERT OR REPLACE INTO metadata VALUES (?, ?)", updates)
             except sqlite3.Error:
                 self.respond(503, 'text/plain', 'Rotmapparna kunde inte sparas.')
@@ -2288,7 +2398,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == '/settings/webhook-token':
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     db.execute("INSERT OR REPLACE INTO metadata VALUES ('webhook_token', ?)",
                                (secrets.token_urlsafe(24),))
             except sqlite3.Error:
@@ -2305,7 +2415,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(400, 'text/plain', 'Okänt språk.')
                 return
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     db.execute("INSERT OR REPLACE INTO metadata VALUES ('ui_language', ?)", (language,))
             except sqlite3.Error:
                 self.respond(503, 'text/plain', 'Språkvalet kunde inte sparas.')
@@ -2315,6 +2425,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if self.path in ('/models/pause', '/models/remove', '/models/pack', '/models/update'):
+            # Re-evaluate the posted action, even for an old browser tab. On a
+            # fresh installation the manager may not have published a file yet.
+            guard = (self.path in ('/models/remove', '/models/update') or form.get('remove')
+                     or (self.path == '/models/pack' and form.get('enabled') == ['1'])
+                     or (self.path == '/models/pause' and form.get('paused') == ['0']))
+            if guard and (Path(CONFIG) / 'models-status.json').exists():
+                current = models_card.load_status(CONFIG) or {}
+                if (not current or current.get('status_error')
+                        or any(m.get('status_unknown') or m.get('unsupported') for m in current['models']
+                               if self.path in ('/models/remove', '/models/update')
+                               or m['id'] in form.get('id', []) or m.get('language') in form.get('language', []))):
+                    self.respond(409, 'text/plain', 'Modellstatus kan inte verifieras. Kontrollera Modeller.')
+                    return
         if self.path == '/models/pause':
             if os.getenv('SUBSYNQ_PIPELINE', 'standard') != 'standard':
                 self.respond(404, 'text/plain', 'Sidan saknas')
@@ -2507,10 +2631,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
-        if self.path in ('/cloud/session/start', '/cloud/session/stop'):
+        if self.path in ('/cloud/session/start', '/cloud/session/stop', '/cloud/session/check'):
             # A cloud session (app/cloud_session.py): the page only asks; the worker rents, keeps and destroys the server.
             try:
                 cloud_session.request(DATABASE, self.path.rsplit('/', 1)[1],
+                                      plan_version=form.get('plan_version', [''])[0],
                                       reset_cloud_default=os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard')
             except (ValueError, sqlite3.Error) as error:
                 self.respond(400, 'text/plain', str(error))
@@ -2549,20 +2674,23 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/jobs/opensubtitles':
             media_path = form.get('media_path', [''])[0]
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
                 item = runnable_library_item(json.loads(saved[0]) if saved else {'items': []}, media_path)
                 if item is None:
                     raise ValueError('Filen finns inte i den aktuella biblioteksskanningen.')
+                track = requested_audio_track(form.get('audio_track', [''])[0], item)
+                version = item.get('video_id') or publication.video_id(Path(item['path']))
                 try:
-                    result = opensubtitles.fetch(CONFIG, item['path'], f'SubSynq v{VERSION}')
+                    result = opensubtitles.fetch(CONFIG, item['path'], f'SubSynq v{VERSION}', expected_video=version)
                 except opensubtitles.NeedsTimingCheck as check:
                     # The timing check needs the worker's speech detector: hand the file over (worker: opensubtitles_request_loop).
-                    with sqlite3.connect(DATABASE) as db:
+                    with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
+                        db.execute("BEGIN IMMEDIATE")
                         row = db.execute("SELECT value FROM metadata WHERE key='opensubtitles_requests'").fetchone()
                         pending = [r for r in (json.loads(row[0]) if row else []) if r.get('media_path') != item['path']]
                         db.execute("INSERT OR REPLACE INTO metadata VALUES ('opensubtitles_requests', ?)",
-                                   (json.dumps(pending + [{'media_path': item['path']}]),))
+                                   (json.dumps(pending + [{'media_path': item['path'], 'video_id': version, 'audio_track': track}]),))
                     raise opensubtitles.OpenSubtitlesError(f"{item['name']}: {check} Det tar ungefär en halv minut; ladda om sidan.") from check
                 opensubtitles.mark_in_library(DATABASE, item['path'])
                 notice = (f"{item['name']}: svensk undertext hämtad från OpenSubtitles (matchad på {result['how']}"
@@ -2582,7 +2710,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 retry_failed_job(DATABASE, form.get('media_path', [''])[0],
                                  int(form.get('job_id', ['0'])[0]),
-                                 replace_existing=form.get('replace_existing', ['0'])[0] == '1')
+                                 replace_existing=form.get('replace_existing', ['0'])[0] == '1', shown=shown_versions(form))
+            except publication.ViewChanged as error:
+                refresh_changed_view(form.get('media_path', [''])[0])
+                self.respond(409, 'text/plain', str(error))
+                return
             except (ValueError, sqlite3.Error, OSError) as error:
                 self.respond(400, 'text/plain', str(error))
                 return
@@ -2594,7 +2726,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/jobs/start':
             media_path = form.get('media_path', [''])[0]
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
                     ignore_row = db.execute(
                         "SELECT value FROM metadata WHERE key='ignore_existing_subtitle'").fetchone()
@@ -2608,7 +2740,12 @@ class Handler(BaseHTTPRequestHandler):
                 if item.get('embedded_sv_exists') and not ignore_existing:
                     raise ValueError('Avsnittet har redan en inbäddad svensk undertext.')
                 enqueue_job(DATABASE, item['path'], item['name'],
-                            requested_audio_track(form.get('audio_track', [''])[0], item))
+                            requested_audio_track(form.get('audio_track', [''])[0], item), expected_video=item.get('video_id'),
+                            shown=shown_versions(form) if item.get('video_id') else None)
+            except publication.ViewChanged as error:
+                refresh_changed_view(media_path)
+                self.respond(409, 'text/plain', str(error))
+                return
             except (ValueError, sqlite3.Error, OSError) as error:
                 self.respond(400, 'text/plain', str(error))
                 return
@@ -2625,7 +2762,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(400, 'text/plain', 'Inget markerat.')
                 return
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
                     ignore_row = db.execute(
                         "SELECT value FROM metadata WHERE key='ignore_existing_subtitle'").fetchone()
@@ -2645,18 +2782,24 @@ class Handler(BaseHTTPRequestHandler):
                     if item is None or (job and job.get('status') in ACTIVE_JOB_STATUSES):
                         raise ValueError('not eligible')
                     if action == 'start':
-                        if not needs_swedish_subtitle(item, ignore_existing):
+                        if (item.get('ai_sv_exists') or (item.get('ambiguous_stem') and not isolated_outputs())
+                                or not needs_swedish_subtitle(item, ignore_existing)):
                             raise ValueError('not eligible')
-                        enqueue_job(DATABASE, item['path'], item['name'])
+                        enqueue_job(DATABASE, item['path'], item['name'], expected_video=item.get('video_id'),
+                                    shown=shown_versions(form) if item.get('video_id') else None)
                     else:
                         if not item.get('ai_sv_exists') or not item.get('ai_sv_path'):
                             raise ValueError('not eligible')
                         if action == 'recreate':
-                            enqueue_restart(DATABASE, item['path'], item['name'], item['ai_sv_path'])
+                            enqueue_restart(DATABASE, item['path'], item['name'], item['ai_sv_path'], shown=shown_versions(form))
                         else:
-                            delete_subtitle_now(DATABASE, item['path'], item['name'], item['ai_sv_path'])
+                            delete_subtitle_now(DATABASE, item['path'], item['name'], item['ai_sv_path'],
+                                                confirmed=set(form.get('delete_version', [])))
                     done += 1
-                except (ValueError, sqlite3.Error):
+                except publication.ViewChanged:
+                    refresh_changed_view(media_path)
+                    skipped += 1
+                except (ValueError, sqlite3.Error, OSError):
                     skipped += 1
             logging.info('Flervalsåtgärd %s: %d köade, %d hoppades över', action, done, skipped)
             self.send_response(303)
@@ -2668,7 +2811,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/jobs/delete':
             media_path = form.get('media_path', [''])[0]
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
                 library = json.loads(saved[0]) if saved else {'items': []}
                 item = next((candidate for candidate in library['items']
@@ -2681,7 +2824,8 @@ class Handler(BaseHTTPRequestHandler):
                                    'restart_queued', 'restarting'}
                 if job and job.get('status') in active_statuses:
                     raise ValueError('Ett aktivt jobb måste avslutas innan AI-undertexten kan tas bort.')
-                delete_subtitle_now(DATABASE, item['path'], item['name'], item['ai_sv_path'])
+                delete_subtitle_now(DATABASE, item['path'], item['name'], item['ai_sv_path'],
+                                    confirmed=set(form.get('delete_version', [])))
             except (ValueError, sqlite3.Error, OSError) as error:
                 self.respond(400, 'text/plain', str(error))
                 return
@@ -2705,10 +2849,29 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if self.path == '/jobs/conflict':
+            # One language at a time: the visible file is kept and the other versions stay saved beside it.
+            media_path = form.get('media_path', [''])[0]
+            try:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
+                    saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
+                item = runnable_library_item(json.loads(saved[0]) if saved else {'items': []}, media_path)
+                if item is None:
+                    raise ValueError('Filen finns inte i den aktuella biblioteksskanningen.')
+                kept = publication.keep_current_file(DATABASE, item['path'], form.get('language', [''])[0])
+                logging.info('Filkonflikt avslutad, %d versioner bevarade', len(kept))
+            except (ValueError, sqlite3.Error, OSError) as error:
+                self.respond(400, 'text/plain', str(error))
+                return
+            self.send_response(303)
+            self.send_header('Location', library_return_path(item['kind'], 'conflict', form.get('return_show', [''])[0]))
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if self.path == '/jobs/restart':
             media_path = form.get('media_path', [''])[0]
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
                 library = json.loads(saved[0]) if saved else {'items': []}
                 item = next((candidate for candidate in library['items']
@@ -2723,7 +2886,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Ett aktivt jobb måste avslutas innan filen kan köras om.')
                 if not subtitle_is_stale(item, job) and form.get('recreate', ['0'])[0] != '1':
                     raise ValueError('Videofilen matchar fortfarande undertexten; ingen omkörning behövs.')
-                enqueue_restart(DATABASE, item['path'], item['name'], item['ai_sv_path'])
+                enqueue_restart(DATABASE, item['path'], item['name'], item['ai_sv_path'], shown=shown_versions(form))
+            except publication.ViewChanged as error:
+                refresh_changed_view(media_path)
+                self.respond(409, 'text/plain', str(error))
+                return
             except (ValueError, sqlite3.Error, OSError) as error:
                 self.respond(400, 'text/plain', str(error))
                 return
@@ -2745,7 +2912,7 @@ class Handler(BaseHTTPRequestHandler):
             if return_kind == 'queue':
                 destination = '/queue'
             else:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
                 library = json.loads(saved[0]) if saved else {'items': []}
                 item = runnable_library_item(library, media_path)
@@ -2849,17 +3016,17 @@ class Handler(BaseHTTPRequestHandler):
                     fail("short")
                     return
                 secret = auth.new_secret()
-                with sqlite3.connect(DATABASE, timeout=10) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE, timeout=10)) as connection, connection as db:
                     db.execute("INSERT OR REPLACE INTO metadata VALUES ('auth_password_hash', ?)", (auth.hash_password(new),))
                     db.execute("INSERT OR REPLACE INTO metadata VALUES ('auth_secret', ?)", (secret,))
                 self.redirect("/settings/security?saved=set",
                               auth.set_cookie_header(auth.make_session(secret), self.secure_request()))
             elif action == "remove":
-                with sqlite3.connect(DATABASE, timeout=10) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE, timeout=10)) as connection, connection as db:
                     db.execute("DELETE FROM metadata WHERE key IN ('auth_password_hash', 'auth_secret')")
                 self.redirect("/settings/security?saved=removed", auth.clear_cookie_header(self.secure_request()))
             elif action == "logout_all" and password_hash:
-                with sqlite3.connect(DATABASE, timeout=10) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE, timeout=10)) as connection, connection as db:
                     db.execute("INSERT OR REPLACE INTO metadata VALUES ('auth_secret', ?)", (auth.new_secret(),))
                 self.redirect("/login", auth.clear_cookie_header(self.secure_request()))
             else:
@@ -2880,7 +3047,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         query = parse_qs(urlsplit(self.path).query)
         try:
-            with sqlite3.connect(DATABASE) as db:
+            with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                 metadata = dict(db.execute(
                     "SELECT key, value FROM metadata WHERE key IN "
                     "('webhook_token','radarr_root_prefix','sonarr_root_prefix',"
@@ -3103,7 +3270,7 @@ class Handler(BaseHTTPRequestHandler):
             lang = lang if lang in ('sv', 'en') else 'sv'
             exists_key, path_key = f'ai_{lang}_exists', f'ai_{lang}_path'
             try:
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
                 library = json.loads(saved[0]) if saved else {'items': []}
                 item = next(candidate for candidate in library['items']
@@ -3111,7 +3278,8 @@ class Handler(BaseHTTPRequestHandler):
                 subtitle = Path(item[path_key]).resolve()
                 allowed = tuple(Path(root).resolve() for root in ('/tv', '/movies', '/extra'))
                 if isolated_outputs():
-                    if subtitle not in {p.resolve() for p in subtitle_candidates(media_path, lang)}:
+                    if subtitle.parent != Path(media_path).resolve().parent or not is_target(
+                            Path(media_path).with_name(subtitle.name), media_path, lang):
                         raise ValueError()
                 elif not any(subtitle.is_relative_to(root) for root in allowed):
                     raise ValueError()
@@ -3141,7 +3309,7 @@ class Handler(BaseHTTPRequestHandler):
             group = parse_qs(query_string).get('series', [''])[0]
             try:
                 data = status()
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
                 library = json.loads(saved[0]) if saved else {'items': []}
                 jobs = latest_jobs(DATABASE)
@@ -3165,7 +3333,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             data = status(read_only=True) if path in ("/reports/acoustic", "/reports/performance") else status()
-            with sqlite3.connect(DATABASE) as db:
+            with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                 saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
             library = json.loads(saved[0]) if saved else {"scanned_at": None, "items": []}
         except (sqlite3.Error, OSError, RuntimeError):
@@ -3205,7 +3373,8 @@ class Handler(BaseHTTPRequestHandler):
                                                    data["cloud_cost_profile"],
                                                    after_hardware=cloud_session.render(
                                                        cloud_session.load(DATABASE), data["hardware_preference"], SCAN_TOKEN,
-                                                       always_button=bool(cloud_providers) and os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard'))
+                                                       always_button=bool(cloud_providers) and os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard',
+                                                       lang=data["ui_language"]))
                 page_title, active_nav = t("page_title_overview", data["ui_language"]), "overview"
             elif path == "/settings":
                 content = render_settings_content(data["theme"], data["accent"], display_hardware,
@@ -3230,7 +3399,7 @@ class Handler(BaseHTTPRequestHandler):
                                                 query.get("saved", [""])[0] == "1")
                 page_title, active_nav = t("page_title_settings_theme", data["ui_language"]), "settings:theme"
             elif path == "/settings/media":
-                with sqlite3.connect(DATABASE) as db:
+                with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                     secrets_row = dict(db.execute(
                         "SELECT key, value FROM metadata WHERE key IN "
                         "('webhook_token','radarr_root_prefix','sonarr_root_prefix',"
@@ -3266,16 +3435,17 @@ class Handler(BaseHTTPRequestHandler):
                     gpu_query = ''
                 vram_bands = normalize_vram_bands(query.get('vram', []))
                 saved_event = query.get('saved', [''])[0]
-                notices = {'key': 'API-nyckeln sparades lokalt.', 'removed': 'API-nyckeln togs bort.',
-                           'refreshed': 'Listan har uppdaterats.', 'offer': 'Aktuellt pris och serverns land kopierades till din kostnadsplan.'}
-                # The session card here too (the user, 2026-10-28): start and stop the rented server where it is chosen.
-                content = (cloud_session.render(cloud_session.load(DATABASE), data["hardware_preference"], SCAN_TOKEN, always_button=True)
+                notices = {name: t(f'cc_notice_{name}', data["ui_language"]) for name in ('key', 'removed', 'refreshed', 'offer')}
+
+                content = (cloud_session.render(cloud_session.load(DATABASE), data["hardware_preference"], SCAN_TOKEN, always_button=True,
+                                                lang=data["ui_language"])
                            + render_cloud_market(provider, provider in load_keys(CONFIG),
                                                  catalog(CONFIG, provider, gpu_query=gpu_query,
                                                          vram_bands=vram_bands), SCAN_TOKEN,
-                                                 notices.get(saved_event, ''), gpu_query, vram_bands)
+                                                 notices.get(saved_event, ''), gpu_query, vram_bands,
+                                                 lang=data["ui_language"])
                            + render_cloud_cost(data['cloud_cost_profile'], SCAN_TOKEN,
-                                               saved_event == 'cloud'))
+                                               saved_event == 'cloud', lang=data["ui_language"]))
                 page_title, active_nav = t("page_title_settings_cloud", data["ui_language"]), "settings:cloud"
             elif path == "/queue":
                 def parse_page(name):
@@ -3286,12 +3456,15 @@ class Handler(BaseHTTPRequestHandler):
                 if job_performance.enabled():
                     jobs = {k: dict(j, _performance_live=job_performance.live(
                         CONFIG, j, data['instance_id'], data['ui_language'])) for k, j in jobs.items()}
+                if os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard':
+                    jobs = {k: dict(j, _audit_instance=data['instance_id']) for k, j in jobs.items()}
                 content = render_queue_content(library["items"], jobs, SCAN_TOKEN,
                                                 parse_page("queue_page"), parse_page("page"),
                                                 data["ui_language"], job_history.hidden_ids(DATABASE))
                 content = cloud_session.render(
                     cloud_session.load(DATABASE), data["hardware_preference"], SCAN_TOKEN,
-                    always_button=bool(cloud_providers) and os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard') + content
+                    always_button=bool(cloud_providers) and os.getenv('SUBSYNQ_PIPELINE', 'standard') == 'standard',
+                    lang=data["ui_language"]) + content
                 if query.get("saved", [""])[0] == "opensubtitles" and opensubtitles_notice():
                     content = (f"<div class='card'><h2>OpenSubtitles</h2><p role='status'>{escape(opensubtitles_notice())}</p></div>"
                                + content)
@@ -3441,4 +3614,4 @@ if __name__ == "__main__":
     threading.Thread(target=auto_scan_loop, daemon=True).start()
     threading.Thread(target=trash_purge_loop, daemon=True).start()
     logging.info("SubSynq %s listening on port 8080", VERSION)
-    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+    WebServer(("0.0.0.0", 8080), Handler).serve_forever()

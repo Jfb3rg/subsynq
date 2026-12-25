@@ -214,16 +214,18 @@ class RouteTests(Base):
     def test_a_file_needing_the_timing_check_is_handed_to_the_worker(self):
         # 2026-11-04: no exact match, but the .nfo names the film; the worker (speech detector) checks the timing.
         self.enable()
-        item = {'path': str(self.media), 'name': self.media.name, 'kind': 'movie'}
+        item = {'path': str(self.media), 'name': self.media.name, 'kind': 'movie',
+                'probe': {'status': 'ok', 'audio': [{'index': 0}, {'index': 2}]}}
         with sqlite3.connect(self.config / 'subsynq.db') as db:
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_scan', ?)", (json.dumps({'items': [item]}),))
         identity = {'kind': 'movie', 'imdb': 5034838, 'tmdb': None}
         with patch.object(os_, 'fetch', side_effect=os_.NeedsTimingCheck(identity)):
             self.post('/jobs/opensubtitles', media_path=str(self.media), return_kind='movie')
-            self.post('/jobs/opensubtitles', media_path=str(self.media), return_kind='movie')     # pressed twice: asked once
+            self.post('/jobs/opensubtitles', media_path=str(self.media), return_kind='movie', audio_track='0')     # pressed twice: asked once
         with sqlite3.connect(self.config / 'subsynq.db') as db:
             pending = json.loads(db.execute("SELECT value FROM metadata WHERE key='opensubtitles_requests'").fetchone()[0])
-        self.assertEqual(pending, [{'media_path': str(self.media)}])
+        from subtitle_publication import video_id
+        self.assertEqual(pending, [{'media_path': str(self.media), 'video_id': video_id(self.media), 'audio_track': 0}])
         self.assertIn('tt5034838', server.opensubtitles_notice())
 
     def test_the_queue_button_only_for_refused_runs_when_switched_on(self):

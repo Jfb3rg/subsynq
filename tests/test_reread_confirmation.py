@@ -26,7 +26,7 @@ def leading_word(record, *, start=9.7, end=9.8, word='Well,'):
 class ReplacementConfirmationTests(unittest.TestCase):
     def sample(self):
         row, record = sample()
-        record.update(current='We go.', candidate=row['source'], decision='ersatt')
+        record.update(current='We go.', candidate=row['source'], applied=True, decision='ersatt')
         return row, record
 
     def confirm(self, row, record):
@@ -66,6 +66,7 @@ class ReplacementConfirmationTests(unittest.TestCase):
                          'omläsningen innehåller redan skrivna grannord', None):
             row, record = self.sample()
             record['decision'] = decision
+            record.pop('applied', None)
             self.assertEqual(self.confirm(row, record), [])
 
     def test_missing_or_stale_candidate_or_changed_final_words_cannot_clear_a_flag(self):
@@ -248,7 +249,7 @@ class ConfirmationComparisonTests(unittest.TestCase):
             elif kind == 'times':
                 row['end'] = 11.8
             else:
-                record['decision'] = 'ersatt'
+                record.update(applied=True, decision='ersatt')
             self.assertEqual(self.confirm(row, record), [])
 
     def test_one_family_or_duplicate_readers_cannot_supply_proof(self):

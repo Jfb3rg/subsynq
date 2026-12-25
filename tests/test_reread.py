@@ -168,13 +168,15 @@ class ReadingTests(unittest.TestCase):
                 patch.object(worker, 'check_cancelled'), patch.object(worker, 'trim_cpu_allocator'):
             return worker.reread_readings(job, Path('/media/film.mp4'), rows, ids)
 
-    def test_without_a_known_language_the_clips_vote_and_the_odd_one_out_is_read_again_in_it(self):
+    @patch('model_pause.choices', return_value={'whisper-large-v2': False})
+    def test_without_a_known_language_the_clips_vote_and_the_odd_one_out_is_read_again_in_it(self, active_v2):
         rows = [{'id': row_id, 'start': row_id * 3.0, 'end': row_id * 3.0 + 2.0, 'source': f'Phrase {row_id}.'} for row_id in (1, 2, 3)]
         readings = self.read({'id': 1}, rows, [1, 2, 3])
         self.assertEqual({row_id: [(item['name'], item['text']) for item in items] for row_id, items in readings.items()},
                          {row_id: [('precision', f'Phrase {row_id}.'), ('v2', f'Phrase {row_id}.')] for row_id in (1, 2, 3)})
 
-    def test_a_known_language_is_forced_for_every_clip(self):
+    @patch('model_pause.choices', return_value={'whisper-large-v2': False})
+    def test_a_known_language_is_forced_for_every_clip(self, active_v2):
         rows = [{'id': 2, 'start': 6.0, 'end': 8.0, 'source': 'Frase 2.'}]
         readings = self.read({'id': 1, 'language_policy': {'effective_language': 'es'}}, rows, [2])
         self.assertEqual([item['text'] for item in readings[2]], ['Frase 2.', 'Frase 2.'])

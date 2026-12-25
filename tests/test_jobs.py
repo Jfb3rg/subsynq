@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 import sys
 import tempfile
 import unittest
@@ -16,7 +17,7 @@ class JobTests(unittest.TestCase):
             queued = enqueue_job(database, '/tv/show/S01E01.mkv', 'S01E01.mkv')
             self.assertEqual(request_cancel(database, queued, '/tv/show/S01E01.mkv'), 'cancelled')
             running = enqueue_job(database, '/tv/show/S01E01.mkv', 'S01E01.mkv')
-            with sqlite3.connect(database) as db:
+            with closing(sqlite3.connect(database)) as db, db:
                 db.execute("UPDATE subtitle_jobs SET status='transcribing' WHERE id=?", (running,))
             self.assertEqual(request_cancel(database, running, '/tv/show/S01E01.mkv'),
                              'cancel_requested')
@@ -28,12 +29,15 @@ class JobTests(unittest.TestCase):
             root = Path(folder)
             database = root / 'test.db'
             initialize_jobs(database)
-            subtitle = root / 'existing.srt'
-            subtitle.write_text('Existing subtitle')
+            media = root / 'test.mkv'
+            media.touch()
+            subtitle = media.with_suffix('.ai.sv.srt')
+            original = '1\n00:00:00,000 --> 00:00:01,000\nExisting subtitle\n'
+            subtitle.write_text(original)
             for enqueue in (enqueue_restart, enqueue_delete):
-                job = enqueue(database, '/tv/test.mkv', 'test', str(subtitle))
-                self.assertEqual(request_cancel(database, job, '/tv/test.mkv'), 'cancelled')
-                self.assertEqual(subtitle.read_text(), 'Existing subtitle')
+                job = enqueue(database, str(media), 'test', str(subtitle))
+                self.assertEqual(request_cancel(database, job, str(media)), 'cancelled')
+                self.assertEqual(subtitle.read_text(), original)
 
     def test_queue_is_persistent_and_rejects_duplicate_active_job(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -45,7 +49,7 @@ class JobTests(unittest.TestCase):
             self.assertEqual(job['status'], 'queued')
             with self.assertRaises(ValueError):
                 enqueue_job(database, '/tv/show/S01E01.mkv', 'S01E01.mkv')
-            with sqlite3.connect(database) as db:
+            with closing(sqlite3.connect(database)) as db, db:
                 db.execute("UPDATE subtitle_jobs SET status='failed' WHERE id=?", (job_id,))
             self.assertGreater(enqueue_job(database, '/tv/show/S01E01.mkv', 'S01E01.mkv'), job_id)
 
@@ -71,7 +75,7 @@ class JobTests(unittest.TestCase):
             self.assertEqual(job['id'], job_id)
             with self.assertRaises(ValueError):
                 enqueue_job(database, '/movies/f.mkv', 'f.mkv')
-            with sqlite3.connect(database) as db:
+            with closing(sqlite3.connect(database)) as db, db:
                 db.execute("UPDATE subtitle_jobs SET status='restarting' WHERE id=?", (job_id,))
             with self.assertRaises(ValueError):
                 enqueue_restart(database, '/movies/f.mkv', 'f.mkv', '/movies/f.ai.sv.srt')

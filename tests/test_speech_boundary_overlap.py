@@ -5,7 +5,8 @@ class SpeechBoundaryTests(unittest.TestCase):
   region={'start':0.,'end':40.,'language':'es','reader':readers.READERS['es'],'speech_spans':[{'start':30.,'end':31.812}]}
   items=[{'text':'Esta','start':29.7,'end':30.18},{'text':'gente.','start':30.18,'end':30.42}]
   rows=readers.timed_rows({'text':'Esta gente.','items':items},region)
-  self.assertEqual(rows[0]['source'],'Esta gente.');self.assertEqual(rows[0]['asr_words'],items)
+  self.assertEqual(rows[0]['source'],'Esta gente.');self.assertTrue(readers.offsets_hold(rows[0]))
+  self.assertEqual([{k:v for k,v in w.items() if k not in ('source_start','source_end')} for w in rows[0]['asr_words']],items)
   self.assertNotIn('confirmed_source_words',rows[0])
  def test_silence_touching_or_outside_word_never_passes(self):
   region={'start':10.,'end':20.,'language':'en','reader':readers.READERS['en'],'speech_spans':[{'start':13.,'end':15.}]}

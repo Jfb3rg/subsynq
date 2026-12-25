@@ -16,10 +16,11 @@ import lzma
 import shlex
 import os
 import re
+import ssl
 import tarfile
 import tokenize
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 VAST_API = "https://console.vast.ai/api/v0"
 # A stock, publicly available CUDA+PyTorch image -- no custom image to build
@@ -191,6 +192,16 @@ wait "$PID_ollama"
 '''
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def urlopen(request, timeout=30):
+    opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), _NoRedirect())
+    return opener.open(request, timeout=timeout)
+
+
 def _request(method, path, api_key, body=None):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     request = Request(
@@ -244,17 +255,20 @@ def build_onstart_script(gpu_service_source):
     )
 
 
-def create_instance(api_key, offer_id, onstart_script, *, image=DEFAULT_IMAGE, disk_gb=30):
-    """Rent the given offer (from cloud_market.catalog()'s 'id') and boot the
-    ASR service on it. Bills from the moment this call succeeds."""
-    result = _request("PUT", f"/asks/{offer_id}", api_key, {
+def vast_create_body(onstart_script, *, image=DEFAULT_IMAGE, disk_gb=30, label="subsynq-gpu-asr"):
+    return {
         "image": image,
         "disk": disk_gb,
-        "label": "subsynq-gpu-asr",
+        "label": label,
         "target_state": "running",
         "env": f"-p {SERVICE_PORT}:{SERVICE_PORT}",
         "onstart": onstart_script,
-    })
+    }
+
+
+def create_instance(api_key, offer_id, onstart_script, *, image=DEFAULT_IMAGE, disk_gb=30):
+    result = _request("PUT", f"/asks/{offer_id}", api_key,
+                      vast_create_body(onstart_script, image=image, disk_gb=disk_gb))
     if not result.get("success"):
         raise RuntimeError(f"Vast.ai avvisade beställningen: {result}")
     return result["new_contract"]
@@ -514,8 +528,14 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
         if name not in models and name not in optional:
             optional.append(name)
     runtime_sha = None
+    import cloud_runtime
+    if not specialist_runtime:
+        qwen_source = cloud_runtime.resident_service(qwen_source)
+        # Ordinary installations never receive the extension, its flags or
+        # its handshake. Exclude only the unreachable opt-in branches.
+        gateway_source = cloud_runtime.without_trials(gateway_source)
+        qwen_source = cloud_runtime.without_trials(qwen_source)
     if specialist_runtime:
-        import cloud_runtime
         runtime = cloud_runtime.package(qwen_source)
         runtime_sha = runtime['sha256']
         qwen_source = runtime['qwen_source']
@@ -546,12 +566,21 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
     # memory there; the one-process-per-request mode exists for the shared home server).
     qwen_env = ("SUBSYNQ_QWEN_DEVICE=cuda SUBSYNQ_QWEN_DTYPE=float16 SUBSYNQ_QWEN_SEQUENTIAL=0" if gpu
                 else "SUBSYNQ_QWEN_DEVICE=cpu SUBSYNQ_QWEN_DTYPE=float32 SUBSYNQ_QWEN_SEQUENTIAL=0")
+    pair_policy = os.getenv('SUBSYNQ_REUSE_SERVICE')
+    if runtime_sha and pair_policy in ('align','identify','both'):
+        qwen_env += ' SUBSYNQ_REUSE_SERVICE='+pair_policy
     if specialist_runtime:
         qwen_env += " SUBSYNQ_QWEN_CHILD_TIMEOUT=420"
     gateway_env = (f"SUBSYNQ_CLOUD_TOKEN={token} SUBSYNQ_CLOUD_PORT={SERVICE_PORT} "
                    f"SUBSYNQ_CLOUD_DEVICE={device} "
                    "SUBSYNQ_CLOUD_TLS_CERT=/root/server.pem SUBSYNQ_CLOUD_TLS_KEY=/root/server.pem "
                    f"SUBSYNQ_CLOUD_OLLAMA_MODELS={','.join(models)}")
+    if gpu and runtime_sha and os.getenv('SUBSYNQ_REUSE_MODELS', '').strip().lower() in ('gap','retry','both'):
+        gateway_env += ' SUBSYNQ_CLOUD_WEIGHT_PROOF=1'
+    if gpu and runtime_sha and os.getenv('SUBSYNQ_DEFER_PRIMARY') == '1':
+        gateway_env += ' SUBSYNQ_DEFER_PRIMARY=1'
+    if gpu and runtime_sha and os.getenv('SUBSYNQ_QWEN_PERF') == '1':
+        qwen_env += ' SUBSYNQ_QWEN_PERF=1'
     if runtime_sha:
         gateway_env += f' SUBSYNQ_CLOUD_RUNTIME_SHA256={runtime_sha}'
     # The worker keeps asking for its usual model names; the rented server answers with the (larger) ones it pulled.
@@ -696,15 +725,12 @@ def _runpod_request(method, path, api_key, body=None):
         raise RuntimeError(f"Kunde inte nå Runpod: {error}") from error
 
 
-def runpod_create_pod(api_key, offer_id, onstart_script, *, device, image=None,
-                      disk_gb=CHAIN_DISK_GB, vcpus=RUNPOD_CPU_VCPUS):
-    """Create a Secure Cloud pod running the boot script. Bills from the moment
-    this succeeds. `offer_id` is a GPU type id ('cuda') or a CPU flavor ('cpu').
-    Returns (pod id, cost per hour)."""
+def runpod_create_body(offer_id, onstart_script, *, device, image=None,
+                       disk_gb=CHAIN_DISK_GB, vcpus=RUNPOD_CPU_VCPUS, label="subsynq-chain"):
     if device not in CHAIN_DEVICES:
         raise ValueError("Ogiltig enhet för molntjänsten.")
     body = {
-        "name": "subsynq-chain",
+        "name": label,
         "imageName": image or chain_image(device),
         "containerDiskInGb": disk_gb,
         "volumeInGb": 0,
@@ -718,6 +744,12 @@ def runpod_create_pod(api_key, offer_id, onstart_script, *, device, image=None,
                     allowedCudaVersions=RUNPOD_CUDA_VERSIONS)
     else:
         body.update(computeType="CPU", cpuFlavorIds=[offer_id], vcpuCount=vcpus)
+    return body
+
+
+def runpod_create_pod(api_key, offer_id, onstart_script, *, device, image=None,
+                      disk_gb=CHAIN_DISK_GB, vcpus=RUNPOD_CPU_VCPUS):
+    body = runpod_create_body(offer_id, onstart_script, device=device, image=image, disk_gb=disk_gb, vcpus=vcpus)
     result = _runpod_request("POST", "/pods", api_key, body)
     pod_id = result.get("id")
     if not isinstance(pod_id, str) or not pod_id:
@@ -766,10 +798,15 @@ def create_chain_instance(provider, api_key, offer, onstart_script, *, device, i
 
 def show_chain_instance(provider, api_key, instance_id):
     if provider == "vast":
-        return show_instance(api_key, instance_id)
-    if provider == "runpod":
-        return runpod_show_pod(api_key, instance_id)
-    raise ValueError("Ogiltig leverantör.")
+        instance = show_instance(api_key, instance_id)
+    elif provider == "runpod":
+        instance = runpod_show_pod(api_key, instance_id)
+    else:
+        raise ValueError("Ogiltig leverantör.")
+    # Price, address and status must never be read from another server than the one asked for.
+    if isinstance(instance, dict) and "id" in instance and str(instance["id"]) != str(instance_id):
+        raise RuntimeError("Leverantören svarade med uppgifter om en annan server.")
+    return instance
 
 
 def chain_service_url(provider, instance):

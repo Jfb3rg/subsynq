@@ -2,6 +2,8 @@ import base64
 import hashlib
 import io
 import json
+import os
+import time
 from pathlib import Path
 import subprocess
 import sys
@@ -35,7 +37,7 @@ def decode_request(body):
     return audio, data['text']
 
 
-def align(body, device, dtype_name, model_name):
+def align(body, device, dtype_name, model_name, *, active=None):
     import torch
     from qwen_asr import Qwen3ForcedAligner
     audio, text = decode_request(body)
@@ -44,18 +46,30 @@ def align(body, device, dtype_name, model_name):
         raise RuntimeError('Tidsättarens valda enhet är inte tillgänglig; ingen CPU-reserv används.')
     if dtype_name not in ('float32','float16','bfloat16'):
         raise ValueError('Ogiltig precision för ordtidsmodellen.')
-    active = Qwen3ForcedAligner.from_pretrained(model_name, dtype=getattr(torch,dtype_name),
+    loaded_here = active is None
+    begin = time.monotonic()
+    if loaded_here:
+        active = Qwen3ForcedAligner.from_pretrained(model_name, dtype=getattr(torch,dtype_name),
                                                device_map=device, local_files_only=True)
     if (str(active.model.device).split(':')[0] != device
             or any(p.device.type != device for p in active.model.parameters())):
         raise RuntimeError('Tidsättaren kör inte på den valda enheten.')
+    loaded = time.monotonic()
     with tempfile.NamedTemporaryFile(suffix='.wav') as wav:
         wav.write(audio);wav.flush()
         result = active.align(audio=wav.name, text=text, language=LANGUAGES[language])[0]
-    return {'status':'ok','device':device,'model':model_name,'language':language,'text':text,
+    from word_times import seconds  # Validated before JSON can change the type (ai/word_times.py).
+    answer = {'status':'ok','device':device,'model':model_name,'language':language,'text':text,
             'source_sha256':hashlib.sha256(audio).hexdigest(),
             'text_sha256':hashlib.sha256(text.encode()).hexdigest(),
-            'items':[{'text':item.text,'start':item.start_time,'end':item.end_time} for item in result.items]}
+            'items':[{'text':item.text,'start':seconds(item.start_time),'end':seconds(item.end_time)} for item in result.items]}
+    if loaded_here and os.getenv('SUBSYNQ_QWEN_PERF') == '1':
+        load_ms = round((loaded-begin)*1000)
+        answer['perf'] = dict(schema='subsynq.service_perf/1',service='qwen-asr', route='/align',
+                              device=device,process_start=True,loads={'aligner':True},
+                              ms=dict(load=load_ms,read=round((time.monotonic()-loaded)*1000)),
+                              models=[dict(model='qwen3_aligner',event='load',load_ms=load_ms,released='process_exit')])
+    return answer
 
 
 def handle(handler, namespace):
@@ -66,7 +80,8 @@ def handle(handler, namespace):
         body = handler.rfile.read(size)
         if len(body) != size:
             raise ValueError('Ordgranskningens överföring avbröts.')
-        if json.loads(body).get('specialist_operation')=='sensevoice-chinese':
+        from service_pair import selector
+        if selector(body).get('specialist_operation')=='sensevoice-chinese':
             return __import__('sensevoice').handle(handler,namespace,body)
         operation = json.loads(body).get('ctc_operation')
         if operation is not None:
@@ -79,10 +94,13 @@ def handle(handler, namespace):
                 namespace['release_model']()
                 command = [sys.executable,'-u',__file__,namespace['DEVICE'],namespace['DTYPE_NAME'],
                            namespace['ALIGNER_MODEL'],str(request),str(response)]
+                started = time.monotonic()
                 process = subprocess.run(command,timeout=namespace['CHILD_TIMEOUT_SECONDS'])
             data = json.loads(response.read_text()) if response.is_file() else {}
             if process.returncode or data.get('status') != 'ok':
                 raise RuntimeError(data.get('error') or 'Tidsättarens process avslutades utan fullständigt svar.')
+            if 'perf' in data:
+                data['perf']['ms']['service'] = round((time.monotonic()-started)*1000)
         handler.send_json(200,data)
     except Exception as error:
         handler.send_json(500,{'status':'error','error':str(error)[:1000]})

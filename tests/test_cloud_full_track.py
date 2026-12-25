@@ -101,6 +101,7 @@ class CloudTransportTests(unittest.TestCase):
         self.patches=[patch.object(gateway,'TOKEN','T'*24),
             patch.dict(os.environ,{'SUBSYNQ_CLOUD_RUNTIME_SHA256':self.runtime['sha256']}),
             patch.object(cloud_full_track,'MANIFEST',self.manifest),
+            patch.object(cloud_full_track,'cached_revision',return_value=cloud_runtime.model_revisions.PINNED['large-v3']),
             patch.object(cloud_full_track,'ROOT',self.root/'models'),
             patch.object(full_track_whisper,'capture_segment_languages',return_value=nullcontext())]
         for item in self.patches:item.start();self.addCleanup(item.stop)
@@ -229,10 +230,8 @@ class CloudTransportTests(unittest.TestCase):
 
     def test_audio_hash_mismatch_and_truncated_body_never_reach_model(self):
         cloud_runtime.install(self.base);audio=self.audio()
-        with audio.open('rb') as data,self.assertRaises(RuntimeError):
-            cloud_runtime.request(self.base,'/full/transcribe',data,{
-                'Content-Length':str(audio.stat().st_size),'X-SubSynq-Options':json.dumps(self.options()),
-                'X-SubSynq-Audio-SHA256':'0'*64})
+        with self.assertRaisesRegex(RuntimeError,'SHA256'):
+            cloud_runtime.full_track(self.base,audio,audio.stat().st_size,'0'*64,self.options())
         handler=SimpleNamespace(headers={'Content-Length':'100'},rfile=io.BytesIO(b'short'))
         with self.assertRaisesRegex(ValueError,'avbröts'):
             cloud_full_track.receive(handler,self.root/'partial',100)
@@ -305,7 +304,19 @@ class CloudTransportTests(unittest.TestCase):
                     patch.multiple(gateway,DEVICE='cuda',whisper=None,whisper_loaded=None), patch.dict(os.environ,{}), \
                     patch.object(cloud_full_track,'run_clip',side_effect=fake_child), \
                     patch.object(worker,'WhisperModel') as local:
+                # The default stub responds in English, which cannot support a Spanish request.
+                with self.assertRaisesRegex(RuntimeError,'annat språk'):
+                    remote.transcribe(self.audio(),language='es',word_timestamps=True)
+                original = self.model.transcribe.side_effect
+                def spanish(*args, **kwargs):
+                    segments, info = original(*args, **kwargs)
+                    row = next(segments)
+                    row.language = info.language = 'es'
+                    row.text = row.words[0].word = 'Hola.'
+                    return iter([row]), info
+                self.model.transcribe.side_effect = spanish
                 rows,info=remote.transcribe(self.audio(),language='es',word_timestamps=True)
+                self.assertEqual(info.language,'es')
                 self.assertTrue(cloud_full_track.ready(reader))
                 self.assertEqual(self.calls[-1]['options']['language'],'es')
                 self.assertEqual(rental_factory.call_args.args,(str(self.root/'models'/reader),))
@@ -314,7 +325,7 @@ class CloudTransportTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'fel enhet'):
                     remote.transcribe(self.audio(),language='es',word_timestamps=True)
         local.assert_not_called()
-        self.assertEqual(len(self.calls),1)
+        self.assertEqual(len(self.calls),2)
 
 
 if __name__=='__main__':unittest.main()

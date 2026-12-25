@@ -36,6 +36,32 @@ def _words(text):
     return re.findall(r"[^\W\d_]+", str(text).casefold(), flags=re.UNICODE)
 
 
+def fragment_comparison(fragment, candidates):
+    from source_units import comparison
+    old = comparison(fragment['source']).split()
+    if not old:
+        return 'unverified'
+    hits = [r for r in candidates if max(r['start'],fragment['start']) < min(r['end'],fragment['end'])]
+    if not hits:
+        return 'unverified'
+    if len(hits)!=1:
+        return 'conflict'
+    other = comparison(hits[0]['source']).split()
+    matches = [i for i in range(len(other)-len(old)+1) if other[i:i+len(old)]==old]
+    if len(matches)!=1:
+        return 'conflict'
+    def measured(row):
+        return [(token,w) for w in row.get('asr_words') or () for token in comparison(w['text']).split()]
+    before,after = measured(fragment),measured(hits[0])
+    if before or after:
+        if [t for t,w in before]!=old or [t for t,w in after]!=other:
+            return 'unverified'
+        for (_,a),(_,b) in zip(before,after[matches[0]:]):
+            if max(a['start'],b['start'])>=min(a['end'],b['end']):
+                return 'conflict'
+    return 'same_family_context_agreement' if other==old else 'possible_completion'
+
+
 def _row_text(row):
     return str(row.get('source', row.get('text', ''))).strip()
 
@@ -425,7 +451,15 @@ def choose_readings(rows, call, model, *, batch_size=12, require_error_flag=Fals
             timing_valid = not timed or completion_end is not None
             if not timing_valid:
                 decision['reason'] = 'outside_audio_span'
-            if number > 0 and chosen != current and timing_valid and keeps_prefix and not lost and not lost_confirmed and (flawed or not require_error_flag) and acceptable_choice(
+
+            from source_change import examine
+            change = examine(current, chosen, row.get('source_language'), families=item['supports'][number],
+                             current_families=item['supports'][0]) if number > 0 and chosen != current else None
+            if change and change['decision'] != 'replace':
+                decision.setdefault('reason', change['reason'])
+                decision['meaning'] = change['meaning']
+                row['source_unclear'] = True
+            if number > 0 and chosen != current and change['decision'] == 'replace' and timing_valid and keeps_prefix and not lost and not lost_confirmed and (flawed or not require_error_flag) and acceptable_choice(
                     current, chosen, item['supports'][number], item['supports'][0],
                     item['previous'], item['next'], row.get('word_families')):
                 row['source' if 'source' in row else 'text'] = chosen

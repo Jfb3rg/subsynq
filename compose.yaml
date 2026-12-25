@@ -44,6 +44,7 @@ services:
         max-size: "10m"
         max-file: "3"
   worker:
+    stop_grace_period: 65s
     build:
       context: .
       dockerfile: Dockerfile.ai
@@ -53,6 +54,15 @@ services:
     user: "${SUBSYNQ_UID:-1000}:${SUBSYNQ_GID:-1000}"
     entrypoint: ["python", "-u", "/ai/worker.py"]
     environment:
+      SUBSYNQ_DEFER_PRIMARY: "${SUBSYNQ_DEFER_PRIMARY:-0}"
+      SUBSYNQ_REUSE_UNREAD: "${SUBSYNQ_REUSE_UNREAD:-0}"
+      SUBSYNQ_REUSE_SERVICE: "${SUBSYNQ_REUSE_SERVICE:-0}"
+      SUBSYNQ_TEXT_PREFIX: "${SUBSYNQ_TEXT_PREFIX:-0}"
+      SUBSYNQ_REVIEW_TRIAL: "${SUBSYNQ_REVIEW_TRIAL:-0}"
+      SUBSYNQ_SHORT_FORM: "${SUBSYNQ_SHORT_FORM:-0}"
+      SUBSYNQ_GAP_INDEX: "${SUBSYNQ_GAP_INDEX:-0}"
+      SUBSYNQ_QWEN_PERF: "${SUBSYNQ_QWEN_PERF:-0}"
+      SUBSYNQ_LLM_SPEED: "${SUBSYNQ_LLM_SPEED:-0}"
       SUBSYNQ_CPU_THREADS: "8"
       SUBSYNQ_TRANSLATE_URL: http://translate-engine:11434/api/generate
       # Valfritt: större Gemma-modeller bara på hyrda NVIDIA-servrar (hemmaservern hämtar dem aldrig). Tomt = som hemma.
@@ -112,6 +122,8 @@ services:
     init: true
     entrypoint: ["python", "-u", "/ai/qwen_asr_service.py"]
     environment:
+      SUBSYNQ_REUSE_SERVICE: "${SUBSYNQ_REUSE_SERVICE:-0}"
+      SUBSYNQ_QWEN_PERF: "${SUBSYNQ_QWEN_PERF:-0}"
       SUBSYNQ_QWEN_DEVICE: cpu
       SUBSYNQ_QWEN_DTYPE: float32
       SUBSYNQ_QWEN_IDLE_SECONDS: "60"

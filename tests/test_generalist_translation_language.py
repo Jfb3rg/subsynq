@@ -49,8 +49,8 @@ class TranslationLanguageTests(unittest.TestCase):
 
     def test_a_generalist_row_in_a_language_the_translator_does_not_know_is_not_trusted(self):
         odd = row(1, 'Bună ziua.', 'ro', GENERALIST['id'])
-        with self.assertRaises(ValueError):
-            self.translate([odd])
+        with self.assertRaisesRegex(ValueError, 'från ro till sv'):
+            self.translate([odd], identified='en')            # the exact reason; a guess never replaces the language that was heard
 
     def test_other_rows_without_evidence_are_still_identified_by_the_judgment_model(self):
         plain = {'id': 5, 'start': 1., 'end': 2., 'source': 'Hallo.'}
@@ -78,8 +78,9 @@ class GeneralistLanguageTests(unittest.TestCase):
             with patch.object(worker, 'require_active_model'), patch.object(generalist_reader, 'capture_segment_languages', side_effect=lambda m: nullcontext()), patch.object(generalist_reader, 'CONTEXT_SECONDS', 4.):
                 return generalist_reader.read(worker, {'id': -1}, Path('m'), models, 'cpu', region, Path(folder) / 'c.wav', audio)['items']
 
-    def test_a_segment_in_a_language_the_translator_has_no_name_for_is_no_reading(self):
-        self.assertEqual(self.read('ro'), [])
+    def test_a_known_language_is_a_reading_without_a_translation_route_but_an_unknown_code_is_not(self):
+        self.assertEqual([i['language'] for i in self.read('ro')], ['ro', 'ro'])
+        self.assertEqual(self.read('ro', .5, ['en']), [])              # the certainty filter for a foreign language is unchanged
         self.assertEqual(self.read('ceb', .95), [])
         self.assertEqual(len(self.read('fr')), 2)
         self.assertEqual(self.read('nn')[0]['language'], 'nn')

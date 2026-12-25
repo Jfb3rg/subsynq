@@ -86,17 +86,17 @@ class LogicTests(unittest.TestCase):
 
 
 class FakeWhisper:
-    def __init__(self, text):
-        self.text = text
+    def __init__(self, text, validation):
+        self.text, self.validation = text, validation
 
     def transcribe(self, clip, **options):
         words = [SimpleNamespace(word=w, start=i * .3, end=i * .3 + .25, probability=.8) for i, w in enumerate(self.text.split())]
-        return iter([SimpleNamespace(text=self.text, avg_logprob=-.2, words=words)]), SimpleNamespace(language='en', language_probability=.95)
+        return iter([SimpleNamespace(text=self.text, avg_logprob=-.2, words=words)]), SimpleNamespace(language='en', language_probability=.95, validation=self.validation)
 
 
 def row(source='Most filmots, they lead the city, but not you.', **extra):
     words = [{'text': w, 'start': 38.1 + i * .3, 'end': 38.1 + i * .3 + .25} for i, w in enumerate(source.split())]
-    return {'id': 1, 'start': 38.1, 'end': 41.06, 'source': source, 'source_language': 'en', 'source_reader': 'parakeet-en-v2', 'source_unclear': True,
+    return {'id': 1, 'start': 38.1, 'end': 41.3, 'source': source, 'source_language': 'en', 'source_reader': 'parakeet-en-v2', 'source_unclear': True,
             'asr_words': words, 'asr_source_sha256': hashlib.sha256(source.encode()).hexdigest(), **extra}
 
 
@@ -119,15 +119,22 @@ class FlowTests(unittest.TestCase):
                 stack.enter_context(patch.object(worker, name))
             stack.enter_context(patch.object(worker, 'audio_map', return_value='0:a:0'))
             stack.enter_context(patch.object(worker, 'is_cloud_cpu', return_value=False))
-            loader = stack.enter_context(patch.object(worker, 'reread_whisper', return_value=FakeWhisper(v2)))
+            identity = dict(schema='model-response-v1', device='cpu' if device == 'cpu' else 'cuda',
+                            status='valid', audio_sha256=hashlib.sha256(b'clip').hexdigest())
+            whisper = FakeWhisper(v2, dict(identity, model='large-v2', role='clip'))
+            loader = stack.enter_context(patch.object(worker, 'reread_whisper', return_value=whisper))
             stack.enter_context(patch.object(worker, 'qwen_health', return_value=qwen_healthy))
-            identify = stack.enter_context(patch.object(worker, 'qwen_identify', return_value={'text': qwen, 'language': 'English'}))
+            identify = stack.enter_context(patch.object(worker, 'qwen_identify', return_value={'text': qwen, 'language': 'English',
+                'validation': dict(identity, model='qwen3-asr', role='qwen-identify')}))
             stack.enter_context(patch.object(worker, 'SequentialASRModels', return_value=Mock()))
             stack.enter_context(patch.object(worker, 'RemoteCloudWhisperModel', return_value=Mock()))
             stack.enter_context(patch.object(worker, 'cloud_base_url', return_value='https://rental/x' if device.startswith('cloud-') else ''))
             stack.enter_context(patch.object(worker, 'read_language_region', return_value={'text': rows[0]['source'], 'items': [
                 {'text': w['text'], 'start': w['start'] - 38.1 + 2, 'end': w['end'] - 38.1 + 2} for w in rows[0]['asr_words']]}))
-            stack.enter_context(patch('subprocess.run', return_value=SimpleNamespace(returncode=0)))
+            def extract_clip(args, **kwargs):
+                Path(args[-1]).write_bytes(b'clip')
+                return SimpleNamespace(returncode=0)
+            stack.enter_context(patch('subprocess.run', side_effect=extract_clip))
             from model_pause import ModelPaused
 
             def require(config, *, model_id=None, name=None):
@@ -137,6 +144,26 @@ class FlowTests(unittest.TestCase):
             changed = worker.reread_flagged_rows(job, rows, [1])
             return job, rows, before, changed, loader, identify
 
+    def test_pause_between_witness_phases_invalidates_previous_answer(self):
+        from model_pause import ModelPaused
+        calls = []
+        def guard(worker, **selector):
+            calls.append(selector)
+            if selector.get('model_id') == 'whisper-large-v2' and calls.count(selector) > 1:
+                raise ModelPaused('paused')
+        with patch('model_checks.guard', side_effect=guard):
+            job, rows, before, changed, *_ = self.run_reread()
+        self.assertEqual((changed, rows), ([], before))
+        record = job['reread_rows'][0]
+        self.assertEqual(record['second_reader']['skip_status'], 'paused')
+        self.assertFalse(record['vote']['verified_support']['would_apply'])
+
+    def test_longer_correction_cannot_create_a_new_reading_time_deficit(self):
+        job, rows, before, changed, _, _ = self.run_reread(rows=[row(end=41.06)])
+        self.assertEqual(changed, [])
+        self.assertEqual(rows, before)
+        self.assertEqual(job['reread_rows'][0]['vote']['status'], 'unsafe_edit')
+
     def test_two_independent_readers_correct_the_row_and_the_specialists_word_times_stay(self):
         job, rows, before, changed, _, _ = self.run_reread()
         self.assertEqual(changed, [1])
@@ -145,7 +172,7 @@ class FlowTests(unittest.TestCase):
         self.assertEqual([w['text'] for w in new['asr_words']], new['source'].split())
         self.assertEqual([(w['start'], w['end']) for w in new['asr_words']], [(w['start'], w['end']) for w in before[0]['asr_words']])
         self.assertEqual(new['asr_source_sha256'], hashlib.sha256(new['source'].encode()).hexdigest())
-        self.assertNotIn('source_unclear', new)
+        self.assertTrue(new['source_unclear'])  # an existing independent finding survives the edit
         self.assertEqual(new['source_voted']['before'], before[0]['source'])
         self.assertEqual(new['source_reader'], 'parakeet-en-v2')
         vote = job['reread_rows'][0]['vote']

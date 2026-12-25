@@ -29,6 +29,13 @@ class SourceDisputeTests(unittest.TestCase):
             'qwen_reader': {'name': 'qwen3-asr', 'text': alternative.lower()},
         }
 
+    def confirmed(self):
+        from source_units import digest
+        record = self.record(self.cue, self.cue['source'])
+        record['vote'].update(status='confirmed', confirmed=True, source_hash=digest(self.cue['source']),
+                              verified_support=dict(mode='verified',would_apply=True))
+        return record
+
     def save(self, ident, rows, records=(), *, digest='a'*64, status='completed'):
         previous = {'job_id': ident, 'media_path': self.media, 'language_map': {'audio_sha256': digest},
                     'rows': rows, 'source_reread': {'readings': list(records)}}
@@ -69,14 +76,20 @@ class SourceDisputeTests(unittest.TestCase):
         self.save(7104, [old], [record])
         self.save(7106, [self.cue])
         self.assertEqual(self.previous(), {8: 7104})
-        confirmed = self.record(self.cue, self.cue['source'], 'läsningen stämmer med nuvarande text')
+        legacy = self.record(self.cue, self.cue['source'], 'läsningen stämmer med nuvarande text')
+        with patch.dict(self.current, {'reread_rows': [legacy]}):
+            self.assertEqual(self.previous(), {8: 7104})
+        confirmed = self.confirmed()
         with patch.dict(self.current, {'reread_rows': [confirmed]}):
             self.assertEqual(self.previous(), {})
 
     def test_a_current_or_intervening_acoustic_confirmation_clears_the_dispute(self):
         old = {**self.cue, 'id': 9, 'source_unclear': True}
         self.save(7104, [old], [self.record(old, 'Están entrando de golpe')])
-        confirmed = self.record(self.cue, self.cue['source'], 'läsningen stämmer med nuvarande text')
+        legacy = self.record(self.cue, self.cue['source'], 'läsningen stämmer med nuvarande text')
+        with patch.dict(self.current, {'reread_rows': [legacy]}):
+            self.assertEqual(self.previous(), {8: 7104})
+        confirmed = self.confirmed()
         with patch.dict(self.current, {'reread_rows': [confirmed]}):
             self.assertEqual(self.previous(), {})
         self.save(7106, [self.cue], [confirmed])

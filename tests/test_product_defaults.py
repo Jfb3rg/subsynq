@@ -67,7 +67,7 @@ class ProductDefaults(unittest.TestCase):
         original = model_pause.require
         self.enterContext(patch.object(model_pause, 'require', side_effect=lambda path, **kw: original(self.config, **kw)))
         self.enterContext(patch.object(worker, 'MODEL_JOB', threading.local()))
-        with self.assertRaises(worker.JobCancelled):
+        with self.assertRaises(model_pause.ModelPaused):
             worker.require_active_model(model_id='whisper-large-v2')
         with ThreadingHTTPServer(('127.0.0.1', 0), server.Handler) as httpd:
             thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -84,7 +84,7 @@ class ProductDefaults(unittest.TestCase):
                     finally:
                         client.close()
                     if paused:
-                        with self.assertRaises(worker.JobCancelled):
+                        with self.assertRaises(model_pause.ModelPaused):
                             worker.require_active_model(model_id='whisper-large-v3')
                     else:
                         worker.require_active_model(model_id='whisper-large-v3')

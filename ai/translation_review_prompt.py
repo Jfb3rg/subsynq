@@ -16,8 +16,32 @@ REGISTER_RULE = (
 )
 
 
+
+# first looks the same. Each is one sentence so a shortened instruction can be checked for all of them.
+MANDATORY_REVIEW_QUESTIONS = (
+    'For every id answer these questions even when the meanings first look the same: who speaks, and who does what to whom. ',
+    'Compare owner, generation, relationship, number, gender and an explicitly stated family side between source and target. ',
+    'Compare negation and conditions between source and target. ',
+    'A detail that is unknown in the source is not a contradiction, but a target may not add a precision such as a family side '
+    'unless this source or an unambiguously bound neighbor states it; keep an open family side open. ',
+    'Address, names and metaphors are not family relations or owners. ',
+)
+
+
+def keep_mandatory(system):
+    missing = [question for question in MANDATORY_REVIEW_QUESTIONS if question.strip() not in system]
+    return system + (' ' + ''.join(missing) if missing else '')
+
+
 def audit_system(target_key, target_language, *, standard=False):
     calque_rule = (
+        'In source_meaning and target_meaning separately describe who does what, or what '
+        'property or relationship is asserted. For a possible figure of speech test both '
+        'the literal and idiomatic readings against the surrounding dialogue. State the '
+        'sense actually conveyed on each side, including ability, obligation, amount, unit '
+        'and register. If the target only preserves the literal image and loses the intended '
+        'claim, mark meaning_preserved false and cite the conflicting expressions on this id. '
+        'Never describe the intended source sense as if the target already expressed it. '
         'A literal calque or false friend is a defect when the actual target expresses a '
         'different fact, relationship, property or speech act in this dialogue. Establish that '
         'difference; a more familiar or fuller translation is not evidence of a defect. '
@@ -62,7 +86,7 @@ def audit_system(target_key, target_language, *, standard=False):
         'Interpret idioms in their actual discourse context and consider normal target-language senses; '
         'a literal dictionary gloss is not proof that the translation changes the intended meaning. '
         'An instruction to watch for further information is different from asking for agreement or support. '
-        + calque_rule + (REGISTER_RULE if standard else '') +
+        + calque_rule + (REGISTER_RULE + ''.join(MANDATORY_REVIEW_QUESTIONS) if standard else '') +
         'Subtitle compression may remove meaningless hesitation but must preserve '
         'the main action, participants, negation and essential facts. Check WHO does WHAT '
         'to WHOM: reversing subject/object roles changes meaning even when the same words remain. '

@@ -2,8 +2,10 @@ import gc
 import wave
 
 import specialist_reread
+from model_checks import Checks, failure_reason, guard
 from language_readers import READERS
-from language_evidence import (candidate_languages, decide_evidence, usable, similarity, MIN_SIMILARITY, RULE)
+from word_check import gpu_witness
+from language_evidence import (needs_confirmation, candidate_languages, decide_evidence, usable, similarity, MIN_SIMILARITY, RULE)
 
 MODEL_LABEL = 'Specialist, Qwen3-ASR och Whisper large-v2 · ordbevis'
 SAVE_EVERY = 20
@@ -24,14 +26,20 @@ def skipped(worker, device):
     reason = specialist_reread.witness_allowed(worker, device)
     if reason:
         return reason
-    for model_id, label in (('qwen3-asr', 'Qwen3-ASR'), ('whisper-large-v2', 'Whisper large-v2')):
-        if specialist_reread._paused(model_id):
-            return f'{label} är pausad under Modeller'
+    for model_id in ('qwen3-asr', 'whisper-large-v2'):
+        guard(worker, model_id=model_id)
+        if not getattr(getattr(worker, 'MODEL_JOB', None), 'device', None):
+            note = specialist_reread._paused(model_id)
+            if note:
+                from model_pause import ModelPaused, ModelStatusUnknown
+                error = ModelPaused if 'pausad' in note else ModelStatusUnknown
+                raise error(model_id=model_id)
     return None
 
 
-def cached(cache, item):
-    saved = cache.get(item, 'evidence')
+def cached(cache, item, allowed=None):
+    # A07: only the languages allowed today can be returned; saved readings of other languages never decide.
+    saved = cache.get(item, 'evidence', allowed=allowed) if allowed is not None else cache.get(item, 'evidence')
     if not isinstance(saved, dict):
         return {'readings': {}, 'witness': None}
     readings = saved.get('readings') if isinstance(saved.get('readings'), dict) else {}
@@ -56,27 +64,67 @@ def split_by_pauses(worker, audio, a, b):
 
 def build_entry(item, key, folder, supported, cache):
     a, b = round(item['start'] * 16000) / 16000, round(item['end'] * 16000) / 16000
-    saved = cached(cache, item)
+    candidates = candidate_languages(item, supported)
+    saved = cached(cache, item, candidates)
     entry = {'key': key, 'item': item, 'a': a, 'b': b, 'clip': folder / f'evidence-{key}.wav', 'saved': saved,
-             'candidates': candidate_languages(item, supported)}
+             'candidates': candidates}
     for language in entry['candidates']:
         saved['readings'].setdefault(language, {})
     return entry
 
 
-def gather(worker, job, media, models, device, audio, entries, cache, clipper, progress):
+def witness_text(answer):
+    if not isinstance(answer, dict) or not isinstance(answer.get('text'), str):
+        raise ValueError('Ogiltigt vittnessvar.')
+    verdict = answer.get('validation')
+    if verdict is not None and verdict.get('status') not in ('valid', 'valid_empty'):
+        raise ValueError(f"Vittnets svar får inte styrka ordvalet ({verdict.get('status')}, {verdict.get('language')}).")
+    return str(answer.get('text') or '').strip()
+
+
+def gather(worker, job, media, models, device, audio, entries, cache, clipper, progress, checks):
     counter = {'saved': 0}
 
     def remember(force=False):
         counter['saved'] += 1
         if force or counter['saved'] % SAVE_EVERY == 0:
             for entry in entries:
-                cache.put(entry['item'], 'evidence', entry['saved'])
+                # Permission failures while consulting a complete cache hit must
+                # not overwrite the valid answer with a new failure record.
+                saved = entry['saved']
+                denied = entry.get('denied_cache', set())
+                if denied:
+                    saved = {'readings': {k: v for k, v in saved['readings'].items() if k not in denied},
+                             'witness': None if None in denied else saved['witness']}
+                cache.put(entry['item'], 'evidence', saved)
             cache.save()
 
-    def failed(entry, language, error):
-        entry['saved']['readings'].setdefault(language, {})['error'] = f'{type(error).__name__}: {error}'[:200]
+    def record(entry, mid, outcome, reason=None, cached=False):
+        checks.record(entry['item'], mid, outcome, reason, cached=cached, stage='word_evidence')
+
+    def failed(entry, target, mid, error, *, loading=False):
+        reason = failure_reason(error)
+        if loading and reason == 'request_failed':
+            reason = 'load_failed'
+        target['error'] = reason
+        record(entry, mid, 'failed', reason)
+        if reason in ('load_failed', 'paused', 'unknown', 'disabled', 'installing', 'unsupported'):
+            checks.blocked[mid] = reason
         technical(error)
+
+    def permitted(entry, target, mid, **selector):
+        if mid in checks.blocked:
+            target['error'] = checks.blocked[mid]
+            record(entry, mid, 'skipped_checks', target['error'])
+            return False
+        try:
+            guard(worker, **(selector or {'model_id': mid}))
+        except worker.JobCancelled:
+            raise
+        except Exception as error:
+            failed(entry, target, mid, error)
+            return False
+        return True
 
     def technical(error):
         from cloud_runtime import CloudRequestError
@@ -86,6 +134,19 @@ def gather(worker, job, media, models, device, audio, entries, cache, clipper, p
 
     for entry in entries:
         clipper(audio, entry['clip'], entry['a'], entry['b'])
+        # Permission is checked even when an earlier attempt already supplied the words.
+        for language, target in [*entry['saved']['readings'].items(), (None, entry['saved']['witness'])]:
+            if not target:
+                continue
+            for key, mid in (('specialist', READERS[language]['id'] if language else ''),
+                             ('qwen', 'qwen3-asr'), ('v2', 'whisper-large-v2')):
+                if key not in target or (key == 'v2' and language is None and 'v2_no_speech_prob' not in target):
+                    continue
+                selector = {'name': READERS[language]['name']} if key == 'specialist' else {}
+                if not permitted(entry, target, mid, **selector):
+                    entry.setdefault('denied_cache', set()).add(language)
+                    break
+                record(entry, mid, 'completed', cached=True)
     # 1. the specialists, one language at a time (one local Whisper at a time)
     by_language = {}
     for index, entry in enumerate(entries):
@@ -95,26 +156,36 @@ def gather(worker, job, media, models, device, audio, entries, cache, clipper, p
                 by_language.setdefault(language, []).append(index)
     work = sum(len(indexes) for indexes in by_language.values())
     done = 0
-    for language, indexes in by_language.items():
-        for index in indexes:
-            entry = entries[index]
-            worker.check_cancelled(job['id'])
-            done += 1
-            progress(f'specialist · {done} av {work}')
-            region = {'start': entry['a'], 'end': entry['b'], 'language': language, 'reader': dict(READERS[language])}
-            try:
-                result = worker.read_language_region(job, media, models, device, region, entry['clip'], pcm_source=audio)
-                entry['saved']['readings'][language]['specialist'] = ' '.join(str((result or {}).get('text') or '').split())
-            except worker.JobCancelled:
-                raise
-            except Exception as error:
-                failed(entry, language, error)
-            remember()
-    models.release_whisper()
-    worker.release_cloud_gpu_memory()
+    try:
+        for language, indexes in by_language.items():
+            for index in indexes:
+                entry = entries[index]
+                worker.check_cancelled(job['id'])
+                done += 1
+                progress(f'specialist · {done} av {work}')
+                region = {'start': entry['a'], 'end': entry['b'], 'language': language, 'reader': dict(READERS[language])}
+                mid = region['reader']['id']
+                target = entry['saved']['readings'][language]
+                if not permitted(entry, target, mid, name=region['reader']['name']):
+                    continue
+                try:
+                    result = worker.read_language_region(job, media, models, device, region, entry['clip'], pcm_source=audio)
+                    if not isinstance(result, dict) or not isinstance(result.get('text'), str):
+                        raise ValueError('Ogiltigt specialistsvar.')
+                    target['specialist'] = ' '.join(result['text'].split())
+                    record(entry, mid, 'completed')
+                except worker.JobCancelled:
+                    raise
+                except Exception as error:
+                    failed(entry, target, mid, error)
+                remember()
+    finally:
+        models.release_whisper()
+        worker.release_cloud_gpu_memory()
     for entry in entries:
         # a clip with no strict speech, or where no specialist produced a word, also gets two readers told no language
         entry['witness_wanted'] = (not entry['item'].get('strict_vad_speech')
+                                   or any(needs_confirmation(r.get('specialist')) for r in entry['saved']['readings'].values())
                                    or not any(usable(reading.get('specialist')) for reading in entry['saved']['readings'].values()))
     # 2. Qwen3-ASR: told the language where a specialist read words; told nothing where a witness is wanted
     try:
@@ -125,24 +196,32 @@ def gather(worker, job, media, models, device, audio, entries, cache, clipper, p
                     continue
                 worker.check_cancelled(job['id'])
                 progress(f'Qwen3-ASR · {index + 1} av {len(entries)}')
+                if not permitted(entry, reading, 'qwen3-asr'):
+                    continue
                 try:
-                    reading['qwen'] = str(models.qwen(worker.qwen_identify, entry['clip'], qwen_hint(worker, language)).get('text') or '').strip()
+                    reading['qwen'] = witness_text(gpu_witness(worker, models, device, worker.qwen_identify, entry['clip'], qwen_hint(worker, language)))
+                    record(entry, 'qwen3-asr', 'completed')
                 except worker.JobCancelled:
                     raise
                 except Exception as error:
-                    failed(entry, language, error)
+                    failed(entry, reading, 'qwen3-asr', error)
                 remember()
             if entry['witness_wanted'] and (entry['saved']['witness'] is None or 'qwen' not in entry['saved']['witness']):
                 worker.check_cancelled(job['id'])
+                witness = entry['saved']['witness'] or {}
+                entry['saved']['witness'] = witness
+                if not permitted(entry, witness, 'qwen3-asr'):
+                    continue
                 try:
-                    witness = entry['saved']['witness'] or {}
-                    witness['qwen'] = str(models.qwen(worker.qwen_identify, entry['clip'], None).get('text') or '').strip()
-                    entry['saved']['witness'] = witness
+                    answer = gpu_witness(worker, models, device, worker.qwen_identify, entry['clip'], None)
+                    witness['qwen'] = witness_text(answer)
+                    if answer.get('language'):
+                        witness['qwen_language'] = answer['language']
+                    record(entry, 'qwen3-asr', 'completed')
                 except worker.JobCancelled:
                     raise
                 except Exception as error:
-                    entry['saved']['witness'] = {'error': f'{type(error).__name__}: {error}'[:200]}
-                    technical(error)
+                    failed(entry, witness, 'qwen3-asr', error)
                 remember()
     finally:
         models.release_qwen()
@@ -164,29 +243,39 @@ def gather(worker, job, media, models, device, audio, entries, cache, clipper, p
             for language, target in asks:
                 worker.check_cancelled(job['id'])
                 progress(f'Whisper large-v2 · {index + 1} av {len(entries)}')
+                if not permitted(entry, target, 'whisper-large-v2'):
+                    continue
                 try:
                     if model is None:
                         models.release_whisper()
-                        model = worker.reread_whisper(specialist_reread.SECOND_READER['model'])
+                        model = specialist_reread.load_witness(worker, device)
                     options = {'no_speech_threshold': None, 'log_prob_threshold': None} if language is None else {}      # told no language: keep every segment, with its own estimate
                     segments, info = model.transcribe(str(entry['clip']), language=language, beam_size=5, condition_on_previous_text=False, temperature=0, **options)
                     segments = list(segments)
-                    target['v2'] = ' '.join(segment.text.strip() for segment in segments).strip()
+                    if language:
+                        import model_response
+                        observed = model_response.language_code(getattr(info, 'language', None))
+                        if observed != model_response.language_code(language):
+                            raise ValueError('Andraläsarens språk stämmer inte med begäran.')
+                    response = {}
+                    response['v2'] = ' '.join(segment.text.strip() for segment in segments).strip()
                     if language is None:
                         estimates = [getattr(segment, 'no_speech_prob', None) for segment in segments]
                         estimates = [value for value in estimates if isinstance(value, (int, float)) and not isinstance(value, bool)]
-                        target['v2_no_speech_prob'] = round(max(estimates), 3) if estimates else None      # Whisper's own estimate that this is not speech (0.6 and over: not speech)
-                        target['v2_language'] = getattr(info, 'language', None)
+                        response['v2_no_speech_prob'] = round(max(estimates), 3) if estimates else None      # Whisper's own estimate that this is not speech (0.6 and over: not speech)
+                        response['v2_language'] = getattr(info, 'language', None)
                         certainty = getattr(info, 'language_probability', None)
-                        target['v2_language_probability'] = round(certainty, 3) if isinstance(certainty, (int, float)) else None
+                        response['v2_language_probability'] = round(certainty, 3) if isinstance(certainty, (int, float)) else None
+                    target.update(response)
+                    record(entry, 'whisper-large-v2', 'completed')
                 except worker.JobCancelled:
                     raise
                 except Exception as error:
-                    target['error'] = f'{type(error).__name__}: {error}'[:200]
-                    technical(error)
+                    failed(entry, target, 'whisper-large-v2', error, loading=model is None)
                 remember()
     finally:
         if model is not None:
+            specialist_reread.unload_witness(model, device)
             model = None
             gc.collect()
             worker.trim_cpu_allocator()
@@ -198,7 +287,7 @@ def settle(entry, qwenless=frozenset()):
 
 
 def short_context_proposal(unit):
-    from language_regions import MIN_LANGUAGE_PROBABILITY, native_conflict
+    from language_regions import MIN_LANGUAGE_PROBABILITY, language_conflict
     from language_evidence import normalized
     if unit['status'] != 'unresolved' or not .3 <= unit['end'] - unit['start'] <= 1.2:
         return None
@@ -212,7 +301,7 @@ def short_context_proposal(unit):
     if len(matches) != 1:
         return None
     language, word = matches[0]
-    if native_conflict(unit, language):
+    if language_conflict(unit, language):
         return None
     if not any(o.get('language') == language and (o.get('language_probability') or 0) >= MIN_LANGUAGE_PROBABILITY
                and o['start'] < unit['end'] and o['end'] > unit['start']
@@ -257,7 +346,7 @@ def confirm_local_language(worker, job, media, models, device, audio, unit, fold
     from cloud_runtime import CloudRequestError
     from language_readers import timed_rows
     from language_evidence import normalized
-    from language_regions import native_conflict
+    from language_regions import language_conflict
 
     if unit['status'] != 'unresolved' or not 1 <= unit['end'] - unit['start'] <= 2.5:
         return unit
@@ -267,7 +356,7 @@ def confirm_local_language(worker, job, media, models, device, audio, unit, fold
     witness = (unit.get('word_evidence') or {}).get('witness') or {}
     absence = witness.get('v2_no_speech_prob')
     if (language not in READERS or not qwen_hint(worker, language)
-            or not native_conflict(unit, language)
+            or not language_conflict(unit, language)
             or (whisper.get('probability') or 0) < .75
             or (initial.get('qwen') or {}).get('language') != language
             or (unit.get('qwen') or {}).get('language') != language
@@ -299,7 +388,7 @@ def confirm_local_language(worker, job, media, models, device, audio, unit, fold
         if region['reader']['kind'] == 'whisper':
             worker.release_cloud_gpu_memory()
         worker.check_cancelled(job['id'])
-        other = models.qwen(worker.qwen_identify, clip, None)
+        other = gpu_witness(worker, models, device, worker.qwen_identify, clip, None)
         if (worker.QWEN_TO_WHISPER.get(str(other.get('language') or '').lower()) != language
                 or normalized(other.get('text'), language) != words):
             return unit
@@ -320,9 +409,32 @@ def resolve(worker, job, media, models, device, audio, state, indexes, cache, fo
     from language_regions import UNVERIFIED_DIALOGUE
     info = state['word_evidence'] = {'rule': RULE, 'checked': 0, 'resolved': 0, 'no_speech': 0, 'unreadable': 0,
                                      'unverified_dialogue': 0, 'split': 0}
-    reason = skipped(worker, device)
-    if reason:
-        info['skipped'] = reason
+    from model_pause import ModelPaused, ModelStatusUnknown
+    checks = Checks(info, device)
+    blocked = None
+    try:
+        reason = skipped(worker, device)
+        if reason:
+            model_id = 'Ordbevis'
+            if not getattr(worker, 'WORD_EVIDENCE_ENABLED', False):
+                blocked = 'setting_off'
+            elif not worker.SECOND_READER_ENABLED:
+                model_id, blocked = 'whisper-large-v2', 'setting_off'
+            elif reason in ('device_unsupported', 'gpu_reader_unverified', 'gpu_witness_unverified'):
+                blocked = reason
+            else:
+                blocked = 'unsupported'
+    except (ModelPaused, ModelStatusUnknown) as error:
+        model_id = error.model_id or 'Ordbevis'
+        blocked = failure_reason(error)
+    if blocked:
+        info.update(skipped=blocked, left=len(indexes))
+        for index in indexes:
+            if state['units'][index]['status'] == 'unresolved':
+                checks.record(state['units'][index], model_id, 'skipped_checks', blocked)
+        save()
+        worker.check_cancelled(job['id'])
+        checks.stop_if_needed(state['units'])
         return
     supported = {code for code in READERS if qwen_hint(worker, code)}
     qwenless = frozenset(code for code in READERS if code not in supported)       # languages with a specialist that Qwen3-ASR cannot be told (Norwegian, Swedish, Danish ...)
@@ -337,16 +449,25 @@ def resolve(worker, job, media, models, device, audio, state, indexes, cache, fo
         if counter['n'] % 5 == 1:
             worker.update_job(job['id'], 'transcribing', 9, f'Ordbevis i osäkra ljudpartier · {label}', model=MODEL_LABEL)
 
-    gather(worker, job, media, models, device, audio, list(entries.values()), cache, clipper, progress)
+    gather(worker, job, media, models, device, audio, list(entries.values()), cache, clipper, progress, checks)
     for i, entry in entries.items():
         settled = settle(entry, qwenless)
+        if (entry['item']['start'], entry['item']['end']) in checks.affected:
+            state['units'][i] = settled
+            continue
         settled = confirm_local_language(worker, job, media, models, device, audio, settled, folder, i)
         state['units'][i] = confirm_short_context(worker, job, media, models, device, audio, settled, folder, i)
+    # A model failure is not acoustic disagreement. Never let a split or a
+    # fallback turn an incomplete required check into silence.
+    if checks.affected:
+        save()
+        worker.check_cancelled(job['id'])
+        checks.stop_if_needed(state['units'])
     # a clip that did not settle as a whole is cut at its pauses and every piece is settled on its own
     pieces = {}
     for i, entry in entries.items():
         unit = state['units'][i]
-        if unit['status'] != 'unresolved' or unit['end'] - unit['start'] < SPLIT_MINIMUM:
+        if checks.blocked or unit['status'] != 'unresolved' or unit['end'] - unit['start'] < SPLIT_MINIMUM:
             continue
         worker.check_cancelled(job['id'])
         spans = split_by_pauses(worker, audio, entry['a'], entry['b'])
@@ -358,8 +479,11 @@ def resolve(worker, job, media, models, device, audio, state, indexes, cache, fo
     replaced = {}
     if pieces:
         piece_entries = {(i, n): build_entry(piece, f'{i}-{n}', folder, supported, cache) for i, listed in pieces.items() for n, piece in enumerate(listed)}
-        gather(worker, job, media, models, device, audio, list(piece_entries.values()), cache, clipper, progress)
+        gather(worker, job, media, models, device, audio, list(piece_entries.values()), cache, clipper, progress, checks)
         decided = {key: settle(entry, qwenless) for key, entry in piece_entries.items()}
+        worker.check_cancelled(job['id'])
+        save()
+        checks.stop_if_needed(decided.values())
         for i, listed in pieces.items():
             results = [decided[(i, n)] for n in range(len(listed))]
             if all(result['status'] != 'unresolved' for result in results):
@@ -382,3 +506,5 @@ def resolve(worker, job, media, models, device, audio, state, indexes, cache, fo
         info['unverified_dialogue'] += unit.get('basis') == UNVERIFIED_DIALOGUE
     info['left'] = len([unit for unit in final if unit['status'] == 'unresolved'])
     save()
+    worker.check_cancelled(job['id'])
+    checks.stop_if_needed(final)

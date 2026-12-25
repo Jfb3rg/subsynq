@@ -112,7 +112,12 @@ class RoutingTests(TestCase):
 
     def test_unknown_or_unsupported_language_never_selects_an_english_fallback(self):
         with self.assertRaises(ValueError):routing.regions([{'start':0.,'end':5.,'status':'unresolved'}],10.)
-        with self.assertRaisesRegex(ValueError,'saknas'):routing.regions([decision(0.,5.,'th')],10.)
+        with self.assertRaisesRegex(ValueError,'saknas'):routing.regions([{'start':0.,'end':5.,'status':'candidate','language':'xx'}],10.)
+
+        region,=routing.regions([decision(0.,5.,'th')],10.)
+        self.assertEqual((region['language'],region['reader']['id'],region['missing_specialist'],region['allowed_languages']),
+                         ('th','whisper-large-v3-generalist','th',['th']))
+        self.assertEqual((region['owner_start'],region['owner_end']),(0.,5.))
 
     def test_pcm_cropping_preserves_samples_exactly(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -178,8 +183,9 @@ class ThirdCheckTests(TestCase):
         unit = self.unresolved(qwen='th', whisper='th', probability=.75, native_observations=[])
         result = routing.decide_third(unit, {'language': 'th', 'probability': .9})
         self.assertEqual((result['status'], result['language']), ('candidate', 'th'))
-        with self.assertRaisesRegex(ValueError, 'Språkspecialist saknas för: th'):
-            routing.regions([result], 50.)
+        region, = routing.regions([result], 50.)
+        self.assertEqual((region['language'], region['missing_specialist'], region['generalist']), ('th', 'th', True))
+        self.assertFalse(region['source_words_approved'])
 
     def test_a_confident_native_reading_of_another_language_blocks_the_abstention_too(self):
         contradicting={'native_observations':[{'start':45.7,'end':46.9,'language':'fr','language_probability':.9}]}
@@ -277,17 +283,25 @@ class ThirdCheckRoutingTests(TestCase):
             language_observations=[{'start':i*3.+.2,'end':i*3.+.9,'language':'en','language_probability':.9} for i in range(count)])
         speech=[{'start':i*3.+.2,'end':i*3.+.9} for i in range(count)]
         models=Mock();models.qwen.side_effect=lambda call,*args:call(*args)
-        def qwen(paths,actual):counts['qwen']+=len(paths);return [{'language':'en'} for _ in paths]
-        def whisper(models,actual,paths,**kwargs):counts['whisper']+=len(paths);return [{'language':'en','probability':whisper_probability} for _ in paths]
+        def receipt(path):
+            return dict(source_sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+                        validation={'status':'valid'})
+        def qwen(paths,actual):
+            counts['qwen']+=len(paths)
+            return [dict(language='en', **receipt(path)) for path in paths]
+        def whisper(models,actual,paths,**kwargs):
+            counts['whisper']+=len(paths)
+            return [dict(language='en', probability=whisper_probability, **receipt(path)) for path in paths]
         def lid(paths,actual):
             counts['lid']+=len(paths);counts['lid_batches'].append(len(paths));counts['devices'].append(actual)
-            return [{'language':third,'probability':third_probability,'second':'cy','second_probability':.33,'source_sha256':'x','device':'cpu','model':'voxlingua107-lid'} for _ in paths]
+            return [{'language':third,'probability':third_probability,'second':'cy','second_probability':.33,**receipt(path),'device':actual,'model':'voxlingua107-lid'} for path in paths]
         job={'id':-1}
         with patch.object(worker,'require_standard_device'),patch.object(worker,'routing_speech_spans',return_value=speech), \
                 patch.object(worker,'qwen_language_batch',side_effect=qwen),patch.object(worker,'whisper_language_batch',side_effect=whisper), \
                 patch.object(worker,'lid_language_batch',side_effect=lid),patch.object(worker,'update_job'),patch.object(worker,'check_cancelled'), \
                 patch.object(worker,'save_asr_trace'),patch.object(worker,'release_cloud_gpu_memory'),patch.object(worker,'qwen_unload'), \
-                patch.object(worker,'LANGUAGE_UNIT_CACHE_DIR',cache_dir,create=True),patch.object(worker,'WORD_EVIDENCE_ENABLED',False,create=True):
+                patch('language_unit_cache.reader_revisions', return_value={'fixture':'v1'}), \
+                patch('language_unit_cache.primary_revision',return_value='synthetic-rev'),patch.object(worker,'LANGUAGE_UNIT_CACHE_DIR',cache_dir,create=True),patch.object(worker,'WORD_EVIDENCE_ENABLED',False,create=True):
             regions,_=region_routing.route(worker,job,Path('original'),models,device,mapped,folder)
         return regions,job,counts
 
@@ -306,9 +320,10 @@ class ThirdCheckRoutingTests(TestCase):
             self.assertEqual([r['language'] for r in regions],['en'])
             self.assertEqual(counts['lid'],1)
 
-    def test_a_third_model_that_disagrees_keeps_the_stop_and_the_message(self):
+    def test_a_third_model_that_disagrees_needs_the_disabled_check(self):
+        from model_checks import RequiredCheckFailed
         with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaisesRegex(ValueError,r'1 av 1 klipp.*Ingen specialist gissas'):
+            with self.assertRaisesRegex(RequiredCheckFailed, 'avstängd'):
                 self.run_route(folder=folder,third='fr',third_probability=.9)
 
     def test_the_third_model_is_never_asked_when_nothing_is_unresolved(self):
@@ -332,10 +347,12 @@ class ThirdCheckRoutingTests(TestCase):
             self.assertEqual([r['language'] for r in regions],['en'])
 
     def test_a_stopped_job_keeps_its_work_so_the_rerun_only_repeats_the_missing_third_check(self):
+        from model_checks import RequiredCheckFailed
         with tempfile.TemporaryDirectory() as folder,tempfile.TemporaryDirectory() as saved:
-            with self.assertRaises(ValueError):self.run_route(folder=folder,cache_dir=saved,third='fr',third_probability=.9)
+            with self.assertRaises(RequiredCheckFailed):self.run_route(folder=folder,cache_dir=saved,third='fr',third_probability=.9)
             counts={'qwen':0,'whisper':0,'lid':0,'lid_batches':[],'devices':[]}
-            with self.assertRaises(ValueError):self.run_route(folder=folder,cache_dir=saved,counts=counts,third='en')
+            # the saved third answer ('fr') is reused: the rerun still stops, and asks no model at all
+            with self.assertRaises(RequiredCheckFailed):self.run_route(folder=folder,cache_dir=saved,counts=counts,third='en')
             self.assertEqual((counts['qwen'],counts['whisper'],counts['lid']),(0,0,0))
 
 

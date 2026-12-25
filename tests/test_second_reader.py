@@ -53,7 +53,10 @@ class SecondReaderTests(unittest.TestCase):
             loader = stack.enter_context(patch.object(worker, 'reread_whisper', side_effect=load_error, return_value=model or FakeModel()))
             stack.enter_context(patch.object(worker, 'SequentialASRModels', return_value=Mock()))
             stack.enter_context(patch.object(worker, 'read_language_region', return_value={'text': 'Palabra.', 'items': [{'text': 'Palabra.', 'start': 2.1, 'end': 2.8}]}))
-            stack.enter_context(patch('subprocess.run', return_value=SimpleNamespace(returncode=0)))
+            def extract(command, **kwargs):
+                Path(command[-1]).write_bytes(b'synthetic clip')
+                return SimpleNamespace(returncode=0)
+            stack.enter_context(patch('specialist_reread.subprocess.run', side_effect=extract))
             from model_pause import ModelPaused
 
             def require(config, *, model_id=None, name=None):

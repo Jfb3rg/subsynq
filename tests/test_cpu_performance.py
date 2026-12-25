@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import contextlib
 import sys
 import tempfile
 import unittest
@@ -21,7 +22,7 @@ class CpuTests(unittest.TestCase):
         self.root = Path(folder.name)
         self.db = self.root/'test.db'
         jobs.initialize_jobs(self.db)
-        with sqlite3.connect(self.db) as db:
+        with contextlib.closing(sqlite3.connect(self.db)) as connection, connection as db:
             db.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT)")
             db.execute("INSERT INTO metadata VALUES ('instance_id','test')")
             for i in [1,2]:
@@ -35,7 +36,7 @@ class CpuTests(unittest.TestCase):
         self.path = self.root/'job-performance/job-1.json'
 
     def status(self, value=None):
-        with sqlite3.connect(self.db) as db:
+        with contextlib.closing(sqlite3.connect(self.db)) as connection, connection as db:
             if value:
                 db.execute('UPDATE subtitle_jobs SET status=? WHERE id=1',(value,))
             return db.execute('SELECT status FROM subtitle_jobs WHERE id=1').fetchone()[0]
@@ -85,9 +86,12 @@ class CpuTests(unittest.TestCase):
             worker.recover_interrupted_jobs()
             self.assertEqual(self.status(),expected)
 
+            with contextlib.closing(sqlite3.connect(self.db)) as connection, connection as db:
+                db.execute('DELETE FROM subtitle_attempts')
+
     def test_invalid_budget(self):
         self.start()
-        with sqlite3.connect(self.db) as db:
+        with contextlib.closing(sqlite3.connect(self.db)) as connection, connection as db:
             db.execute("UPDATE metadata SET value='?' WHERE key=?", (guard.PREFIX+'1',))
         worker.recover_interrupted_jobs()
         self.assertEqual(self.status(),'failed')
@@ -204,7 +208,12 @@ time.sleep(20)
         self.assertEqual(data['attempts'][0]['outcome'],'unknown')
 
     def test_same_srt_and_ollama_output(self):
+        media = self.root/'test.mkv'
+        media.write_bytes(b'synthetic')
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE subtitle_jobs SET media_path=? WHERE id=1", (str(media),))
         job=worker.claim_job()
+        self.status('writing')
         rows=[dict(start=0.25,end=2.1,sv='Hej igen.',id=0)]
         def replay():
             output=self.root/'test.ai.sv.srt'
@@ -225,7 +234,7 @@ time.sleep(20)
         self.start()
         report=json.loads(self.path.read_text())
         folder=self.path.parent
-        with sqlite3.connect(self.db) as db:
+        with contextlib.closing(sqlite3.connect(self.db)) as connection, connection as db:
             for i in range(3,105):
                 db.execute("""INSERT INTO subtitle_jobs(id,media_path,media_name,status,created_at,updated_at)
                            VALUES (?,?,?,'completed','2026','2026')""",(i,str(i),str(i)))
@@ -260,7 +269,7 @@ time.sleep(20)
         self.start()
         request=dict(model='gemma',prompt='secret',options=dict(temperature=0,seed=10))
         with patch.object(worker,'MODEL_JOB',SimpleNamespace(job_id=1)), patch.object(worker,'_CALL_CACHE',{}), \
-                patch.object(worker,'require_active_model'),patch.object(worker,'send_ollama',return_value={'done_reason':'stop'}) as send:
+                patch.object(worker,'require_active_model'),patch.object(worker,'send_ollama',return_value={'done':True,'model':'gemma','done_reason':'stop','response':'ok'}) as send:
             self.assertEqual(worker.call_ollama(request),worker.call_ollama(request))
             send.assert_called_once()
         with ThreadPoolExecutor(4) as pool:

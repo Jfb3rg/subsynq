@@ -29,12 +29,14 @@ class ContextTests(unittest.TestCase):
         self.log=stack.enter_context(redirect_stdout(io.StringIO()))
         stack.enter_context(patch.multiple(w,STANDARD_PIPELINE=True,CPU_GEMMA_CTX=12288,
                                            MODEL_JOB=self.job,_CALL_CACHE={},CPU_THREADS=8))
+        stack.enter_context(patch.object(w.context_policy, 'engine_capacity', return_value=True))
+        stack.enter_context(patch.object(w, 'context_revision', return_value=w.context_policy.CPU.revision))
         for name in ('require_active_model','check_cancelled','cloud_base_url'):
             stack.enter_context(patch.object(w,name,return_value=None))
         def post(req,timeout):
             body=json.loads(req.data)
             self.payloads.append(body)
-            return io.BytesIO(json.dumps(dict(response='secret reply',prompt_eval_count=353,eval_count=7,
+            return io.BytesIO(json.dumps(dict(done=True,model=body['model'],response='secret reply',prompt_eval_count=353,eval_count=7,
                     done_reason='unload' if body['keep_alive']==0 else 'stop')).encode())
         stack.enter_context(patch.object(w.urllib.request,'urlopen',side_effect=post))
         root=Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -133,7 +135,7 @@ class ContextTests(unittest.TestCase):
 
     def test_retry_counts_context_once(self):
         with patch.object(w.urllib.request,'urlopen',side_effect=[
-                ConnectionError('retry'),io.BytesIO(b'{"done_reason":"stop","response":"ok"}')]),patch.object(w.time,'sleep'):
+                ConnectionError('retry'),io.BytesIO(b'{"done":true,"model":"gemma4:12b","done_reason":"stop","response":"ok"}')]),patch.object(w.time,'sleep'):
             w.call_ollama(question(2048))
         metrics=self.m.a['metrics']
         self.assertEqual([metrics[k] for k in ('http','retries','ctx_raised','llm_errors','llm_stops')],[2,1,1,1,1])

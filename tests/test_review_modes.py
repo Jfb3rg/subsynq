@@ -106,14 +106,14 @@ class LightReviewTests(unittest.TestCase):
 
 
 class ThreeReadersTests(unittest.TestCase):
-    def test_rows_all_three_readers_agree_on_are_not_unclear(self):
+    def test_legacy_descriptions_and_replaced_text_are_not_three_verified_readers(self):
         records = [{'id': 36, 'current': 'only only small English him hello', 'vote': {'decision': 'läsningen stämmer med nuvarande text'}},
                    {'id': 351, 'current': 'Amène-moi voir les bonnes soeurs.', 'vote': {'decision': 'ersatt (ordbyte)', 'after': 'Amène-moi voir les bonnes sœurs.'}},
                    {'id': 96, 'current': 'Cautarization', 'vote': {'decision': 'läsarna hörde olika ord'}},
                    {'id': 99, 'current': 'A burla.'}]
         rows_ = [{'id': 36, 'source': 'only only small English him hello'}, {'id': 351, 'source': 'Amène-moi voir les bonnes sœurs.'}, {'id': 96, 'source': 'Cautarization'},
                  {'id': 99, 'source': 'A burla.'}]
-        self.assertEqual(worker.rows_confirmed_by_three_readers(rows_, records), {36, 351})
+        self.assertEqual(worker.rows_confirmed_by_three_readers(rows_, records), set())
 
     def test_a_row_whose_text_changed_after_the_readers_voted_is_not_counted(self):
         records = [{'id': 36, 'current': 'only only small English him hello', 'vote': {'decision': 'läsningen stämmer med nuvarande text'}}]

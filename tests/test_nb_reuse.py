@@ -135,6 +135,9 @@ class Base(unittest.TestCase):
         self.weights = Weights()
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
+        stack.enter_context(patch.object(nb_reuse, 'budget_ok', return_value=True))
+        stack.enter_context(patch.object(nb_reuse, 'pressure', return_value=(0, 0)))
+        stack.enter_context(patch.object(nb_reuse, 'revision', return_value='a' * 40))
         stack.enter_context(patch.object(worker, 'WhisperModel', self.weights))
         stack.enter_context(patch.object(worker, 'qwen_unload'))
         self.models = worker.SequentialASRModels(None)
@@ -154,16 +157,16 @@ class SwitchTests(unittest.TestCase):
             output = io.StringIO()
             with contextlib.redirect_stderr(output):
                 self.assertEqual(nb_reuse.parse(value), OFF)
-            self.assertIn('SUBSYNQ_REUSE_NB', output.getvalue())
+            self.assertIn('SUBSYNQ_REUSE_MODELS', output.getvalue())
 
     def test_the_switch_is_read_once_at_import(self):
         for value, expected in (('gap', "['gap']"), ('both', "['gap', 'retry']"), ('nej', '[]'), (None, '[]')):
-            env = {key: item for key, item in os.environ.items() if key != 'SUBSYNQ_REUSE_NB'}
+            env = {key: item for key, item in os.environ.items() if key != 'SUBSYNQ_REUSE_MODELS'}
             env['PYTHONPATH'] = os.pathsep.join(['/app', '/ai'])
             if value is not None:
-                env['SUBSYNQ_REUSE_NB'] = value
+                env['SUBSYNQ_REUSE_MODELS'] = value
             result = subprocess.run([sys.executable, '-B', '-c', 'import os, reader_reuse;'
-                                     'os.environ["SUBSYNQ_REUSE_NB"]="both";print(sorted(reader_reuse.MODE))'],
+                                     'os.environ["SUBSYNQ_REUSE_MODELS"]="both";print(sorted(reader_reuse.MODE))'],
                                     env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(result.stdout.strip(), expected, result.stderr)
 
@@ -182,7 +185,7 @@ class SwitchTests(unittest.TestCase):
                  if re.search(r'=models\.qwen\(|=worker\.whisper_language_batch\(', line)]
         self.assertEqual(len(calls), 3)
         for i in calls:
-            self.assertIn('nb_reuse.release_held(models,', lines[i - 1])
+            self.assertIn('model_reuse.release_held(models,', lines[i - 1])
 
 
 class RetryTransitionTests(Base):
@@ -229,7 +232,7 @@ class RetryTransitionTests(Base):
         return rows, job['language_reader_plan'], read.windows
 
     def outcome(self, plan):
-        record, = plan['nb_reuse']['transitions'][:1]
+        record, = plan['model_reuse']['transitions'][:1]
         return record
 
     def test_cached_language_check_keeps_only_pending_retry(self):
@@ -263,7 +266,7 @@ class RetryTransitionTests(Base):
                 self.assertEqual(self.weights.most_resident(), 1)
                 self.clean()
                 if mode:
-                    retry = [r for r in plan['nb_reuse']['transitions'] if r['transition'] == 'retry']
+                    retry = [r for r in plan['model_reuse']['transitions'] if r['transition'] == 'retry']
                     if 'retry' in mode:
                         self.assertEqual(retry[0]['outcome'], 'done')
                         self.assertEqual((retry[0]['holds'], retry[0]['offered'], retry[0]['model']),
@@ -272,7 +275,7 @@ class RetryTransitionTests(Base):
                     else:
                         self.assertEqual(retry, [])
                 else:
-                    self.assertNotIn('nb_reuse', plan)
+                    self.assertNotIn('model_reuse', plan)
         for name in ('retry', 'gap', 'both'):
             self.assertEqual(results[name], results['off'])
 
@@ -363,7 +366,7 @@ class RetryTransitionTests(Base):
                            retry_units(), self.folder)
                 nb_reuse.offer(self.models, 'retry', reader_for('no'))
                 other_threads(job, None, self.models, 'cpu', region('no', 20., 38.), self.folder / 'c.wav')
-        record, = plan['nb_reuse']['transitions']
+        record, = plan['model_reuse']['transitions']
         self.assertEqual((record['outcome'], record['reason']), ('rejected', 'error'))
         self.assertEqual(self.weights.events[-2:], [('unload', 'NbAiLab/nb-whisper-large'),
                                                     ('failed', 'NbAiLab/nb-whisper-large')])
@@ -378,7 +381,7 @@ class RetryTransitionTests(Base):
             add.reset_mock()
             self.run_inventory(RETRY, extra=('sv',))
             self.assertIn('nb_reuse_retry_release_other_reader', {call.args[0] for call in add.call_args_list})
-            self.assertIn('nb_reuse_other_reader', {call.args[0] for call in release.call_args_list})
+            self.assertIn('model_reuse_other_reader', {call.args[0] for call in release.call_args_list})
 
 
 class GapTransitionTests(Base):
@@ -411,7 +414,7 @@ class GapTransitionTests(Base):
         return rows, plan, read.windows
 
     def record(self, plan):
-        record, = plan['nb_reuse']['transitions']
+        record, = plan['model_reuse']['transitions']
         return record
 
     def test_off_gap_retry_and_both_give_identical_rows_and_checks(self):
@@ -430,7 +433,7 @@ class GapTransitionTests(Base):
                         self.assertEqual((record['outcome'], record['holds'], record['offered']), ('done', runs, 1))
                         self.assertEqual(record.get('releases', {}), {'next_attempt': 1} if runs == 2 else {})
                     else:
-                        self.assertNotIn('nb_reuse', plan)
+                        self.assertNotIn('model_reuse', plan)
             for name in ('gap', 'retry', 'both'):
                 self.assertEqual(results[runs, name], results[runs, 'off'])
 
@@ -445,13 +448,17 @@ class GapTransitionTests(Base):
                 self.assertEqual(self.weights.events[1], ('unload', 'NbAiLab/nb-whisper-large'))
                 self.clean()
 
-    def test_qwen_inside_the_last_check_leaves_nothing_held(self):
-        _, plan, _ = self.run_gaps(GAP, single_word=True)
-        self.assertIn('single_word_checks', plan['unread_language_checks'][0])
+    def test_one_norwegian_word_loads_no_qwen_and_is_reported_not_added(self):
+        # E4/A12: Qwen3-ASR cannot name Norwegian, so it is never loaded for the one-word check; no equivalent check exists,
+        # the word is reported and not added, and the held NB reader goes on to the gap check as for any other last check.
+        rows, plan, _ = self.run_gaps(GAP, single_word=True)
+        check, = plan['unread_language_checks'][0]['single_word_checks']
+        self.assertEqual((check['status'], check['confirmed'], check['reasons']),
+                         ('equivalent_check_missing', False, ['qwen_cannot_name_language']))
+        self.assertEqual(rows, [])
         record = self.record(plan)
-        self.assertEqual((record['outcome'], record['reason'], record['holds']), ('none', 'nothing_held', 0))
-        self.assertIsNone(self.after_unread)
-        self.assertEqual(self.weights.loads(), 2)
+        self.assertEqual((record['outcome'], record['holds']), ('done', 1))
+        self.assertEqual(self.weights.loads(), 1)
         self.clean()
 
     def test_a_failed_check_releases_immediately(self):
@@ -482,9 +489,9 @@ class GapTransitionTests(Base):
         self.assertEqual((record['outcome'], record['reason']), ('rejected', 'receiver_failed'))
         self.clean()
 
-    def test_cloud_gpu_other_job_and_remote_cpu_are_excluded(self):
-        for options, reason in (({'device': 'cloud-vast'}, 'not_local_cpu'),
-                                ({'device': worker.native_whisper.DEVICE_ID}, 'not_local_cpu'),
+    def test_missing_remote_mismatched_cpu_weights_and_other_job_are_excluded(self):
+        for options, reason in (({'device': 'cloud-vast'}, 'unsupported'),
+                                ({'device': worker.native_whisper.DEVICE_ID}, None),
                                 ({'job_id': 100}, None)):
             with self.subTest(options=options):
                 self.weights.events.clear()
@@ -500,7 +507,7 @@ class GapTransitionTests(Base):
         plan = {}
         with patch.object(nb_reuse, 'MODE', BOTH), nb_reuse.window(models, 'gap', {'id': 1}, 'cpu', plan):
             self.assertEqual(nb_reuse._windows, {})
-        self.assertEqual(plan['nb_reuse']['transitions'][0]['reason'], 'not_local_cpu')
+        self.assertEqual(plan['model_reuse']['transitions'][0]['reason'], 'unsupported')
 
     def test_read_inventory_window_releases_when_no_rows_remain(self):
         audio = silent_track(self.folder, 38.)
@@ -524,7 +531,7 @@ class GapTransitionTests(Base):
                 patch.object(reader_timing, 'align_result', side_effect=lambda *args: args[-1]), \
                 self.assertRaisesRegex(ValueError, 'ingen tidsatt avskrift'):
             speech_inventory.read_inventory(worker, job, Path('original'), self.models, 'cpu', inventory, self.folder)
-        record, = job['language_reader_plan']['nb_reuse']['transitions']
+        record, = job['language_reader_plan']['model_reuse']['transitions']
         self.assertEqual((record['transition'], record['outcome'], record['reason']), ('gap', 'not_offered', 'error'))
         self.clean()
 
@@ -558,8 +565,10 @@ class StateTests(Base):
                 nb_reuse.release_held(models, 'qwen')
         self.assertEqual([str(c) for c in models.method_calls], ['call.release_whisper()'] * 2)
 
-    def test_only_nb_whisper_without_aligner_is_held(self):
-        for language in ('sv', 'ja', 'en'):
+    def test_catalogue_whisper_without_external_aligner_is_eligible(self):
+        self.assertTrue(nb_reuse.eligible(reader_for('sv')))
+        self.assertFalse(nb_reuse.eligible(dict(reader_for('no'), language='sv')))
+        for language in ('ja', 'en'):
             reader = reader_for(language)
             self.assertFalse(nb_reuse.eligible(reader), language)
         self.assertTrue(nb_reuse.eligible(reader_for('no')))

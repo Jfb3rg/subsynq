@@ -106,7 +106,7 @@ class QueueRetryTests(unittest.TestCase):
             {'id': 1, 'status': 'failed', 'media_path': self.item['path']},
             {self.item['path']: self.item}, 'safe', cancellable=False)
         self.assertIn('return confirm(', page)
-        self.assertIn('Ta bort den gamla undertexten', page)
+        self.assertIn('ersätta svensk AI-text först när den nya är klar', page)
 
     def test_delete_button_only_when_an_ai_subtitle_exists_on_a_finished_run(self):
         job = {'id': self.job_id, 'status': 'completed', 'media_path': self.item['path']}

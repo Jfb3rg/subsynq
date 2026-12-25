@@ -77,10 +77,10 @@ class CandidateTests(TestCase):
             {'text': 'Foot.', 'start': .64, 'end': .88}]}
         self.assertEqual(confirm_short_context(*args)['status'], 'unresolved')
 
-    def test_the_languages_named_by_the_models_that_have_a_specialist_are_the_candidates_in_that_order(self):
+    def test_conflicting_candidates_are_excluded_for_every_language(self):
         item = unit(qwen={'language': 'fr'}, whisper={'language': 'en', 'probability': .3}, third={'language': 'de', 'probability': .6},
                     native_observations=[{'language': 'es', 'language_probability': .9}])
-        self.assertEqual(le.candidate_languages(item, {'fr', 'en', 'de', 'es'}), ['fr', 'de', 'es'])
+        self.assertEqual(le.candidate_languages(item, {'fr', 'en', 'de', 'es'}), ['es'])
         self.assertEqual(le.candidate_languages(item, {'en', 'es'}), ['es'])
         self.assertEqual(le.candidate_languages(unit(third={'language': 'nn', 'probability': .58}), {'fr'}), ['fr'])
 
@@ -93,7 +93,8 @@ class CandidateTests(TestCase):
         stale = {'en': reading('Another day', 'Another day', 'Another day')}
         rejected = le.decide_evidence(checked, stale, {'qwen': 'Another day', 'v2': 'Encore un jour',
                     'v2_language': 'fr', 'v2_no_speech_prob': .2})
-        self.assertEqual(le.no_speech_clips([rejected])[0]['kind'], 'unverified_dialogue')
+        self.assertEqual(rejected['status'], 'unresolved')  # disagreement about actual words is not silence
+        self.assertEqual(le.no_speech_clips([rejected]), [])
         confirmed = le.decide_evidence(checked, {}, {'qwen': 'Are you coming?', 'v2': 'Are you coming?',
                     'v2_language': 'en', 'v2_language_probability': .95, 'v2_no_speech_prob': .15})
         self.assertEqual(language_regions.regions([confirmed], 5)[0]['reader']['kind'], 'parakeet')
@@ -216,10 +217,13 @@ def wav(path, seconds):
         handle.writeframes(b'\xe8\x03' * round(seconds * 16000))
 
 
+from model_checks import RequiredCheckFailed
+
+
 class RouteTests(TestCase):
     def run_route(self, *, spec=None, qwen=None, v2=None, strict=True, device='cpu', count=1, cache_dir=None, folder=None, calls=None, evidence=True,
                   third=('fr', .9), cpu_server=False, paused=None, whisper_language='en', whisper_probability=.78, whispers=None, raises=None, v2_unhinted='', qwen_unhinted='',
-                  spans=None, splits=None, fallback=False, share=None, minimum=None, v2_nsp=None, v2_language=None, qwens=None):
+                  spans=None, splits=None, fallback=False, share=None, minimum=None, v2_nsp=None, v2_language=None, qwens=None, mapped_languages=None):
         calls = calls if calls is not None else {'spec': [], 'qwen': [], 'v2': []}
         total = count * 3. + 3
         audio = Path(folder) / 'whole-selected-track.wav'
@@ -228,7 +232,8 @@ class RouteTests(TestCase):
         mapped = {'method': language_regions.__dict__.get('INVENTORY_METHOD') or __import__('language_inventory').METHOD, 'status': 'complete',
                   'generator_exhausted': True, 'transcribe_calls': 1, 'input_scope': 'entire_selected_audio_track', 'duration_seconds': total,
                   'audio_sha256': hashlib.sha256(audio.read_bytes()).hexdigest(), 'languages': ['en'],
-                  'language_observations': [{'start': i * 3. + .2, 'end': i * 3. + .9, 'language': 'en', 'language_probability': .9} for i in range(count)]}
+                  'language_observations': [{'start': i * 3. + .2, 'end': i * 3. + .9, 'language': mapped_languages[i] if mapped_languages else 'en',
+                                             'language_probability': .9} for i in range(count)]}
         loose = spans or [{'start': i * 3. + .2, 'end': i * 3. + .9} for i in range(count)]
         models = Mock()
         models.qwen.side_effect = lambda call, *args: call(*args)
@@ -276,11 +281,13 @@ class RouteTests(TestCase):
                                                                                            'source_sha256': 'x', 'device': 'cpu', 'model': 'voxlingua107-lid'} for _ in paths]),
             patch.object(worker, 'update_job'), patch.object(worker, 'check_cancelled'), patch.object(worker, 'save_asr_trace'),
             patch.object(worker, 'release_cloud_gpu_memory'), patch.object(worker, 'qwen_unload'), patch.object(worker, 'trim_cpu_allocator'),
-            patch.object(worker, 'LANGUAGE_UNIT_CACHE_DIR', cache_dir, create=True), patch.object(worker, 'WORD_EVIDENCE_ENABLED', evidence, create=True),
+            patch('language_unit_cache.reader_revisions', return_value={'fixture':'v1'}), \
+                patch('language_unit_cache.primary_revision', return_value='synthetic-rev'), patch.object(worker, 'LANGUAGE_UNIT_CACHE_DIR', cache_dir, create=True), patch.object(worker, 'WORD_EVIDENCE_ENABLED', evidence, create=True),
             patch.object(worker, 'SECOND_READER_ENABLED', True, create=True),
             patch.object(worker, 'GENERALIST_FALLBACK_ENABLED', fallback, create=True),
             patch.object(language_regions, 'GENERALIST_MAXIMUM_SHARE', share if share is not None else language_regions.GENERALIST_MAXIMUM_SHARE),
             patch.object(language_regions, 'GENERALIST_MINIMUM_SECONDS', minimum if minimum is not None else language_regions.GENERALIST_MINIMUM_SECONDS),
+            patch.object(worker, 'cloud_base_url', return_value='https://test.invalid' if device.startswith('cloud-') else None),
             patch.object(worker, 'is_cloud_cpu', return_value=cpu_server), patch.object(worker, 'read_language_region', side_effect=specialist),
             patch.object(worker, 'qwen_identify', side_effect=identify), patch.object(worker, 'reread_whisper', return_value=V2()),
             patch('reader_language_evidence.split_by_pauses', side_effect=lambda worker_, audio_, a, b: (splits or {}).get(round(b - a, 1), [])),
@@ -302,7 +309,8 @@ class RouteTests(TestCase):
                 self.run_route(folder=folder, cache_dir=cache, count=2, calls=calls,
                                device='cloud-vast', raises=CloudRequestError('server refused'))
             self.assertEqual(len(calls['spec']), 1)
-            self.assertTrue(any('server refused' in p.read_text() for p in cache.glob('*.json')))
+            self.assertTrue(any('request_failed' in p.read_text() for p in cache.glob('*.json')))
+            self.assertFalse(any('server refused' in p.read_text() for p in cache.glob('*.json')))
 
     def test_the_specialist_and_both_witnesses_settle_a_clip_the_third_check_blocked(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -352,7 +360,7 @@ class RouteTests(TestCase):
 
     def test_a_reader_error_never_turns_a_clip_into_no_speech(self):
         with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaises(ValueError):
+            with self.assertRaises(RequiredCheckFailed):
                 self.run_route(folder=folder, strict=False, whisper_language='nn', whisper_probability=.88, third=('nn', .9), raises=RuntimeError('model gone'))
 
     def test_a_cancelled_job_stops_instead_of_swallowing_the_cancellation(self):
@@ -360,10 +368,10 @@ class RouteTests(TestCase):
             with self.assertRaises(worker.JobCancelled):
                 self.run_route(folder=folder, spec=self.GOOD, raises=worker.JobCancelled('Pausad.'))
 
-    def test_the_switch_a_paused_witness_or_another_device_leaves_the_old_behaviour(self):
+    def test_the_switch_a_paused_witness_or_another_device_blocks_a_required_check(self):
         for options in ({'evidence': False}, {'paused': 'pausad'}, {'device': 'cloud-cpu-vast', 'cpu_server': True}, {'device': 'local-cuda'}):
             with self.subTest(options=options), tempfile.TemporaryDirectory() as folder:
-                with self.assertRaises(ValueError):
+                with self.assertRaises(RequiredCheckFailed):
                     _, _, calls = self.run_route(folder=folder, spec=self.GOOD, qwen={'French': 'Nous partons ensemble.'}, v2={'fr': 'Nous partons ensemble.'}, **options)
 
     def test_a_rented_gpu_uses_the_same_readers(self):
@@ -413,9 +421,9 @@ class GeneralistRouteTests(TestCase):
             with self.assertRaisesRegex(ValueError, r'Ingen specialist gissas'):
                 self.run_route(folder=folder, whispers=[('en', .95), ('en', .78)], count=2, third=('fr', .9), fallback=True, share=.05, minimum=0., **self.WORDS)
 
-    def test_the_fallback_needs_the_evidence_to_have_run_so_a_paused_witness_keeps_the_old_stop(self):
+    def test_the_fallback_needs_the_evidence_to_have_run_so_a_paused_witness_blocks_the_check(self):
         with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaises(ValueError):
+            with self.assertRaises(RequiredCheckFailed):
                 self.run_route(folder=folder, whispers=[('en', .95), ('en', .78)], count=2, third=('fr', .9), fallback=True, share=.9, paused='pausad', **self.WORDS)
 
     def test_a_file_where_nothing_is_decided_is_never_read_by_the_generalist_alone(self):
@@ -501,7 +509,7 @@ class NorwegianRouteTests(TestCase):
 
     def test_the_norwegian_clips_the_detector_missed_are_read_by_the_norwegian_specialist_not_dropped(self):
         with tempfile.TemporaryDirectory() as folder:
-            regions, job, calls = self.run_route(folder=folder, strict=False, whispers=[('en', .95), ('no', .97)], count=2, third=('no', .93),
+            regions, job, calls = self.run_route(folder=folder, strict=False, whispers=[('en', .95), ('no', .97)], count=2, third=('no', .93), mapped_languages=['en','no'],
                                                  v2_unhinted='Ryza, du kommer ikke til å tro det!', v2_nsp=.05, v2_language='no', qwen_unhinted="Riza, you can't believe it.")
             self.assertEqual([r['language'] for r in regions], ['en', 'no'])
             self.assertEqual(regions[1]['reader']['id'], 'nb-norwegian')
@@ -522,7 +530,7 @@ class NorwegianRouteTests(TestCase):
             import glob
             path = glob.glob(f'{saved}/*.json')[0]
             data = json.loads(Path(path).read_text())
-            for entry in data['devices']['cpu'].values():
+            for entry in (e for part in data['partitions'].values() for e in part['entries'].values()):   # A07 v2 layout
                 witness = ((entry.get('evidence') or {}).get('witness'))
                 if witness:
                     for key in ('v2_no_speech_prob', 'v2_language', 'v2_language_probability'):
@@ -562,12 +570,12 @@ class WeakNoSpeechTests(TestCase):
             self.assertEqual(job['language_routing']['units'][1]['status'], 'generalist')
             self.assertEqual([bool(r.get('generalist')) for r in regions], [False, True])
 
-    def test_when_the_evidence_step_cannot_run_the_old_answer_stays_so_no_job_stops_over_it(self):
+    def test_a_paused_witness_does_not_make_possible_dialogue_disappear(self):
         with tempfile.TemporaryDirectory() as folder:
-            regions, job, _ = self.run_route(folder=folder, paused='pausad', **self.SPEECH)
-            unit_ = job['language_routing']['units'][1]
-            self.assertEqual((unit_['status'], unit_['basis']), ('no_identified_speech', 'empty_qwen_weak_whisper_negative_strict_vad'))
-            self.assertEqual([r['language'] for r in regions], ['en'])
+            with self.assertRaises(RequiredCheckFailed) as stop:
+                self.run_route(folder=folder, paused='pausad', **self.SPEECH)
+            self.assertEqual(stop.exception.reason, 'paused')
+            self.assertEqual(stop.exception.model_id, 'whisper-large-v2')
 
     def test_the_weak_clip_is_read_by_the_witnesses_even_though_the_detector_heard_nothing(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -601,7 +609,8 @@ class NormalizationTests(TestCase):
 
     def test_the_replay_near_misses_become_evidence_but_the_wrong_language_translation_still_does_not(self):
         self.assertTrue(le.evidenced(reading('19 months at sea.', 'Nineteen months at sea.', 'Nineteen months at sea.'), 'en'))
-        self.assertTrue(le.evidenced(reading('Soeur Adèle, soeur Elodie.', 'Sœur Adèle, sœur Élodie.', 'Sœur Adèle, sœur Élodie.'), 'fr'))
+        self.assertTrue(le.evidenced(reading('Soeur Adèle, soeur Élodie.', 'Sœur Adèle, sœur Élodie.', 'Sœur Adèle, sœur Élodie.'), 'fr'))
+        self.assertFalse(le.evidenced(reading('Soeur Adèle, soeur Elodie.', 'Sœur Adèle, sœur Élodie.', 'Sœur Adèle, sœur Élodie.'), 'fr'))
         self.assertFalse(le.evidenced(reading("Paris, ça, c'est un bon coup. Angers sera plus sécurisé.", 'Angie will be safer. Definitely take longer though.',
                                               "Paris, c'est une bonne idée. Angers sera plus sûr."), 'fr'))
         self.assertFalse(le.evidenced(reading('You can help us.', 'Lucas, pass.', 'You can help us.'), 'en'))

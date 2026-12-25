@@ -51,10 +51,13 @@ class AudioTrackJobTests(unittest.TestCase):
         self.assertEqual(self.column(enqueue_job(self.db, '/c.mkv', 'c.mkv', 0)), 0)
 
     def test_a_rerun_keeps_the_track_picked_for_the_earlier_run(self):
-        first = enqueue_job(self.db, '/a.mkv', 'a.mkv', 1)
+        video = Path(self.tmp.name) / 'a.mkv'
+        video.write_bytes(b'video')
+        video = str(video)
+        first = enqueue_job(self.db, video, 'a.mkv', 1)
         with sqlite3.connect(self.db) as db:
             db.execute("UPDATE subtitle_jobs SET status='completed' WHERE id=?", (first,))
-        restart = enqueue_restart(self.db, '/a.mkv', 'a.mkv', '/a.ai.sv.srt')
+        restart = enqueue_restart(self.db, video, 'a.mkv', '/a.ai.sv.srt')
         self.assertEqual(self.column(restart), 1)
 
     def test_a_rerun_of_an_automatic_job_stays_automatic(self):
@@ -65,6 +68,8 @@ class AudioTrackJobTests(unittest.TestCase):
 
     def test_retrying_a_failed_job_keeps_its_track(self):
         item = item_with([audio(0), audio(1)])
+        item['path'] = str(Path(self.tmp.name) / 'clip.mp4')
+        Path(item['path']).write_bytes(b'video')
         with sqlite3.connect(self.db) as db:
             db.execute('CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)')
             db.execute('INSERT INTO metadata VALUES (?,?)', ('library_scan', json.dumps({'items': [item]})))
@@ -105,7 +110,7 @@ class AudioTrackChoiceRenderTests(unittest.TestCase):
             audio(0), audio(1, 'eng', 'Original 5.1', 'eac3', 6), audio(2, 'ger', '<b>x</b>')]))
         self.assertIn("name='audio_track'", html)
         self.assertLess(html.index("value=''"), html.index("value='0'"))
-        self.assertIn('Automatiskt (engelska först)', html)
+        self.assertIn('Automatiskt (dialogspår)', html)
         self.assertIn('Spår 0 · Språk ej angivet · AAC · 2 kanaler', html)
         self.assertIn('Spår 1 · Engelska · EAC3 · 6 kanaler · Original 5.1', html)
         self.assertIn('&lt;b&gt;x&lt;/b&gt;', html)
@@ -113,7 +118,7 @@ class AudioTrackChoiceRenderTests(unittest.TestCase):
 
     def test_english_page_uses_english_words(self):
         html = server.render_audio_track_choice(item_with([audio(0), audio(1)]), 'en')
-        self.assertIn('Automatic (English first)', html)
+        self.assertIn('Automatic (dialogue track)', html)
         self.assertIn('Track 1', html)
 
     def test_start_form_carries_the_drop_down_only_for_multi_track_files(self):

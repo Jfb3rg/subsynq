@@ -116,7 +116,7 @@ class InteriorRereadTests(unittest.TestCase):
         record['id'] = row['id']
         self.assertEqual(len(conflicting_reread_rows([row], [record], [row['id']])), 1)
         self.assertEqual(conflicting_reread_rows([{**row, 'source': 'New words'}], [record], [row['id']]), [])
-        self.assertEqual(conflicting_reread_rows([row], [{**record, 'decision': 'ersatt'}], [row['id']]), [])
+        self.assertEqual(conflicting_reread_rows([row], [{**record, 'decision': 'ersatt', 'applied': True}], [row['id']]), [])
 
     @classic_pipeline
     def test_worker_records_evidence_preserves_other_fields_and_protects_added_word(self):
@@ -133,7 +133,8 @@ class InteriorRereadTests(unittest.TestCase):
         self.assertEqual(job['reread_rows'][0]['interior_insertion']['word'], 'she')
         self.assertEqual(job['reread_rows'][0]['readings'][0]['words'], readings[0]['words'])
 
-    def test_actual_reader_requests_alignment_only_for_unanimous_interior_addition(self):
+    @patch('model_pause.choices', return_value={'whisper-large-v2': False})
+    def test_actual_reader_requests_alignment_only_for_unanimous_interior_addition(self, active_v2):
         row, readings = evidence()
         offset = row['start'] - .3
         class Whisper:

@@ -133,7 +133,7 @@ class CTCSpecialistTests(TestCase):
         from test_language_regions import fixture_region
         inventory={'status':'complete','method':language_inventory.METHOD,'generator_exhausted':True,
                    'transcribe_calls':1,'languages':['es'],'duration_seconds':10.,'audio_sha256':'0'*64}
-        job={'id':-1204}
+        job={'id':-1204, 'language_routing':{'strict_speech':[{'start':1.,'end':2.}]}}
         def read(job,media,models,device,region,clip,**kwargs):
             clip.write_bytes(b'original PCM')
             return {'text':'','items':[]} if region['reader']['id']=='whisper-spanish' else {'text':'hola','items':[{'text':'hola','start':1.,'end':2.}]}
@@ -141,7 +141,8 @@ class CTCSpecialistTests(TestCase):
         with tempfile.TemporaryDirectory() as folder,patch.object(speech_inventory,'route',return_value=(regions,Path('pcm'))),patch.object(worker,'read_language_region',side_effect=read), \
                 patch.object(worker,'check_cancelled'),patch.object(worker,'update_job'),patch.object(worker,'save_asr_trace'), \
                 patch.object(worker,'release_cloud_gpu_memory'),patch.object(reader_timing,'align_result',side_effect=lambda *args:args[-1]):
-            rows=speech_inventory.read_inventory(worker,job,Path('original'),Mock(),'cpu',inventory,folder)
+            with patch.object(speech_inventory,'independent_support',return_value=lambda row,owner:None):
+                rows=speech_inventory.read_inventory(worker,job,Path('original'),Mock(),'cpu',inventory,folder)
         self.assertEqual(rows[0]['source'],'hola');self.assertEqual(rows[0]['source_reader'],'ctc-spanish-mx')
         self.assertEqual(rows[0]['asr_source_sha256'],hashlib.sha256(b'hola').hexdigest())
 

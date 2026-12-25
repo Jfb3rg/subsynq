@@ -359,7 +359,7 @@ class AutoStartMissingJobsTests(unittest.TestCase):
                 '/movies/already-tried.mkv': {'status': 'failed'}}), \
                 patch('server.enqueue_job') as enqueue:
             auto_start_missing_jobs(items)
-        enqueue.assert_called_once_with(unittest.mock.ANY, '/movies/new.mkv', 'new.mkv')
+        enqueue.assert_called_once_with(unittest.mock.ANY, '/movies/new.mkv', 'new.mkv', origin='scan', expected_video=None, ignore_existing=False, scanned_item=items[0])
 
     def test_ignore_existing_lets_embedded_coverage_through(self):
         items = [{'path': '/movies/embedded.mkv', 'name': 'embedded.mkv', 'kind': 'movie',
@@ -367,7 +367,7 @@ class AutoStartMissingJobsTests(unittest.TestCase):
         with patch('server.latest_jobs', return_value={}), \
                 patch('server.enqueue_job') as enqueue:
             auto_start_missing_jobs(items, ignore_existing=True)
-        enqueue.assert_called_once_with(unittest.mock.ANY, '/movies/embedded.mkv', 'embedded.mkv')
+        enqueue.assert_called_once_with(unittest.mock.ANY, '/movies/embedded.mkv', 'embedded.mkv', origin='scan', expected_video=None, ignore_existing=True, scanned_item=items[0])
 
 
 class ThemeContentTests(unittest.TestCase):

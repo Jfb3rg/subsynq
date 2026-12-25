@@ -171,7 +171,7 @@ class FlowTests(unittest.TestCase):
         self.assertIsNotNone(error)
         self.assertEqual(len(seen['reviews']), 2)
 
-    def test_the_english_pass_keeps_the_old_complete_review(self):
+    def test_the_english_pass_keeps_the_complete_review_with_its_own_recovery(self):
         source = [{**row, 'en': row['sv']} for row in rows(30)]
         calls = []
 
@@ -179,6 +179,9 @@ class FlowTests(unittest.TestCase):
             calls.append(kwargs)
         with tempfile.TemporaryDirectory() as folder, patch.object(worker, 'QUALITY_REPORTS', Path(folder)), patch.object(worker, 'assess_translation_quality', side_effect=assess):
             worker.review_and_save_translation({'id': 9}, source, target_key='en', target_language='English')
+        self.assertEqual(len(calls), 1)
+        recovery = calls[0].pop('recovery')
+        self.assertEqual((recovery.target, recovery.job_id, recovery.summary()['extra']), ('en',9,0))
         self.assertEqual(calls, [{'target_key': 'en', 'target_language': 'English', 'whole_file': False}])
 
     @classic_pipeline

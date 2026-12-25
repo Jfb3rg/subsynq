@@ -74,7 +74,9 @@ class OnstartAliasTests(unittest.TestCase):
 
 class WorkerPlanTests(unittest.TestCase):
     def plan(self, mode, translation='', review='', local=('gemma3:12b', 'gemma4:12b')):
+
         with patch.object(worker, 'MODEL_NAME', local[0]), patch.object(worker, 'REVIEW_MODEL_NAME', local[1]), \
+                patch.object(worker, 'SPECIALIST_TRANSLATION_MODEL', 'translategemma:12b'), \
                 patch.object(worker, 'CLOUD_TRANSLATION_MODEL', translation), patch.object(worker, 'CLOUD_REVIEW_MODEL', review):
             return worker.cloud_model_plan(mode)
 

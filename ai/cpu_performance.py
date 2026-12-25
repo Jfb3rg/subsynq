@@ -2,6 +2,7 @@ from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 from functools import wraps
 import json
+import load_policy
 import os
 from pathlib import Path
 import re
@@ -28,7 +29,7 @@ def memory(root=Path('/sys/fs/cgroup'), host=Path('/proc/meminfo')):
     for key, name in [('current', 'current'), ('peak', 'peak'), ('limit', 'max')]:
         with suppress(OSError, ValueError):
             result[key] = int((root / ('memory.' + name)).read_text())
-    for name, keys in [('stat', ('anon', 'file')), ('events', ('oom', 'oom_kill'))]:
+    for name, keys in [('stat', ('anon', 'file', 'inactive_file')), ('events', ('oom', 'oom_kill'))]:
         with suppress(OSError, ValueError):
             for line in (root / ('memory.' + name)).read_text().splitlines():
                 key, value = line.split()
@@ -63,6 +64,53 @@ def write(path, data):
             Path(f.name).unlink(missing_ok=True)
 
 
+# Snapshot the effective trial variants once per attempt. Numeric, bounded
+
+TRIALS = {
+    'defer': ('DEFER_PRIMARY', ('1', 'handoff')),
+    'unread': ('REUSE_UNREAD', ('reuse', '1', 'shadow')),
+    'service': ('REUSE_SERVICE', ('both', 'align', 'identify')),
+    'prefix': ('TEXT_PREFIX', ('instructions', '1', 'passage')),
+    'review': ('REVIEW_TRIAL', ('brief', 'source')),
+    'short': ('SHORT_FORM', ('1',)),
+    'gap': ('GAP_INDEX', ('1',)),
+}
+
+
+def trial_settings(env):
+    values = {'trial_schema': 1}
+    for key, (option, choices) in TRIALS.items():
+        raw = env.get('SUBSYNQ_' + option, '0')
+        if key in ('review', 'gap', 'unread'):
+            raw = raw.strip()
+        if key in ('review', 'unread'):
+            raw = raw.lower()
+        values['trial_' + key] = choices.index(raw) + 1 if raw in choices else 0
+    return values
+
+
+def sample_trials(metrics, mem, interval):
+    metrics['trial_gap_ms'] = max(metrics.get('trial_gap_ms', 0), interval)
+    for name in ('anon', 'file'):
+        value = mem.get(name)
+        if type(value) is int and value >= 0:
+            key = 'trial_' + name + '_bytes'
+            metrics[key] = max(metrics.get(key, 0), value)
+    current, limit, available = (mem.get(key) for key in ('current', 'limit', 'available'))
+    if type(current) is int and current >= 0:
+        metrics['trial_samples'] = metrics.get('trial_samples', 0) + 1
+        if type(limit) is int and limit > 0:
+            room = max(0, limit - current)
+            key = 'trial_headroom_bytes'
+            metrics[key] = min(metrics.get(key, room), room)
+            if type(available) is int and available >= 0:
+                metrics.setdefault('trial_low_memory', 0)
+            if room < max(512 * 1024**2, limit // 10):
+                metrics['trial_low_memory'] = 1
+    if type(available) is int and 0 <= available < 1024**3:
+        metrics['trial_low_memory'] = 1
+
+
 class Meter:
     def __init__(self, path, instance, job, number, version, device='cpu'):
         self.path = path
@@ -74,6 +122,16 @@ class Meter:
         self.spans = {}
         self.unique_samples = 0
         self.http_intervals = []
+        self.operation_intervals = []
+        self.text_ids = {}
+        self.release_reason = 'other'
+        self.serial = device in ('cpu', 'cuda')
+        self.unknown_load = False
+        self.last_http_end = 0
+        self.last_reader = ''
+        self.last_track = ''
+        self.op_spans = {}
+        self.min_available = None
         now = utc()
         queue = setup = None
         with suppress(Exception):
@@ -93,6 +151,10 @@ class Meter:
                     prior['outcome'] = 'interrupted'
                     self.data['attempts'].append(prior)
         self.data['attempts'].append(self.a)
+
+        # Older reports lack the marker; the view shows their totals as combined.
+        self.a['metrics']['op_split'] = OPERATIONS_VERSION
+        self.a['metrics'].update(trial_settings(os.environ))
         if setup is not None:
             self.add('dispatch_ms', setup)
         self.initial = memory()
@@ -106,15 +168,34 @@ class Meter:
     def add(self, key, value=1):
         with self.lock:
             metrics = self.a['metrics']
+            # Keep room for core totals, release reasons and direct assignments.
+            core = (key in ('work_active_ms','work_partial','load_ms','prompt_ms','eval_ms','eval_tokens','calls','http') or
+                    key.startswith('ml_') and ('_release_' in key or key.endswith(('_starts','_load_ms','_reused')))
+                    or key.startswith(('trial_', 'risk_')) or op_total(key))
+            # Reserve two totals per phase, even when the detail ring is full.
+            cap = 485 - 2 * len(PHASE_CODES) if core else 400 if key.startswith(('ml_', 'svc_')) or op_field(key) else 340
+            if key not in metrics and len(metrics) >= cap:
+                metrics['metrics_dropped'] = metrics.get('metrics_dropped', 0) + 1
+                self.serial = False
+                return
             metrics[key] = metrics.get(key, 0) + max(0, int(value))
 
     def event(self, kind, model='', ms=0, *, parent=None):
         with self.lock:
             events = self.a['events']
+            # Maintain phase totals independently of the bounded detail ring.
+            phase = parent or self.a['phase']
+            if phase not in PHASE_CODES:
+                phase = 'other'
+            metrics = self.a['metrics']
+            for field, amount in (('count', 1), ('ms', ms)):
+                name = f'events_{phase}_{field}'
+                metrics[name] = metrics.get(name, 0) + max(0, int(amount))
             if len(events) >= 64:
                 events.pop(0)
                 self.a['dropped'] += 1
-            events.append(dict(at_ms=milliseconds(self.start), phase=parent or self.a['phase'],
+                self.a['metrics']['events_dropped'] = self.a['dropped']
+            events.append(dict(at_ms=milliseconds(self.start), phase=phase,
                                kind=kind, model=model, ms=ms))
 
     def tick(self, phase=None, save=False, release=None):
@@ -124,6 +205,7 @@ class Meter:
             a = self.a
             elapsed = milliseconds(self.start)
             old = a['phase']
+            interval = max(0, elapsed - a['elapsed_ms'])
             a['phases'][old] = a['phases'].get(old, 0) + elapsed - a['elapsed_ms']
             a.update(elapsed_ms=elapsed, updated_at=utc().isoformat())
             mem = memory()
@@ -132,6 +214,7 @@ class Meter:
                     mem[key] = max(0, mem[key] - self.initial[key])
                 else:
                     mem.pop(key, None)
+            sample_trials(a['metrics'], mem, interval)
             state = a['memory']
             for key in ('current', 'peak', 'limit', 'available', 'anon', 'file', 'oom', 'oom_kill'):
                 state[key] = mem.get(key)
@@ -139,6 +222,9 @@ class Meter:
                 state[release] = mem.get('current')
                 if release == 'before_release':
                     state['after_release'] = None
+            if 'available' in mem:
+                self.min_available = min(mem['available'], self.min_available or mem['available'])
+                a['metrics']['host_min_available_bytes'] = self.min_available
             if 'current' in mem:
                 state['observed'] = max(state.get('observed', 0), mem['current'])
                 a['peaks'][old] = max(a['peaks'].get(old, 0), mem['current'])
@@ -227,6 +313,11 @@ def finish(database):
         with suppress(Exception), closing(sqlite3.connect(database, timeout=1)) as db:
             status = db.execute('SELECT status FROM subtitle_jobs WHERE id=?', (meter.data['job_id'],)).fetchone()[0]
             meter.a['outcome'] = status if status in TERMINAL else 'interrupted'
+        total = meter.a['phases'].get('load',0) + sum(meter.a['metrics'].get(k, 0) for k in
+                ('svc_qwen_load_ms', 'svc_parakeet_load_ms', 'load_ms'))
+        if (meter.serial and not meter.unknown_load and total <= milliseconds(meter.start)
+                and not meter.a['metrics'].get('metrics_dropped')):
+            meter.a['metrics']['load_serial'] = 1
         meter.tick(save=True)
     reconcile(meter.path.parent.parent, database)
 
@@ -234,6 +325,47 @@ def finish(database):
 def add(key, value=1):
     if _active:
         _active.add(key, value)
+
+
+@safe
+def highest(key, value):
+    _extreme(key, value, max)
+
+
+@safe
+def lowest(key, value):
+    _extreme(key, value, min)
+
+
+def _extreme(key, value, pick):
+    meter = _active
+    if not meter or type(value) is not int or value < 0 or not key.endswith('_bytes'):
+        return
+    with meter.lock:
+        metrics = meter.a['metrics']
+        if key not in metrics and len(metrics) >= 400:
+            metrics['metrics_dropped'] = metrics.get('metrics_dropped', 0) + 1
+            meter.serial = False
+            return
+        metrics[key] = pick(metrics[key], value) if key in metrics else value
+
+
+@safe
+def evidence_problem(model, reason):
+    if _active:
+        code = re.sub('[^a-z0-9_]', '_', model.lower())[:48]
+        _active.event('evidence_' + reason, code)
+
+
+@safe
+def media(key, seconds):
+    meter = _active
+    if (meter and key in ('media_container_ms', 'media_track_ms') and type(seconds) in (int, float)
+            and 0 < seconds <= 7 * 86400):
+        with meter.lock:
+            metrics = meter.a['metrics']
+            if key not in metrics and len(metrics) < 485 - 2 * len(PHASE_CODES):
+                metrics[key] = round(seconds * 1000)
 
 
 @safe
@@ -245,6 +377,8 @@ def change(phase, release=None):
 @safe
 def cleanup(status):
     if _active:
+        if status == 'unknown':
+            _active.release_reason = 'end'
         _active.a['cleanup'] = status
 
 
@@ -263,15 +397,41 @@ def context(requested, effective):
 
 
 @safe
+def switching():
+    if _active and _active.release_reason == 'other':
+        _active.release_reason = 'switch'
+
+
+@safe
 def release(reason, *, llm=False):
     if _active:
+        if llm and reason == 'slow':
+            _active.release_reason = 'speed'
+        if not llm:
+            cause = {'close':'end','switch':'switch','qwen':'switch','model_reuse_paused':'pause',
+                     'model_reuse_error':'error','model_reuse_budget':'memory'}.get(reason, 'other')
+            _active.add(f'ml_{group(_active.last_reader)}_release_{cause}')
         _active.event('release_' + reason, 'ollama' if llm else getattr(_active, 'last_reader', ''))
 
 
 @safe
-def ollama(result):
+def ollama(result, model=None):
+    llm_observed(result)
     if _active and isinstance(result, dict):
         phase = _active.a['phase']
+        # A nonzero load_duration includes engine dispatch even on a warm
+        # request. Never count that as a confirmed model start.
+        family = 'gemma' if 'gemma' in str(model).lower() else 'other'
+        if result.get('done_reason') == 'unload':
+            add('ml_' + family + '_release_' + getattr(_active, 'release_reason', 'end'))
+            _active.release_reason = 'other'
+            return
+        if type(result.get('weights_loaded')) is bool:
+            add('ml_' + family + ('_starts' if result['weights_loaded'] else '_reused'))
+        if type(result.get('load_duration')) is int and result['load_duration'] >= 0:
+            add('ml_' + family + '_load_ms', result['load_duration'] // 1000000)
+        else:
+            _active.unknown_load = True
         for field, suffix in (('prompt_eval_duration', 'prompt_ms'), ('eval_duration', 'eval_ms'),
                               ('load_duration', 'load_ms'), ('prompt_eval_count', 'tokens')):
             if type(result.get(field)) is int and result[field] >= 0:
@@ -306,6 +466,7 @@ def window(region, track):
         add('windows')
         add('audio_ms', (b-a)//16)
         track_id = str(track)
+        _active.last_track = track_id
         if b > a and len(_active.windows) < 50000:
             delta = insert_span(_active.spans.setdefault(track_id, []), a, b)
             _active.unique_samples += delta
@@ -342,6 +503,9 @@ def request_time(started, ended):
     if meter and ended >= started:
         with meter.lock:
             a, b = int(started*1000), int(ended*1000)
+            if a < meter.last_http_end or threading.get_ident() != meter.owner:
+                meter.serial = False
+            meter.last_http_end = max(b, meter.last_http_end)
             meter.add('http_ms', (ended-started)*1000)
             if len(meter.http_intervals) < 50000:
                 meter.add('http_active_ms', insert_span(meter.http_intervals, a, b))
@@ -353,17 +517,23 @@ def request_time(started, ended):
 def service_result(data, client_start=None):
     # Never retain the raw reply, a service identifier, or arbitrary keys.
     meter = _active
+    service_observed(data, client_start)
+    if meter and client_start is not None and (not isinstance(data, dict) or data.get('schema') != 'subsynq.service_perf/1'):
+        meter.unknown_load = True
     if not meter or not isinstance(data, dict) or data.get('schema') != 'subsynq.service_perf/1':
         return
     if data.get('service') != 'qwen-asr' or data.get('device') not in ('cpu', 'cuda'):
         return
+    if client_start is not None:
+        service_coverage(data, client_start)
     if data.get('route') == '/specialist/parakeet-en-v2':
         prefix = 'svc_parakeet_'
-    elif data.get('route') in ('/identify', '/transcribe'):
+    elif data.get('route') in ('/identify', '/transcribe', '/languages', '/align'):
         prefix = 'svc_qwen_'
     else:
         return
     with meter.lock:
+        service_models(meter, data)
         meter.add(prefix + data['device'])
         if type(data.get('process_start')) is bool:
             meter.add(prefix + 'starts', int(data['process_start']))
@@ -391,8 +561,11 @@ def service_result(data, client_start=None):
 
 
 @contextmanager
-def service_window(model, region):
+def service_window(model, region, operation=None):
     # qwen() releases Whisper and prepares the runtime before the service
+    # timer. Only attribute the actual service interval to this window.
+
+    # the physical call inside it does, and an inner declaration refines it.
     meter = _active
     if not meter:
         yield
@@ -400,7 +573,8 @@ def service_window(model, region):
     previous = getattr(meter.local, 'service', None)
     meter.local.service = (model, region)
     try:
-        yield
+        with declare(operation, model, region):
+            yield
     finally:
         meter.local.service = previous
 
@@ -409,8 +583,447 @@ def service_window(model, region):
 def service_stage():
     pair = getattr(_active.local, 'service', None) if _active else None
     model, audio = pair or ('', None)
-    with stage('decode', model, kind='qwen', audio=audio):
+    with _frame('service'):
+        with stage('decode', model, kind='qwen', audio=audio):
+            yield
+
+
+
+#
+# One physical model request is one frame. A frame is opened by the
+# innermost place that knows a request is made: SequentialASRModels.qwen
+# (service_stage), qwen_request_json/call_ollama (service_call) or a local
+# decode (stage('decode')). A frame opened while another frame is active on
+# the same thread joins it, so a request is counted once however many
+# wrappers it passes. `operation()`/`service_window()` only describe the work;
+# a declaration inside an open frame refines that frame (innermost wins), and
+# two different inner declarations in one frame make it 'combined'.
+
+OPERATIONS_VERSION = 1
+OPERATIONS = ('asr', 'lid', 'align', 'review', 'unknown', 'combined')
+OP_TOTALS = ('calls', 'completed', 'failed', 'cancelled', 'ms', 'audio_ms')
+OP_FIELDS = OP_TOTALS + ('requests', 'unsent', 'unique_audio_ms', 'repeat_audio_ms', 'untracked_audio_ms',
+                         'cache', 'worker', 'service', 'cloud', 'service_ms', 'loads', 'load_ms', 'reuses',
+                         'load_unknown')
+# Fallback when nobody declared the operation. One request to /transcribe
+# reads and aligns inseparably; /identify returns language and text.
+ROUTE_OPERATIONS = (('/specialist/parakeet-en-v2', 'asr'), ('/transcribe', 'combined'),
+                    ('/identify', 'combined'), ('/languages', 'lid'), ('/align', 'unknown'))
+# Requests that run no model operation. Never counted, never inherit one.
+HOUSEKEEPING = ('/unload', '/health', '/ready', '/status', '/load', '/release')
+CANCELLED = frozenset(('JobCancelled', 'ModelPaused', 'KeyboardInterrupt', 'SystemExit', 'GeneratorExit'))
+# Ordered: specific names first (e.g. the Tamil CTC aligner before any 'aligner').
+OP_MODELS = (('ctc-tamil', 'ctc_tamil'), ('vakyansh', 'ctc_tamil'), ('ctc-spanish-mx', 'ctc_spanish_mx'),
+             ('qwen3-tamil', 'qwen_tamil'), ('forcedaligner', 'qwen3_aligner'), ('qwen3-aligner', 'qwen3_aligner'),
+             ('voxlingua', 'voxlingua'), ('gemma', 'gemma'), ('sensevoice', 'sensevoice_chinese'),
+             ('combined', 'combined'))
+
+
+def op_total(key):
+    parts = key.split('_', 2)
+    return key == 'op_split' or (len(parts) == 3 and parts[0] == 'op' and parts[1] in OPERATIONS
+                                 and parts[2] in OP_TOTALS)
+
+
+def op_field(key):
+    parts = key.split('_', 2)
+    return len(parts) == 3 and parts[0] == 'op' and parts[1] in OPERATIONS and parts[2] in OP_FIELDS
+
+
+def _route_operation(route):
+    route = str(route or '').split('?')[0].rstrip('/')
+    if route.endswith(HOUSEKEEPING):
+        return False
+    for suffix, op in ROUTE_OPERATIONS:
+        if route.endswith(suffix):
+            return op
+    return None
+
+
+def _op_model(model):
+    name = str(model or '').lower()
+    for part, code in OP_MODELS:
+        if part in name:
+            return code
+    with suppress(Exception):
+        code = label(model)
+        if code and re.fullmatch('[a-z0-9_]{1,24}', code):
+            return code
+    return 'other' if name else ''
+
+
+def _intervals(audio):
+    items = audio if isinstance(audio, (list, tuple)) else [audio] if audio is not None else []
+    result = []
+    for item in items[:4096]:
+        with suppress(Exception):
+            a, b = round(float(item['start']) * 16000), round(float(item['end']) * 16000)
+            if 0 <= a < b <= 7 * 86400 * 16000:
+                result.append((a, b))
+    return result
+
+
+def _stack(meter):
+    local = getattr(meter, 'local', None)
+    if local is None:
+        return None
+    if not hasattr(local, 'ops'):
+        local.ops = []
+    return local.ops
+
+
+@contextmanager
+def declare(operation=None, model=None, audio=None, *, track=None):
+    meter = _active
+    stack = None
+    with suppress(Exception):
+        stack = _stack(meter) if meter else None
+    if stack is None:
         yield
+        return
+    pushed = False
+    with suppress(Exception):
+        top = stack[-1] if stack else {}
+        entry = dict(top)
+        if operation is not None:
+            entry['op'] = operation if operation in OPERATIONS else 'unknown'
+        if model is not None:
+            entry['model'] = model
+        if audio is not None:
+            entry['audio'] = audio
+        if track is not None:
+            entry['track'] = str(track)
+        stack.append(entry)
+        pushed = True
+        frame = getattr(meter.local, 'frame', None)
+        if frame is not None:
+            _refine(frame, operation, model, audio, track)
+    try:
+        yield
+    finally:
+        if pushed:
+            with suppress(Exception):
+                stack.pop()
+
+
+# Public name used by call sites; `declare` stays for service_window.
+operation = declare
+
+
+def _refine(frame, op, model, audio, track):
+    if op is not None:
+        op = op if op in OPERATIONS else 'unknown'
+        if frame['refined_op'] is None:
+            frame['refined_op'] = op
+        elif frame['refined_op'] != op:
+            frame['refined_op'] = 'combined'
+    if model is not None:
+        if frame['refined_model'] is None:
+            frame['refined_model'] = model
+        elif _op_model(frame['refined_model']) != _op_model(model):
+            frame['refined_model'] = 'combined'
+    if audio is not None:
+        if frame['refined_audio'] is None:
+            frame['refined_audio'] = []
+        frame['refined_audio'].extend(_intervals(audio))
+    if track is not None:
+        frame['track'] = str(track)
+
+
+@contextmanager
+def _frame(location, route=None, *, default=None, model=None, audio=None, phase=None, http=True):
+    meter = _active
+    local = getattr(meter, 'local', None) if meter else None
+    if local is None:
+        yield
+        return
+    current = getattr(local, 'frame', None)
+    if current is not None:
+        # Joined: the outer frame is the physical request.
+        with suppress(Exception):
+            if route and not current['route']:
+                current['route'] = route
+            if model and not current['model']:
+                current['model'] = model
+        yield
+        return
+    frame = None
+    with suppress(Exception):
+        stack = _stack(meter)
+        top = stack[-1] if stack else {}
+        frame = dict(location=location, route=route, direct=route is not None, default=default, op=top.get('op'), http=http,
+                     # The opener's own model/audio is innermost and wins over a declaration.
+                     model=model if model else top.get('model'),
+                     audio=_intervals(audio if audio is not None else top.get('audio')),
+                     track=top.get('track'), phase=phase or meter.a['phase'],
+                     refined_op=None, refined_model=None, refined_audio=None, requests=None,
+                     observed=False, service_ms=0, loads=0, load_ms=0, reuses=0, unknown=False,
+                     started=time.monotonic_ns())
+        local.frame = frame
+    error = None
+    try:
+        yield
+    except BaseException as caught:
+        error = caught
+        raise
+    finally:
+        if frame is not None:
+            with suppress(Exception):
+                local.frame = None
+            with suppress(Exception):
+                _record(meter, frame, error)
+
+
+@contextmanager
+def service_call(route=None, *, model=None, operation=None, remote=None):
+    meter = _active
+    if remote is None:
+        remote = False
+        with suppress(Exception):
+            remote = bool(meter) and str(meter.a.get('device', '')).startswith('cloud')
+    location = 'cloud' if remote else 'service'
+    with declare(operation) if operation is not None else _nothing():
+        with _frame(location, route, model=model):
+            yield
+
+
+@contextmanager
+def _nothing():
+    yield
+
+
+@safe
+def service_attempt():
+    meter = _active
+    frame = getattr(getattr(meter, 'local', None), 'frame', None) if meter else None
+    if meter:
+        # From now on a service frame without an attempt really sent nothing.
+        meter.attempt_hook = True
+    if frame is not None:
+        frame['requests'] = (frame['requests'] or 0) + 1
+
+
+@safe
+def cache_hit(op=None):
+    meter = _active
+    if not meter:
+        return
+    meter.add('cache_hits')
+    if op is None:
+        stack = _stack(meter) or []
+        op = stack[-1].get('op') if stack else None
+    if op is not None:
+        meter.add(f"op_{op if op in OPERATIONS else 'unknown'}_cache")
+
+
+def _record(meter, frame, error):
+    op = frame['refined_op'] or frame['op']
+    route_op = _route_operation(frame['route'])
+    if route_op is False:
+        return                              # housekeeping, e.g. /unload
+    if op is None:
+        op = route_op or frame['default']
+    if op is None and frame['route'] != 'llm':
+        return
+    requests = frame['requests']
+    if requests is None:
+        # A local decode is one run. A service frame counts as one request
+        # until the worker reports attempts (service_attempt); after that an
+        # attempt-less frame stopped before anything was sent.
+        requests = 0 if frame['http'] and getattr(meter, 'attempt_hook', False) else 1
+    prefix = 'op_' + (op or 'text') + '_'
+    if requests == 0:
+        meter.add(prefix + 'unsent')
+        return
+    ms = milliseconds(frame['started'])
+    name = type(error).__name__ if error is not None else ''
+    outcome = 'completed' if error is None else 'cancelled' if name in CANCELLED else 'failed'
+    with meter.lock:
+        # A time line of physical requests, including direct witnesses. Do
+        # not add nested service timings or times measured on another host.
+        # service_stage and stage('decode') already publish their own event.
+        if frame['direct']:
+            meter.event('op_' + (op or 'text'), _op_model(frame['refined_model'] or frame['model']),
+                        ms, parent=frame['phase'])
+        if len(meter.operation_intervals) < 50000:
+            begin = (frame['started'] - meter.start) // 1000000
+            meter.add('work_active_ms', insert_span(meter.operation_intervals, begin, begin + ms))
+        else:
+            meter.add('work_partial')
+        if op is None:
+            return  # ordinary text generation has its own counters
+        meter.add(prefix + 'calls')
+        meter.add(prefix + outcome)
+        meter.add(prefix + 'ms', ms)
+        meter.add(prefix + frame['location'])
+        if frame['http']:
+            meter.add(prefix + 'requests', requests)
+            if frame['observed']:
+                # Only what the engine itself reported; zero values add no key.
+                for field in ('service_ms', 'loads', 'load_ms', 'reuses'):
+                    if frame[field] > 0:
+                        meter.add(prefix + field, frame[field])
+            if not frame['observed'] or frame['unknown']:
+                meter.add(prefix + 'load_unknown')
+        audio = frame['refined_audio'] if frame['refined_audio'] is not None else frame['audio']
+        track = frame['track'] if frame['track'] is not None else getattr(meter, 'last_track', '')
+        spans = meter.op_spans.setdefault((str(track), op), [])
+        for a, b in audio:
+            meter.add(prefix + 'audio_ms', (b - a) // 16)
+            if sum(len(s) for s in meter.op_spans.values()) < 50000:
+                fresh = insert_span(spans, a, b)
+                meter.add(prefix + 'unique_audio_ms', fresh // 16)
+                if b - a - fresh > 0:
+                    meter.add(prefix + 'repeat_audio_ms', (b - a - fresh) // 16)
+            else:
+                meter.add(prefix + 'untracked_audio_ms', (b - a) // 16)
+        phase = frame['phase'] if frame['phase'] in PHASE_CODES else 'other'
+        meter.add(prefix + 'in_' + phase)
+        meter.add(prefix + 'in_' + phase + '_ms', ms)
+        code = _op_model(frame['refined_model'] or frame['model'])
+        if code:
+            meter.add(prefix + 'by_' + code)
+
+
+
+PHASE_CODES = frozenset(("setup", "audio", "language_map", "silero", "asr", "load", "decode", "gaps", "pauses",
+                         "timing", "source", "reread", "translate", "review", "repair", "export", "cleanup", "other"))
+
+
+def service_observed(data, client_start=None):
+    with suppress(Exception):
+        meter = _active
+        local = getattr(meter, 'local', None) if meter else None
+        if local is None:
+            return
+        frame = getattr(local, 'frame', None)
+        valid = (isinstance(data, dict) and data.get('schema') == 'subsynq.service_perf/1'
+                 and data.get('device') in ('cpu', 'cuda'))
+        if frame is None:
+            if client_start is None:
+                return
+            # Direct call outside any frame (worker not yet wrapping it): count
+            # the successful reply once, with the route's fallback operation.
+            route = data.get('route') if valid else None
+            with _frame('cloud' if str(meter.a.get('device', '')).startswith('cloud') else 'service',
+                        route if isinstance(route, str) else None, default='unknown'):
+                frame = local.frame
+                frame['started'] = client_start
+                frame['requests'] = 1           # this reply proves one physical request
+                _observe(frame, data if valid else None)
+            return
+        _observe(frame, data if valid else None)
+
+
+def _observe(frame, data):
+    if frame is None:
+        return
+    if data is None:
+        frame['unknown'] = True
+        return
+    frame['observed'] = True
+    value = (data.get('ms') or {}).get('service')
+    if type(value) in (int, float) and 0 <= value <= 86400000:
+        frame['service_ms'] += round(value)
+    if not frame['route'] and isinstance(data.get('route'), str):
+        frame['route'] = data['route']
+    items = data.get('models')
+    if isinstance(items, list) and items:
+        for item in items[:4]:
+            if not isinstance(item, dict):
+                continue
+            if item.get('event') == 'reuse':
+                frame['reuses'] += 1
+            elif item.get('event') == 'load' and item.get('outcome') != 'error':
+                frame['loads'] += 1
+                duration = item.get('load_ms')
+                if type(duration) in (int, float) and 0 <= duration <= 86400000:
+                    frame['load_ms'] += round(duration)
+                else:
+                    frame['unknown'] = True
+            else:
+                frame['unknown'] = True
+    else:
+        # Legacy protocol: a loaded flag names a start, not its duration.
+        loads = data.get('loads')
+        if isinstance(loads, dict) and any(type(v) is bool for v in loads.values()):
+            frame['loads'] += sum(v is True for v in loads.values())
+            frame['unknown'] = frame['unknown'] or any(v is True for v in loads.values())
+        else:
+            frame['unknown'] = True
+
+
+@safe
+def llm_observed(result):
+    frame = getattr(getattr(_active, 'local', None), 'frame', None) if _active else None
+    if frame is None or not isinstance(result, dict) or result.get('done_reason') == 'unload':
+        return
+    loaded = result.get('weights_loaded')
+    if type(loaded) is bool:
+        frame['observed'] = True
+        if loaded:
+            frame['loads'] += 1
+            duration = result.get('load_duration')
+            if type(duration) is int and duration >= 0:
+                frame['load_ms'] += duration // 1000000
+        else:
+            frame['reuses'] += 1
+    else:
+        frame['unknown'] = True
+
+
+@safe
+def safe_snapshot():
+    return load_policy.snapshot()
+
+
+def group(key):
+    if key == 'nb_whisper':
+        return 'nb'
+    return 'whisper' if key in ('large_v2','large_v3','swedish') else 'other'
+
+
+@safe
+def reused(model):
+    add('ml_' + group(label(model)) + '_reused')
+
+
+@safe
+def amd_load(result):
+    if not _active or _active.a['device'] != 'amd':
+        return
+    for name in ('whisper', 'qwen'):
+        pair = (result.get('weight_perf') or {}).get(name)
+        if (isinstance(pair, list) and len(pair) == 2 and type(pair[0]) is bool
+                and type(pair[1]) is int and 0 <= pair[1] <= 86400000):
+            add('ml_' + name + ('_starts' if pair[0] else '_reused'))
+            if pair[0]:
+                add('ml_' + name + '_load_ms', pair[1])
+            add('ml_' + name + '_release_end')
+        else:
+            add('remote_load_unknown')
+
+
+@safe
+def remote_load(result, reader):
+    meter = _active
+    if not meter or not isinstance(result, dict):
+        return
+    meter.serial = False
+    data = result.get('weight_perf')
+    if not isinstance(data, dict) or result.get('device') != 'cuda':
+        meter.add('remote_load_unknown')
+        return
+    started, elapsed = data.get('loaded'), data.get('load_ms')
+    family = group(label(reader))
+    if type(started) is not bool or type(elapsed) is not int or not 0 <= elapsed <= 86400000:
+        meter.add('remote_load_unknown')
+        return
+    if started:
+        meter.add('ml_' + family + '_starts')
+        meter.add('ml_' + family + '_load_ms', elapsed)
+    else:
+        meter.add('ml_' + family + '_reused')
 
 
 def label(model):
@@ -431,22 +1044,48 @@ def label(model):
 
 
 @contextmanager
-def stage(phase, model='', kind=None, *, audio=None):
+def stage(phase, model='', kind=None, *, audio=None, operation=None):
     meter = _active
     if not meter:
         yield
         return
     old = meter.a['phase']
     change(phase)
+    before = None
+    if phase == 'load':
+        before = safe_snapshot()
     started = time.monotonic_ns()
     completed = False
+    # A local (or remote Whisper) decode is itself one physical model run.
+    # Service decodes get their frame from service_stage instead.
+    physical = phase == 'decode' and kind != 'qwen'
     try:
-        yield
+        with (declare(operation) if operation is not None else _nothing()), \
+                (_frame('cloud' if str(getattr(meter, 'a', {}).get('device', '')).startswith('cloud') else 'worker',
+                        default='lid' if old == 'language_map' else 'asr', model=model, audio=audio, phase=old,
+                        http=False)
+                 if physical else _nothing()):
+            yield
         completed = True
     finally:
         with suppress(Exception):
             ms = milliseconds(started)
             key = label(model)
+            if phase == 'load':
+                family = group(key or 'large_v3')
+                if completed and kind == 'reloads' and ms == 0:
+                    meter.add('load_noop')
+                elif completed:
+                    meter.add(f'ml_{family}_starts')
+                    meter.add(f'ml_{family}_load_ms', ms)
+                else:
+                    meter.add(f'ml_{family}_rejected')
+                    meter.unknown_load = True
+                if before:
+                    for field, value in load_policy.delta(before, safe_snapshot() or {}).items():
+                        meter.add(f'ml_{family}_{field}', value)
+                if meter.owner != threading.get_ident():
+                    meter.serial = False
             if kind == 'loads' and key:
                 previous = getattr(meter, 'last_reader', None)
                 meter.add('whisper_switches', int(bool(previous and previous != key)))
@@ -457,6 +1096,9 @@ def stage(phase, model='', kind=None, *, audio=None):
                     add(key + '_' + kind)
             if key:
                 add(key + '_' + phase + '_ms', ms)
+                if phase == 'decode':
+                    # Every model call, finished or not; windows/audio_ms only count completed reads.
+                    add(key + '_decode_calls')
             if completed and audio is not None and key:
                 add(key + '_audio_ms', (audio['end']-audio['start'])*1000)
                 add(key + '_window_ms', ms)
@@ -487,3 +1129,191 @@ def milestone(key):
     if _active:
         with _active.lock:
             _active.a['metrics'].setdefault(key, milliseconds(_active.start))
+
+SERVICE_FAMILIES = {'parakeet_en_v2':'parakeet', 'qwen3_asr':'qwen',
+                    'qwen3_asr_finetune':'qwen', 'qwen3_aligner':'align'}
+
+
+def service_models(meter, data):
+    def release(family, reason):
+        cause = {'process_exit':'end', 'aligner_swap':'switch', 'align':'switch', 'model_switch':'switch',
+                 'other_reader':'switch', 'ctc':'switch', 'sensevoice':'switch', 'timeout':'error',
+                 'error':'error', 'unload':'end', 'idle':'end'}.get(reason, 'other')
+        meter.add(f'ml_{family}_release_{cause}')
+
+    def entries(field):
+        items = data.get(field)
+        if isinstance(items, list):
+            for item in items[:4]:
+                if isinstance(item, dict) and isinstance(item.get('model'), str):
+                    family = SERVICE_FAMILIES.get(item['model'])
+                    if family:
+                        yield family, item
+
+    for family, item in entries('released'):
+        if item.get('confirmed') is True:
+            release(family, item.get('reason') if isinstance(item.get('reason'), str) else None)
+        else:
+            meter.add('unconfirmed_releases')
+    models = list(entries('models'))
+    if not models:
+        # Legacy protocol: a loaded flag confirms a start, not a duration per weight.
+        loads = data.get('loads')
+        if isinstance(loads, dict):
+            for key, family in [('parakeet','parakeet'), ('asr','qwen'), ('aligner','align')]:
+                if loads.get(key) is True:
+                    meter.add(f'ml_{family}_starts')
+        else:
+            meter.unknown_load = True
+        return
+    for family, item in models:
+        if item.get('event') == 'reuse':
+            meter.add(f'ml_{family}_reused')
+            continue
+        if item.get('event') != 'load' or item.get('outcome') == 'error':
+            meter.unknown_load = True
+            continue
+        meter.add(f'ml_{family}_starts')
+        duration = item.get('load_ms')
+        if type(duration) in (int, float) and 0 <= duration <= 86400000:
+            meter.add(f'ml_{family}_load_ms', round(duration))
+        else:
+            meter.unknown_load = True
+        for source, keys in [('io', ('read_bytes', 'cpu_ms', 'major_faults')),
+                             ('memory', ('anon_bytes', 'file_bytes')),
+                             ('cuda', ('reserved_bytes','allocated_bytes'))]:
+            values = item.get(source)
+            if not isinstance(values, dict):
+                continue
+            for key in keys:
+                value = values.get(key)
+                if type(value) not in (int, float) or not 0 <= value < 2**60:
+                    continue
+                name = 'ml_' + family + '_' + ('majflt' if key == 'major_faults' else key)
+                if source != 'io':
+                    value = max(0, round(value)-meter.a['metrics'].get(name, 0))
+                meter.add(name, round(value))
+        if item.get('released') in ('process_exit', 'aligner_swap'):
+            release(family, item['released'])
+
+
+@safe
+def service_coverage(response, start):
+    if not _active:
+        return
+    if not isinstance(response, dict) or response.get('incomplete') or threading.get_ident() != _active.owner:
+        _active.unknown_load = True
+        return
+    times = response.get('ms')
+    ms = times.get('load') if isinstance(times, dict) else None
+    if not (type(ms) in (int, float) and 0 <= ms <= milliseconds(start)+1):
+        _active.unknown_load = True
+
+
+def comparison(fn):
+    @wraps(fn)
+    def measured(*args, **kwargs):
+        meter = _active
+        if not meter:
+            return fn(*args, **kwargs)
+        start = time.monotonic_ns()
+        try:
+            with text_role('comparison'):
+                return fn(*args, **kwargs)
+        finally:
+            with suppress(Exception):
+                meter.add('comparison_ms', milliseconds(start))
+    return measured
+
+
+@contextmanager
+def text_role(role):
+    meter = _active
+    if not meter:
+        yield
+        return
+    previous = getattr(meter.local, 'text_role', None)
+    meter.local.text_role = role
+    try:
+        yield
+    finally:
+        meter.local.text_role = previous
+
+
+def current_role():
+    meter = _active
+    return (getattr(meter.local, 'text_role', None) or meter.a['phase']) if meter else None
+
+
+@safe
+def text_request(job, event, request, result):
+    meter = _active
+    if not meter or event == 'model_start':
+        return
+    previous = getattr(job, 'prefix_owner', None)
+    job.prefix_owner = None
+    if event != 'model_complete' or request.get('keep_alive') == 0 or result.get('done_reason') != 'stop':
+        return
+    role = current_role()
+    if role not in ('translate', 'source', 'review', 'repair', 'comparison', 'language'):
+        role = 'other'
+    meter.add('text_' + role + '_calls')
+    for field, suffix in (('prompt_eval_count','input_tokens'), ('eval_count','output_tokens')):
+        value = result.get(field)
+        if type(value) is int and value >= 0:
+            meter.add('text_' + role + '_' + suffix, value)
+    for field in ('load', 'eval'):
+        duration = result.get(field + '_duration')
+        if type(duration) is int and duration >= 0:
+            meter.add('text_' + role + '_' + field + '_ms', duration // 1000000)
+    # A common byte prefix is only an opportunity. Keep no input in the report.
+    prefix = (request.get('system') or '', request.get('prompt') or '')
+    if all(isinstance(s, str) for s in prefix):
+        body = json.dumps(prefix,ensure_ascii=False).encode()[:32768]
+        scope = (job.job_id, job.attempt, job.device, role, request.get('model'),
+                 getattr(job, 'translation_scope', None), (request.get('options') or {}).get('num_ctx'))
+        previous_scope, before = getattr(job, 'text_prefix', (None, b''))
+        if scope == previous_scope:
+            shared = next((i for i,(a,b) in enumerate(zip(before,body)) if a!=b),min(len(before),len(body)))
+            meter.add('text_shared_bytes', shared)
+        job.text_prefix = scope, body
+    duration = result.get('prompt_eval_duration')
+    if type(duration) is int and duration >= 0:
+        meter.add('text_' + role + '_ms', duration // 1000000)
+    import inference_speed
+    pair = inference_speed.measured_prompt(result)
+    identity = result.get('model_digest'), result.get('engine_instance')
+    if (not pair or not all(isinstance(s, str) and 0 < len(s) <= 128 for s in identity)
+            or not getattr(job, 'context_profile_verified', False)):
+        meter.add('text_prefix_unknown')
+        return
+    owner = (identity, job.job_id, job.attempt, job.device, role, request.get('model'),
+             getattr(job, 'translation_scope', None),
+             (request.get('options') or {}).get('num_ctx'), (request.get('options') or {}).get('num_batch'))
+    meter.add('text_' + role + '_computed', pair[0])
+    job.prefix_owner = owner
+    if owner == previous and result.get('weights_loaded') is False:
+        cached = result['prompt_eval_count'] - pair[0]
+        if cached > 0:
+            meter.add('text_prefix_reused')
+            meter.add('text_cached_tokens', cached)
+
+
+@safe
+def targets(role, rows, language=''):
+    meter = _active
+    if not meter or role not in ('translate','source','review','repair'):
+        return
+    with meter.lock:
+        seen = meter.text_ids.setdefault((role,language),set())
+        for row in rows:
+            key = row.get('id')
+            if type(key) is not int:
+                continue
+            if key in seen:
+                meter.add('text_'+role+'_overlap')
+            elif len(seen) < 50000:
+                seen.add(key)
+                meter.add('text_'+role+'_targets')
+            else:
+                meter.add('work_partial')

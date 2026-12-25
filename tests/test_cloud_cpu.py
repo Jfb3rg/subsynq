@@ -21,6 +21,7 @@ from unittest.mock import patch
 sys.path.insert(0, '/ai')
 import cloud_cpu_service as gateway
 import cloud_gpu
+from cloud_runtime import without_trials
 import cloud_market
 import hardware
 import worker
@@ -161,8 +162,13 @@ class OnstartScriptTests(unittest.TestCase):
                                           'server.pem'})
             for name in ('cloud_cpu_service.py', 'qwen_asr_service.py'):
                 original = Path('/ai', name).read_text(encoding='utf-8')
-                # The server gets the same program, compacted: same code, no comments/docstrings.
-                self.assertEqual(files[name], cloud_gpu.compact_python(original, rename_locals=True))
+                if name == 'qwen_asr_service.py':
+                    from cloud_runtime import resident_service
+                    original = resident_service(original)
+                    self.assertNotIn('LazyAligner', files[name])
+                    self.assertIn('Sequential mode unavailable', files[name])
+                    self.assertIn('def answer_identity', files[name])
+                self.assertEqual(files[name], cloud_gpu.compact_python(without_trials(original), rename_locals=True))
                 self.assertLess(len(files[name]), len(original))
                 compile(files[name], name, 'exec')
             for pin_file in ('constraints-worker.txt', 'constraints-qwen.txt'):
@@ -216,7 +222,11 @@ class OnstartScriptTests(unittest.TestCase):
             Path(folder, 'b').write_text(encoded)
             subprocess.run([sys.executable, '-c', cloud_gpu.BUNDLE_UNPACK], cwd=folder, check=True)
             for name in ('cloud_cpu_service.py', 'qwen_asr_service.py'):
-                self.assertEqual(Path(folder, name).read_text(), cloud_gpu.compact_python(Path('/ai', name).read_text(), rename_locals=True))
+                from cloud_runtime import resident_service
+                original = Path('/ai', name).read_text()
+                if name == 'qwen_asr_service.py':
+                    original = resident_service(original)
+                self.assertEqual(Path(folder, name).read_text(), cloud_gpu.compact_python(without_trials(original), rename_locals=True))
         self.assertLess(script.index('BUNDLE_EOF'), script.index('exec bash bootstrap.sh'))
         self.assertIn(cloud_gpu.SILERO_SHA256, bootstrap_of(script))
         self.assertNotIn('onnxruntime-gpu', bootstrap_of(script))
@@ -233,7 +243,11 @@ class OnstartScriptTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(marker.read_text(), 'ready')
             for name in ('cloud_cpu_service.py', 'qwen_asr_service.py'):
-                self.assertEqual(Path(folder, name).read_text(), cloud_gpu.compact_python(Path('/ai', name).read_text(), rename_locals=True))
+                from cloud_runtime import resident_service
+                original = Path('/ai', name).read_text()
+                if name == 'qwen_asr_service.py':
+                    original = resident_service(original)
+                self.assertEqual(Path(folder, name).read_text(), cloud_gpu.compact_python(without_trials(original), rename_locals=True))
             self.assertFalse(Path(folder, 'b').exists())
 
     def test_a_script_over_the_limit_is_refused_before_anything_is_rented(self):
@@ -480,6 +494,8 @@ class GatewayTests(unittest.TestCase):
             item.start()
             self.addCleanup(item.stop)
         self.server = serve(gateway.Handler)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.backend.server_close)
         self.addCleanup(self.server.shutdown)
         self.addCleanup(self.backend.shutdown)
 
@@ -601,14 +617,31 @@ class GatewayTests(unittest.TestCase):
     def test_each_request_type_is_measured_as_its_own_phase(self):
         monitor = self.monitored([(3000, 24564, []), (9000, 24564, []), (5500, 24564, []),
                                   (6000, 24564, []), (9900, 24564, [])])
+        # The HTTP body can arrive before the handler exits the phase context.
+        # These requests must be sequential. Overlap is tested separately.
+        done = threading.Event()
+        finish = self.server.finish_request
+
+        def finish_request(*args):
+            finish(*args)
+            done.set()
+
+        self.enterContext(patch.object(self.server, 'finish_request', finish_request))
+
+        def request(*args):
+            done.clear()
+            status, _ = self.request(*args)
+            self.assertEqual(status, 200)
+            self.assertTrue(done.wait(5), 'gateway handler did not finish its measurement')
+
         with patch.object(gateway, 'activate_whisper', return_value=FakeWhisper()):
-            self.request('POST', f'/{TOKEN}/transcribe', b'RIFFwav',
-                         {'X-SubSynq-Whisper-Model': 'large-v2'})
-        self.request('POST', f'/{TOKEN}/qwen/transcribe', b'wav')
-        self.request('POST', f'/{TOKEN}/ollama/api/generate',
-                     json.dumps({'model': 'gemma4:12b', 'prompt': 'x'}).encode())
-        self.request('POST', f'/{TOKEN}/ollama/api/generate',
-                     json.dumps({'model': 'gemma4:12b', 'keep_alive': 0}).encode())
+            request('POST', f'/{TOKEN}/transcribe', b'RIFFwav',
+                    {'X-SubSynq-Whisper-Model': 'large-v2'})
+        request('POST', f'/{TOKEN}/qwen/transcribe', b'wav')
+        request('POST', f'/{TOKEN}/ollama/api/generate',
+                json.dumps({'model': 'gemma4:12b', 'prompt': 'x'}).encode())
+        request('POST', f'/{TOKEN}/ollama/api/generate',
+                json.dumps({'model': 'gemma4:12b', 'keep_alive': 0}).encode())
         phases = monitor.report()['phases']
         self.assertEqual(set(phases), {'whisper-large-v2', 'qwen-alignment', 'ollama-gemma4:12b'})
         self.assertEqual({name: entry['requests'] for name, entry in phases.items()},
@@ -1331,10 +1364,13 @@ class CloudPromptPrivacyTests(unittest.TestCase):
             self.assertNotIn('S01E01', request['prompt'])
             self.assertNotIn('Secret', request['system'])
 
-    def test_local_modes_still_send_the_real_media_name(self):
-        for device in ('cpu', 'amd-rx-9070-xt', None):
-            prompt = json.loads(self.prompt_for(device)['prompt'])
-            self.assertEqual(prompt['media_name'], 'Secret Family Show tyska S01E01.mkv', device)
+    def test_local_modes_also_omit_the_real_media_name(self):
+        for device in ('cpu', 'cuda', 'amd-rx-9070-xt', None):
+            request = self.prompt_for(device)
+            self.assertNotIn('Secret Family', str(request))
+            prompt = json.loads(request['prompt'])
+            self.assertEqual(prompt['media_name'], '', device)
+            self.assertEqual(prompt['filename_language_hint'], 'de', device)
 
     def test_a_cloud_run_without_a_hint_still_cannot_claim_a_language_mismatch(self):
         request = self.prompt_for('cloud-vast', name='Plain title.mkv')

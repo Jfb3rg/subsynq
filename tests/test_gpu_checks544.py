@@ -117,7 +117,11 @@ class Lab:
             answer = {'status': 'ready', 'model_loaded': False}
         elif path in ('/transcribe', '/identify'):
             _, words = self.inside(self.witness_words, request.data)
-            answer = {'status': 'ok', 'language': self.witness_language, 'text': ' '.join(t for t, _, _ in words),
+            answer = {'status': 'ok', 'model': 'qwen3-asr', 'device': self.qwen_device,
+                      'source_sha256': hashlib.sha256(request.data).hexdigest(), 'source_bytes': len(request.data),
+                      'role':'qwen-reading' if path == '/transcribe' else 'qwen-identify',
+                      'time_source':'qwen3-forced-aligner' if path == '/transcribe' else 'none',
+                      'generator_exhausted':True, 'transcribe_calls':1, 'language': self.witness_language, 'text': ' '.join(t for t, _, _ in words),
                       'items': [{'text': t, 'start': a, 'end': b} for t, a, b in words] if path == '/transcribe' else []}
             if self.stamp is not None:
                 answer['device'] = self.stamp
@@ -254,9 +258,9 @@ class WordCheckOnLocalGpu(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.folder = directory.name
 
-    def run_word(self, lab, mode='apply', gate_at_run=None):
-        rows = [dict(id=1, start=1., end=2., source='Blue whale.', source_language='no',
-                     source_reader='nb-norwegian',
+    def run_word(self, lab, mode='apply', gate_at_run=None, *, language='no', reader='nb-norwegian'):
+        rows = [dict(id=1, start=1., end=2., source='Blue whale.', source_language=language,
+                     source_reader=reader,
                      asr_words=[dict(text='Blue', start=1., end=1.5), dict(text='whale.', start=1.5, end=2.)])]
         job = dict(id=544, language_routing=dict(audio_sha256=lab.sha, strict_speech=[dict(start=4., end=5.)]))
         plan = dict(audio_sha256=lab.sha)
@@ -282,6 +286,15 @@ class WordCheckOnLocalGpu(unittest.TestCase):
         self.assertEqual(lab.paths('/identify'), ['/identify'])
         self.assertEqual(lab.paths('/unload'), ['/unload'])
         self.assertEqual(plan['word_summary']['model_reads'], 2)
+        self.assertEqual(check['verified_support']['rejected'], {'support': 'same_family'})
+        with patch.object(c, 'MODE', 'apply'):
+            self.assertEqual(c.apply(job, rows, []), [])
+        self.assertEqual(rows[0]['source'], 'Blue whale.')
+        self.assertEqual(check['status'], 'report_only')
+
+    def test_three_distinct_verified_families_can_correct_on_local_cuda(self):
+        job, plan, rows = self.run_word(self.lab(), language='en', reader='parakeet-en-v2')
+        self.assertEqual(plan['word_checks'][0]['verified_support']['mode'], 'verified')
         with patch.object(c, 'MODE', 'apply'):
             self.assertEqual(c.apply(job, rows, []), [1])
         self.assertEqual(rows[0]['source'], 'Blue wall.')
