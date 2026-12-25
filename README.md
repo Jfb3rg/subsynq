@@ -242,11 +242,12 @@ minne på värden, så kontrollera ledigt RAM före körning.
 
 **Molnläget är fortfarande under utveckling.** Molnjobb kostar pengar (per timme
 och per hämtad GB) och skickar ljud och dialogtext till den hyrda servern. Läs
-[CLOUD-GPU.md](CLOUD-GPU.md) före användning. Varje molnjobb hyr annars en egen
-server och laddar ner modellerna (10–20 minuter); med **Starta molnsession** på
-Översikt, Kö eller Inställningar › Moln-GPU görs det en gång, och jobben använder samma server tills du
-trycker **Stoppa molnsession**. Sessionen stängs automatiskt efter en timme utan
-jobb och när workern startas om; kortet visar kostnaden hittills.
+[CLOUD-GPU.md](CLOUD-GPU.md) före användning.
+
+Välj **Starta molnsession** och godkänn villkoren för hyran. Jobb med
+moln-GPU som uttryckligt krav väntar tills sessionen är redo. Flera jobb kan
+dela server. Välj **Stoppa molnsession** när du är klar. Ett pågående jobb
+får avslutas först. Kontrollera hos leverantören att hyran verkligen upphört.
 
 ## Lagring
 

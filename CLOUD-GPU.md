@@ -21,18 +21,18 @@ inte med en Git-klon eller Docker-image.
 
 ## Jobb och molnsession
 
-Välj **Moln-GPU** som hårdvara och starta jobbet i gränssnittet. Uppstarten
-installerar paket och hämtar modeller om de saknas. Det kan ta en betydande
-del av körtiden och ingår i den debiterade hyran.
+Välj **Starta molnsession** och granska kostnadsplanen. Bekräfta villkoren
+för just den hyran. Ett jobb eller ett nytt försök startar aldrig en ny hyra
+på egen hand. Ett jobb som kräver moln-GPU väntar i kön tills sessionen är
+redo. Installation och modellhämtning på den hyrda servern ingår i hyrtiden.
 
-För flera jobb finns **Starta molnsession** på Översikt, Kö och
-Inställningar → Moln-GPU. Jobben återanvänder samma server och modeller.
-**Stoppa molnsession** avslutar sessionen. Den avslutas också efter en
-timme utan jobb eller när workern startas om.
+Flera jobb kan använda samma server och modeller. Välj **Stoppa molnsession**
+när du är klar. Ett pågående jobb får avslutas först. Efter en timme utan
+jobb begär programmet också att servern ska stängas.
 
-Följ status och fel i kön. Efter avbrott, nätverksfel eller serverfel ska
-du också kontrollera leverantörens kontrollpanel: en lokalt stoppad
-container är inte bevis på avslutad hyra.
+Om status är **Ej bekräftad** eller **Okänd** kan debiteringen fortsätta.
+Kontrollera servern i leverantörens kontrollpanel och använd **Kontrollera
+igen** i SubSynq. En ny hyra kan vara spärrad tills den gamla är utredd.
 
 ## Kostnad
 
@@ -59,14 +59,10 @@ Valt moln-GPU-läge gäller även KB-Whisper för svenska, NB-Whisper för norsk
 - Se [README](README.md#modeller-och-körsätt) för produktionsmodeller.
   Större molnmodeller kan väljas separat; automatvalet beror på GPU-minnet.
   Modellernas egna licenser gäller även på hyrda servrar.
-  Den extra översättningsmodellen (TranslateGemma) hämtas av servern i bakgrunden efter de obligatoriska modellerna och kan aldrig hindra att servern blir klar; är den inte hämtad ännu hoppas steget över.
-- Vanlig installation kräver ingen egen förberedd molnimage. Lämna
-  inställningen SUBSYNQ_CLOUD_IMAGE tom om du inte byggt och verifierat en.
-- Om du använder en egen förberedd avbild, bygg om båda CUDA-baserna och
-  molnavbilden från 0.8.555 innan du använder den med denna version.
-  Startkontrollen kräver PyAV 18.1.1 i båda Python-miljöerna.
-  Byggkontrollen verifierar också att Qwens YAML-läsare använder CParser.
-  En äldre avbild med fel beroenden kan därför nekas vid kontrollen.
+- Lämna `SUBSYNQ_CLOUD_IMAGE` tom. I 0.8.581 spärras starten av en ny
+  molnsession om en egen avbild har valts. Ta bort valet och återskapa
+  worker-containern när alla jobb och hyror har avslutats. Kontrollera sedan
+  kostnadsplanen på nytt.
 - Kontrollera hårdvaruval, API-nyckel, saldo, tillgängliga erbjudanden,
   nätverk och det konkreta felmeddelandet innan ett nytt försök.
 - Vid minnesbrist: kontrollera vilka modeller och steg som faktiskt var
