@@ -269,6 +269,87 @@ def decide_evidence(unit, readings, witness=None, qwenless=frozenset()):
     return result
 
 
+# Only after primary timing and all retries. Borrow the short specialist retry
+# window, but never borrow the language or emit either witness's words.
+MIN_MAP_SUPPORT = .75  # A potential specialist retry must never be treated as a weak gap, even if it failed.
+MAX_DIALOGUE_GAP = 4.
+MAX_DIALOGUE_GAPS_TOTAL = 15.
+
+
+def _weak_dialogue_gap(unit, completed):
+    from language_map import number
+    from language_regions import needs_dialogue_evidence
+
+    def weak(value, threshold=MIN_LANGUAGE_PROBABILITY):
+        p = number(value)
+        return p is not None and 0 <= p < threshold
+
+    if (unit.get('basis') != 'unconfirmed_dialogue_words' or unit.get('language')
+            or unit.get('confirmed_source_words') is not False or not needs_dialogue_evidence(unit)
+            or not {'qwen3-asr', 'whisper-large-v2'} <= completed):
+        return False
+    previous = unit.get('previous_evidence') or {}
+    if previous.get('status') != 'unresolved':
+        return False
+    for attempt, keys in ((previous, ('qwen', 'whisper')), (unit, ('qwen', 'whisper', 'third'))):
+        digest = (attempt.get('whisper') or {}).get('source_sha256')
+        for key in keys:
+            answer = attempt.get(key) or {}
+            verdict = answer.get('validation') or {}
+            if (not digest or answer.get('source_sha256') != digest or answer.get('error')
+                    or verdict.get('status') != 'valid' or verdict.get('reasons')):
+                return False
+        if not weak(attempt['whisper'].get('probability')):
+            return False
+    native = unit.get('native_observations') or []
+    if (not weak(unit['third'].get('probability')) or not native
+            or not all(weak(o.get('language_probability'), MIN_MAP_SUPPORT) for o in native)):
+        return False
+    evidence = unit.get('word_evidence') or {}
+    witness = evidence.get('witness') or {}
+    absence = number(witness.get('v2_no_speech_prob'))
+    return (evidence.get('rule') == RULE and evidence.get('readings') == {} and not evidence.get('split_attempt')
+            and not witness.get('error') and all(isinstance(witness.get(k), str) for k in ('qwen', 'v2'))
+            and absence is not None and 0 <= absence <= 1 and weak(witness.get('v2_language_probability'))
+            and speech_heard(witness) and not heard(witness))
+
+
+def withhold_dialogue_gaps(units, total, checks, primary_readings):
+    """Report brief disagreements after a successful primary pass. Never convert a technical failure to a gap."""
+    from language_regions import GENERALIST_MAXIMUM_SHARE
+    from speech_intervals import union
+
+    pending = [u for u in units if u['status'] == 'unresolved']
+    if (not pending or not any(r.get('status') == 'timed' and r.get('rows') and r.get('language')
+                               and not r.get('alternative_only') for r in primary_readings)
+            or 'skipped' in checks or checks.get('failed') != 0 or checks.get('skipped_checks') != 0
+            or not checks.get('requested') or checks.get('completed') != checks['requested']):
+        return units
+    receipts = checks.get('checks') or []
+    if len(receipts) != checks['completed']:
+        return units
+    completed = {}
+    for check in receipts:
+        if check.get('outcome') != 'completed' or check.get('reason') or check.get('stage') != 'word_evidence':
+            return units
+        completed.setdefault((check['start'], check['end']), set()).add(check['model'])
+    for unit in pending:
+        span = unit['start'], unit['end']
+        if not 0 <= span[0] < span[1] <= total or not _weak_dialogue_gap(unit, completed.get(span, set())):
+            return units
+    # Adjacent pieces cannot bypass the per-clip cap. Count existing gaps
+    # and generalist fallback against the same share, even on short tracks.
+    gaps = union((u['start'], u['end']) for u in pending)
+    seconds = sum(b-a for a, b in gaps)
+    uncertain = union((u['start'], u['end']) for u in units
+                      if u['status'] != 'candidate' and u.get('basis') != NO_SPEECH_BASIS)
+    if (any(b-a > MAX_DIALOGUE_GAP + 1e-8 for a, b in gaps) or seconds > MAX_DIALOGUE_GAPS_TOTAL + 1e-8
+            or sum(b-a for a, b in uncertain) > total * GENERALIST_MAXIMUM_SHARE + 1e-8):
+        return units
+    checks.update(withheld_dialogue_clips=len(pending), withheld_dialogue_seconds=round(seconds, 5))
+    return [{**unit, 'status': 'unconfirmed_gap'} if unit['status'] == 'unresolved' else unit for unit in units]
+
+
 def no_speech_clips(units):
     from language_regions import UNVERIFIED_DIALOGUE
     kinds = {NO_SPEECH_BASIS: 'no_speech', UNREADABLE_BASIS: 'unreadable', UNVERIFIED_DIALOGUE: 'unverified_dialogue'}

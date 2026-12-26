@@ -1,4 +1,48 @@
+import os
 from pathlib import Path
+
+
+def cpu_budget(ceiling, root=Path('/sys/fs/cgroup')):
+    """Keep smaller configured limits. Docker normally exposes its own cgroup at root."""
+    limits = [ceiling]
+    try:
+        limits.append(len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        limits.append(os.cpu_count() or ceiling)
+    try:
+        quota, period = (root / 'cpu.max').read_text().split()
+    except (OSError, ValueError):
+        for folder in ('cpu', 'cpu,cpuacct', ''):
+            try:
+                quota, period = [(root / folder / ('cpu.cfs_' + key + '_us')).read_text()
+                                 for key in ('quota', 'period')]
+                break
+            except OSError:
+                continue
+        else:
+            quota, period = 'max', '0'
+    try:
+        if int(quota) > 0 and int(period) > 0:
+            limits.append(int(quota) // int(period))
+    except ValueError:
+        pass  # unlimited or unavailable
+    return max(1, min(limits))
+
+
+def configure_cpu(torch):
+    """Set intra-op threads here and pass the same ceiling to exec'd readers."""
+    budget = cpu_budget(torch.get_num_threads())
+    for key in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+        try:
+            value = int(os.environ.get(key, '0'))
+            if value > 0:
+                budget = min(budget, value)
+        except ValueError:
+            pass
+    torch.set_num_threads(budget)
+    for key in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+        os.environ[key] = str(budget)
+    return torch.get_num_threads()
 
 EVENTS = ('high', 'max', 'oom', 'oom_kill')
 RECLAIM = 'reclaim'

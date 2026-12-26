@@ -189,43 +189,50 @@ def gather(worker, job, media, models, device, audio, entries, cache, clipper, p
                                    or not any(usable(reading.get('specialist')) for reading in entry['saved']['readings'].values()))
     # 2. Qwen3-ASR: told the language where a specialist read words; told nothing where a witness is wanted
     try:
-        for index, entry in enumerate(entries):
-            for language in entry['candidates']:
-                reading = entry['saved']['readings'][language]
-                if 'qwen' in reading or 'error' in reading or not usable(reading.get('specialist')):
-                    continue
-                worker.check_cancelled(job['id'])
-                progress(f'Qwen3-ASR · {index + 1} av {len(entries)}')
-                if not permitted(entry, reading, 'qwen3-asr'):
-                    continue
-                try:
-                    reading['qwen'] = witness_text(gpu_witness(worker, models, device, worker.qwen_identify, entry['clip'], qwen_hint(worker, language)))
-                    record(entry, 'qwen3-asr', 'completed')
-                except worker.JobCancelled:
-                    raise
-                except Exception as error:
-                    failed(entry, reading, 'qwen3-asr', error)
-                remember()
-            if entry['witness_wanted'] and (entry['saved']['witness'] is None or 'qwen' not in entry['saved']['witness']):
-                worker.check_cancelled(job['id'])
-                witness = entry['saved']['witness'] or {}
-                entry['saved']['witness'] = witness
-                if not permitted(entry, witness, 'qwen3-asr'):
-                    continue
-                try:
-                    answer = gpu_witness(worker, models, device, worker.qwen_identify, entry['clip'], None)
-                    witness['qwen'] = witness_text(answer)
-                    if answer.get('language'):
-                        witness['qwen_language'] = answer['language']
-                    record(entry, 'qwen3-asr', 'completed')
-                except worker.JobCancelled:
-                    raise
-                except Exception as error:
-                    failed(entry, witness, 'qwen3-asr', error)
-                remember()
+        import pair_client
+        with pair_client.series(worker, job, device, 'identify'):
+            for index, entry in enumerate(entries):
+                for language in entry['candidates']:
+                    reading = entry['saved']['readings'][language]
+                    if 'qwen' in reading or 'error' in reading or not usable(reading.get('specialist')):
+                        continue
+                    worker.check_cancelled(job['id'])
+                    progress(f'Qwen3-ASR · {index + 1} av {len(entries)}')
+                    if not permitted(entry, reading, 'qwen3-asr'):
+                        continue
+                    try:
+                        reading['qwen'] = witness_text(gpu_witness(worker, models, device, worker.qwen_identify, entry['clip'], qwen_hint(worker, language)))
+                        record(entry, 'qwen3-asr', 'completed')
+                    except worker.JobCancelled:
+                        raise
+                    except Exception as error:
+                        failed(entry, reading, 'qwen3-asr', error)
+                    remember()
+                if entry['witness_wanted'] and (entry['saved']['witness'] is None or 'qwen' not in entry['saved']['witness']):
+                    worker.check_cancelled(job['id'])
+                    witness = entry['saved']['witness'] or {}
+                    entry['saved']['witness'] = witness
+                    if not permitted(entry, witness, 'qwen3-asr'):
+                        continue
+                    try:
+                        answer = gpu_witness(worker, models, device, worker.qwen_identify, entry['clip'], None)
+                        witness['qwen'] = witness_text(answer)
+                        if answer.get('language'):
+                            witness['qwen_language'] = answer['language']
+                        record(entry, 'qwen3-asr', 'completed')
+                    except worker.JobCancelled:
+                        raise
+                    except Exception as error:
+                        failed(entry, witness, 'qwen3-asr', error)
+                    remember()
+    except worker.JobCancelled:
+        try:
+            remember(force=True)
+        except Exception:
+            print('Kunde inte spara delresultat vid avbrott.', flush=True)
+        raise
     finally:
-        models.release_qwen()
-        worker.release_cloud_gpu_memory()
+        pair_client.release_after_series(models, worker.release_cloud_gpu_memory)
     # 3. Whisper large-v2: told the language only where the specialist and Qwen already agree (nothing else can become evidence); told nothing for a witness
     model = None
     try:

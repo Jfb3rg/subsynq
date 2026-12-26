@@ -142,7 +142,11 @@ def infer(body,operation,device):
     import torch
     audio,samples,text = decode(body,operation)
     key,language = OPERATIONS[operation]
-    torch.set_num_threads(6)
+    if device == 'cpu':
+        from memory_pressure import cpu_budget
+        torch.set_num_threads(cpu_budget(min(6, torch.get_num_threads())))
+    else:
+        torch.set_num_threads(6)
     model,vocab,stride,spec = load_model(key,device)
     if operation=='/ctc/align-tamil':targets,words = text_tokens(text,vocab)
     data = torch.frombuffer(bytearray(samples),dtype=torch.int16).to(device=device,dtype=torch.float32)/32768

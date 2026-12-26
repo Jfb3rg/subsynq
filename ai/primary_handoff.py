@@ -5,7 +5,7 @@ import time
 import cpu_performance as performance
 import language_unit_cache
 import load_policy
-from memory_pressure import pressure, pressure_change
+from memory_pressure import cpu_budget, pressure, pressure_change
 
 
 def enabled():
@@ -31,7 +31,7 @@ def claim(model, settings, job_id, attempt, device, duration):
     if device not in ('cpu','nvidia-cuda') or not job_id or not attempt:
         return False
     expected = (('large-v3',), dict(device='cpu' if device=='cpu' else 'cuda',
-                compute_type='int8' if device=='cpu' else 'float16', cpu_threads=6,
+                compute_type='int8' if device=='cpu' else 'float16', cpu_threads=cpu_budget(6) if device == 'cpu' else 6,
                 download_root='/models', local_files_only=True))
     revision = language_unit_cache.primary_revision()
     if (not revision or proof[:5] != (job_id,attempt,device,revision,id(model.model))

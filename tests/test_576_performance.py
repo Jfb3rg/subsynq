@@ -12,7 +12,7 @@ import specialist_translation as st
 import worker as w
 
 GiB = 1024**3
-SETTINGS = dict(device='cpu', compute_type='int8', cpu_threads=6, download_root='/models', local_files_only=True)
+SETTINGS = dict(device='cpu', compute_type='int8', cpu_threads=hand.cpu_budget(6), download_root='/models', local_files_only=True)
 
 
 class ReportVersion(unittest.TestCase):

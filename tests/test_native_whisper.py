@@ -8,12 +8,13 @@ import worker
 
 
 class NativeWhisperTests(unittest.TestCase):
+    @patch.object(native_whisper, 'cpu_budget', lambda ceiling: min(2, ceiling))
     def test_cpu_never_probes_cuda(self):
         with patch.object(native_whisper, 'cuda_health') as health, patch.object(native_whisper, 'WhisperModel') as model:
             native_whisper.load_model('large-v3', 'cpu')
             health.assert_not_called()
             model.assert_called_once_with('large-v3', device='cpu', compute_type='int8',
-                                          cpu_threads=6, download_root='/models', local_files_only=True)
+                                          cpu_threads=2, download_root='/models', local_files_only=True)
 
     def test_cuda_uses_same_cache(self):
         with patch.object(native_whisper, 'cuda_health', return_value={'status': 'ready'}), patch.object(native_whisper, 'WhisperModel') as model:

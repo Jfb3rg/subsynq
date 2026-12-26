@@ -53,7 +53,7 @@ import subtitle_cleanup
 from file_generation import same_generation
 from subtitle_paths import existing_targets, is_target, subtitle_candidates, isolated as isolated_outputs  # noqa: F401
 
-VERSION = "0.8.581"
+VERSION = "0.8.583"
 CLEANUP_ROOTS = (Path("/movies"), Path("/tv"), Path("/extra"))
 # Vast.ai and Runpod.io can both rent a server running the whole AI chain
 # (ai/worker.py rent_cloud_chain() via cloud_gpu.py's provider facade). A saved
@@ -666,7 +666,7 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
         )
     visible_delete = ''
     if item.get('ai_sv_exists') and token and not_active:
-        # Visible on the row itself (the user, 2026-11-02: easier to remove a single subtitle); it is removed at once, not queued.
+        # Remove the selected subtitle immediately from the file row.
         visible_delete = (
             "<form action='/jobs/delete' method='post' class='delete-job-form preserve-seasons' "
             f"onsubmit=\"return confirm('{escape(t('confirm_delete', lang), quote=True)}')\">"
@@ -3116,7 +3116,7 @@ class Handler(BaseHTTPRequestHandler):
         except (KeyError, TypeError, ValueError) as error:
             self.respond(400, 'text/plain', str(error))
             return
-        # The new file shows in the library at once, also when no job may start by itself (the user, 2026-11-04).
+        # Show the file immediately even when automatic jobs are disabled.
         try:
             added = add_media_to_library(media)
         except (OSError, sqlite3.Error, ValueError):

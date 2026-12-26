@@ -1,7 +1,6 @@
 """OpenSubtitles.com as an emergency fallback: a Swedish subtitle for EXACTLY this file, only when the user switched it on.
 
-The user (2026-11-02): "som en absolut nödlösning" – SubSynq's own AI subtitle comes first; the other subtitle containers fetch wrong subtitles
-because they search by title. Here a subtitle is taken only when it is tied to this very file:
+Prefer the generated subtitle. Accept a fallback only after matching it to the video.
 
 1. the file's OpenSubtitles hash (size + first and last 64 KiB; OpenSubtitles reports `moviehash_match` for an upload made from the same
    release), or

@@ -200,7 +200,11 @@ class CloudTransportTests(unittest.TestCase):
         with patch('faster_whisper.audio.decode_audio', return_value=[0.]), \
                 patch.object(cloud_runtime, 'request', wraps=cloud_runtime.request) as transport:
             answer = cloud_runtime.identify_language_batch(self.base, [first, second])
-        self.assertEqual(answer, [{'language': 'fr', 'probability': .96}, {'language': 'en', 'probability': .94}])
+        for label, clip, code, probability in zip(answer, (first, second), ('fr', 'en'), (.96, .94), strict=True):
+            self.assertEqual(label, dict(language=code, probability=probability,
+                                         source_sha256=hashlib.sha256(clip.read_bytes()).hexdigest(),
+                                         validation=dict(schema='model-response-v1', status='valid', reasons=[],
+                                                         model='large-v3', role='language-label', device='cuda')))
         transport.assert_called_once()
         self.assertEqual(transport.call_args.args[1], '/full/languages')
         self.assertEqual(self.model.detect_language.call_count, 2)

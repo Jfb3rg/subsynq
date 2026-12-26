@@ -1,6 +1,7 @@
 """Local CTranslate2 Whisper: one cache, CPU or NVIDIA, no HTTP service."""
 import ctranslate2
 from faster_whisper import WhisperModel
+from memory_pressure import cpu_budget
 
 DEVICE_ID = 'nvidia-cuda'
 
@@ -25,4 +26,4 @@ def load_model(name, device='cpu'):
         raise RuntimeError('NVIDIA CUDA är inte redo; ingen tyst CPU-reserv startas.')
     return WhisperModel(name, device=device,
                         compute_type='int8' if device == 'cpu' else 'float16',
-                        cpu_threads=6, download_root='/models', local_files_only=True)
+                        cpu_threads=cpu_budget(6) if device == 'cpu' else 6, download_root='/models', local_files_only=True)

@@ -50,6 +50,52 @@ def fits(before, current, extra, cuda=None):
     return True
 
 
+class ExpiredSeries(RuntimeError):
+    """No continuation was consumed. The caller may use an ordinary request."""
+
+
+def series_operations():
+    if not enabled('identify'):
+        return []
+    # The cloud service already retains /identify weights. Language requests
+    # run in isolated children even when SEQUENTIAL is off.
+    return ['languages', 'identify'] if os.getenv('SUBSYNQ_QWEN_SEQUENTIAL', '1') == '1' else ['languages']
+
+
+def audio_sizes(op, body):
+    """Bound a series by both total samples and the longest serial read."""
+    import base64
+    import io
+    import wave
+    if op == 'languages':
+        request = json.loads(body)
+        clips = request.get('clips')
+        if set(request) != {'clips'} or not isinstance(clips, list) or not 1 <= len(clips) <= 8:
+            raise ValueError('Ogiltig språkgrupp.')
+        buffers = [base64.b64decode(clip['audio'], validate=True) for clip in clips]
+    else:
+        buffers = [body]
+    sizes = []
+    for raw in buffers:
+        with wave.open(io.BytesIO(raw)) as wav:
+            n = wav.getnframes()
+            if ((wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000)
+                    or n <= 0 or len(wav.readframes(n)) != n*2):
+                raise ValueError('Ogiltigt ljud i modellserien.')
+            sizes.append(n)
+    return sum(sizes), max(sizes)
+
+
+def begin_read():
+    """Only in a dedicated series child. Keep the startup high-water mark
+    separately. Linux 5 resets only this process's RSS peak, never the cgroup."""
+    try:
+        Path('/proc/self/clear_refs').write_text('5\n')
+        return True
+    except OSError:
+        return False
+
+
 def selector(body):
     def unique(fields):
         obj = dict(fields)
@@ -74,7 +120,8 @@ def evidence(active, device, precision):
 
 
 class Reader:
-    def __init__(self, op, device, dtype, name, service=None):
+    def __init__(self, op, device, dtype, name, service=None, *, series=False):
+        self.series = series
         self.op, self.device, self.dtype, self.name = op, device, dtype, name
         self.service, self.active, self.revision = service, None, None
 
@@ -102,8 +149,22 @@ class Reader:
                            Qwen3ASRModel.from_pretrained(self.name, max_inference_batch_size=1, max_new_tokens=256, **opts))
         loaded = time.monotonic()
         self.revision = evidence(self.active,self.device,self.dtype)
-        resident = parakeet_process.memory_status().get('rss_bytes')
-        if self.op == 'align':
+        memory = parakeet_process.memory_status()
+        resident = memory.get('rss_bytes')
+        if not again:
+            self.start_peak = memory.get('peak_rss_bytes')
+            if self.series:
+                self.measured = bool(self.start_peak and resident and self.start_peak >= resident and begin_read())
+                self.baseline = resident
+        if self.series:
+            resident = self.baseline if self.measured else None
+            before = sample()
+        if self.op == 'languages':
+            from qwen_languages import run
+            output = str(path)+'.labels'
+            run(path, output, None, lambda **kw: self.active, self.device, self.name)
+            result = json.loads(Path(output).read_text())
+        elif self.op == 'align':
             from forced_alignment import align
             result = align(Path(path).read_bytes(), self.device, self.dtype, self.name, active=self.active)
         else:
@@ -116,7 +177,11 @@ class Reader:
         self.reserve = max(256*1024**2,peak-resident) if peak and resident and peak >= resident else None
         self.base = sample()
         gpu = parakeet_process.cuda_memory() if self.device == 'cuda' else None
+        if self.series and (not fits(before, self.base, self.reserve, gpu)
+                            or self.device == 'cuda' and not gpu):
+            self.reserve = None
         return dict(status='ok', answer=result, revision=self.revision, base=self.base, reserve=self.reserve,
+                    start_peak=self.start_peak, read_peak=peak if self.series and self.measured else None,
                     gpu=gpu, loaded=not (already or again), load_ms=round((loaded-first)*1000),
                     read_ms=round((done-loaded)*1000))
 
@@ -133,6 +198,7 @@ class Pairs:
         if not ops:
             return {}
         return dict(pair_protocol=1, pair_operations=ops, pair_server=self.server,
+                    series_operations=series_operations(),
                     pair_active=self.busy or self.child is not None or self.reader is not None)
 
     def close(self):
@@ -153,11 +219,19 @@ class Pairs:
 
     def request(self, ns, op, value, body, language):
         import forced_alignment
-        from resident_asr import ResidentASRProcess
+        from resident_asr import ResidentASRProcess, ReaderExited
         start = time.monotonic()
-        server, scope, token = value.split('.')
-        if not enabled(op) or server != self.server or not re.fullmatch('[0-9a-f]{32}', scope):
+        series = value.startswith('s1.')
+        server, scope, token = value.removeprefix('s1.').split('.')
+        permitted = op in series_operations() if series else enabled(op)
+        if series and server != self.server:
+            raise ExpiredSeries()
+        if not permitted or server != self.server or not re.fullmatch('[0-9a-f]{32}', scope):
             raise ValueError('Fel tjänst eller kontroll.')
+        if series:
+            if op == 'languages' and language or op == 'identify' and not ns['SEQUENTIAL']:
+                raise ValueError('Fel körväg för modellserien.')
+            samples, longest = audio_sizes(op, body)
         if op == 'align':
             data = selector(body)
             if set(data) != {'audio','text','language'}:
@@ -171,15 +245,21 @@ class Pairs:
             name, hint = ns['language_model'](language)
             audio, text = body, ''
         device, dtype = ns['DEVICE'], ns['DTYPE_NAME']
-        key = (scope,op,name,device,dtype,language,hint)
+        key = (scope,op,name,device,dtype,language,hint,series)
         old = self.pending
         if token != '-' and (not old or token != old['token'] or key != old['key'] or start >= old['expires']):
+            if series and (not old or start >= old['expires']):
+                raise ExpiredSeries()
             raise ValueError('Ogiltig eller förbrukad fortsättning.')
         if self.timer:
             self.timer.cancel()
         self.pending = None
-        again = token != '-' and len(audio) <= old['size'] and len(text.encode()) <= old['text_size'] and (
-            fits(old['base'], sample(), old['reserve'],old['gpu']))
+        again = token != '-' and fits(old['base'], sample(), old['reserve'],old['gpu'])
+        if again and series:
+            again = (longest <= old['longest'] and old['samples'] + samples <= 60*16000
+                     and start - old['started'] < 420)
+        elif again:
+            again = len(audio) <= old['size'] and len(text.encode()) <= old['text_size']
         with tempfile.TemporaryDirectory(prefix='subsynq-pair-') as folder:
             path = Path(folder)/('input.wav' if op=='identify' else 'request.json')
             path.write_bytes(body)
@@ -191,10 +271,18 @@ class Pairs:
                         self.reader = Reader(op,device,dtype,name,ns)
                     else:
                         ns['release_model']()
-                        self.child = ResidentASRProcess([sys.executable,'-u',__file__,op,device,dtype,name])
+                        cmd = [sys.executable,'-u',__file__,op,device,dtype,name]
+                        self.child = ResidentASRProcess(cmd + (['series'] if series else []))
                 ns['loaded_since_start'] = True
-                info = (self.child.request(str(path),hint,again,timeout=ns['CHILD_TIMEOUT_SECONDS'])
-                        if self.child else self.reader.read(str(path),hint,again))
+                try:
+                    info = (self.child.request(str(path),hint,again,timeout=ns['CHILD_TIMEOUT_SECONDS'])
+                            if self.child else self.reader.read(str(path),hint,again))
+                except ReaderExited:
+                    if not (again and series):
+                        raise
+                    # The normal transport retry owns the remaining attempts,
+                    # cancellation check and fresh read. Never retry bad results.
+                    raise ExpiredSeries() from None
                 if not info.get('refused'):
                     break
                 if not again:
@@ -206,10 +294,19 @@ class Pairs:
         if op == 'identify':
             answer = ns['answer_identity'](answer, language, body, '/identify')
         offer = None
-        if token == '-' and info['revision'] and fits(info['base'],sample(),info['reserve'],info['gpu']):
+        use = old['use'] + 1 if again else 1
+        more = token == '-'
+        if series:
+            started = old['started'] if again else start
+            total = samples + (old['samples'] if again else 0)
+            more = (use < (2 if op == 'languages' else 4) and total < 60*16000 and longest <= 30*16000
+                    and time.monotonic() - started < 420 and (device != 'cuda' or info.get('gpu')))
+        if more and info['revision'] and fits(info['base'],sample(),info['reserve'],info['gpu']):
             offer = secrets.token_hex(16)
-            self.pending = dict(info, key=key, token=offer, size=len(audio), text_size=len(text.encode()),
+            self.pending = dict(info, key=key, use=use, token=offer, size=len(audio), text_size=len(text.encode()),
                                 expires=time.monotonic()+5)
+            if series:
+                self.pending.update(started=started, samples=total, longest=old['longest'] if again else longest)
             self.timer = threading.Timer(5,self.expire,(ns['model_lock'],offer))
             self.timer.daemon = True
             self.timer.start()
@@ -220,12 +317,15 @@ class Pairs:
         event = 'load' if info['loaded'] else 'reuse'
         family = 'qwen3_aligner' if op=='align' else ('qwen3_asr' if hint or not language else 'qwen3_asr_finetune')
         answer['perf'] = dict(schema='subsynq.service_perf/1',service='qwen-asr', route='/'+op,
-            device=device,process_start=not again and (op=='align' or ns['SEQUENTIAL']),
+            device=device,process_start=not again and (op!='identify' or ns['SEQUENTIAL']),
             loads={model:info['loaded']},ms=dict(service=ms,read=info['read_ms'],load=info['load_ms']),
             models=[dict(model=family,event=event,load_ms=info['load_ms'])],
             released=[] if offer else [dict(model=family,confirmed=True,
-                                           reason='process_exit' if op=='align' or ns['SEQUENTIAL'] else 'model_switch')])
-        answer['pair'] = dict(server=server, scope=scope, token=token, offer=offer, use=2 if again else 1,
+                                           reason='process_exit' if op!='identify' or ns['SEQUENTIAL'] else 'model_switch')])
+        if series:
+            answer['perf']['series'] = dict(use=use, start_peak=info.get('start_peak'),
+                                            read_peak=info.get('read_peak'))
+        answer['pair'] = dict(server=server, scope=scope, token=token, offer=offer, use=use,
                               revision=info['revision'], closed=not offer, binding=hashlib.sha256(body).hexdigest())
         return answer
 
@@ -260,13 +360,19 @@ class Pairs:
             try:
                 result = self.request(ns,op,value,body,handler.headers.get('X-SubSynq-Language'))
                 handler.send_json(200,result)
-            except Exception:
+            except ExpiredSeries:
                 self.close()
-                handler.send_json(500,dict(status='error',error='Modellövergången avbröts.'))
+                handler.send_json(503,dict(status='error',error='Modellserien har löpt ut.'))
+            except Exception as error:
+                self.close()
+                print('Modellövergången avbröts:', type(error).__name__, file=sys.stderr, flush=True)
+                message = ('Qwen-processen tog för lång tid och avbröts.'
+                           if isinstance(error, TimeoutError) else 'Modellövergången avbröts.')
+                handler.send_json(500,dict(status='error',error=message))
             finally:
                 self.busy = False
 
 
 if __name__ == '__main__':
     from resident_asr import serve_requests
-    serve_requests(int(sys.argv[-1]), Reader(*sys.argv[1:-1]).read)
+    serve_requests(int(sys.argv[-1]), Reader(*sys.argv[1:5], series=sys.argv[5:-1] == ['series']).read)

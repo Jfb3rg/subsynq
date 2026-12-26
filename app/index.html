@@ -739,8 +739,7 @@ function autoReload(why,before){
 }
 // </reload-guard>
 function rememberOpenSeasons(form){
-  // The file the button belonged to: the page returns to that row, also when its series is loaded only after the page (Z Nation, 2026-11-02:
-  // "Skapa undertext" in a big series list landed at the bottom, because the saved height was restored before the episodes were there).
+  // Return to the selected file even when the episode list loads after the page.
   const file=form&&form.elements&&form.elements.media_path;
   try{if(file&&file.value)sessionStorage.setItem(anchorKey,JSON.stringify({path:location.pathname,file:file.value,t:Date.now()}))}catch(error){}
   const open=[...document.querySelectorAll('.season-group[open]')].map(folder=>folder.dataset.season);
@@ -783,9 +782,7 @@ if(sessionStorage.getItem(autoRefreshKey)==='1'){
 document.addEventListener('submit',event=>{
   if(event.target.matches&&event.target.matches('form.preserve-seasons'))rememberOpenSeasons(event.target);
 },true);
-// Every other button that posts a form: the answer is a new page, which the browser shows from the top (the user, 2026-10-26: "varje gång
-// när jag har tryckt på en knapp hamnar jag högst upp på sidan"). Remember where the page was; it is restored only when the answer is the
-// same page, within a minute. Runs after the form's own confirm(), so a cancelled dialog saves nothing.
+// Restore the scroll position on the same page within a minute. Save only after the form's confirmation.
 document.addEventListener('submit',event=>{
   const form=event.target;
   if(event.defaultPrevented||!form||!form.matches||form.matches('form.preserve-seasons')||(form.getAttribute('method')||'').toLowerCase()!=='post')return;

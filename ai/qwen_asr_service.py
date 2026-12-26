@@ -438,6 +438,11 @@ class Handler(BaseHTTPRequestHandler):
         print("Qwen service: " + fmt % args, flush=True)
 
 
+if __name__ == '__main__' and DEVICE == 'cpu':
+    from memory_pressure import configure_cpu
+    print('Qwen CPU threads:', configure_cpu(torch), flush=True)
+
+
 if __name__ == '__main__':
     if len(sys.argv) == 6 and sys.argv[1] == "--child":
         sys.exit(child_main(sys.argv[2:]))

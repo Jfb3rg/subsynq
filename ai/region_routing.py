@@ -147,19 +147,21 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
         whisper=[cache.get(item,'whisper',source_sha256=s) for item,s in zip(items,sums)]
         missing=[i for i,answer in enumerate(qwen) if answer is None]
         try:
-            for group in groups(missing,8):
-                worker.check_cancelled(job['id'])
-                done=len(missing)-len([i for i in missing if qwen[i] is None])
-                worker.update_job(job['id'],'transcribing',9,
-                    f'Kontrollerar språk i ljudpartier · {min(done+len(group),len(missing))} av {len(missing)}',model='Qwen3-ASR 1.7B · språkstöd')
-                model_reuse.release_held(models,'qwen')  # SUBSYNQ_REUSE_MODELS: never beside Qwen
-                answers=models.qwen(worker.qwen_language_batch,[paths[i] for i in group],device)
-                if len(answers)!=len(group):raise RuntimeError('Språkgranskningen lämnade ofullständiga svar.')
-                for i,answer in zip(group,answers):
-                    qwen[i]=answer;cache.put(items[i],'qwen',answer)
-                cache.save()
+            import pair_client
+            with pair_client.series(worker, job, device, 'languages'):
+                for group in groups(missing,8):
+                    worker.check_cancelled(job['id'])
+                    done=len(missing)-len([i for i in missing if qwen[i] is None])
+                    worker.update_job(job['id'],'transcribing',9,
+                        f'Kontrollerar språk i ljudpartier · {min(done+len(group),len(missing))} av {len(missing)}',model='Qwen3-ASR 1.7B · språkstöd')
+                    model_reuse.release_held(models,'qwen')  # SUBSYNQ_REUSE_MODELS: never beside Qwen
+                    answers=models.qwen(worker.qwen_language_batch,[paths[i] for i in group],device)
+                    if len(answers)!=len(group):raise RuntimeError('Språkgranskningen lämnade ofullständiga svar.')
+                    for i,answer in zip(group,answers):
+                        qwen[i]=answer;cache.put(items[i],'qwen',answer)
+                    cache.save()
         finally:
-            models.release_qwen();model_reuse.release_cloud(worker, models)
+            pair_client.release_after_series(models,lambda: model_reuse.release_cloud(worker, models))
         missing=[i for i,answer in enumerate(whisper) if answer is None]
         try:
             for group in groups(missing,WHISPER_BATCH):
@@ -329,6 +331,10 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
                 print(f'Språkbytesrapporten kunde inte slutföras: {type(error).__name__}', flush=True)
                 state['switch_report'] = {'status': 'unavailable', 'checks': [],
                                           'elapsed_seconds': round(monotonic()-started, 2)}
+        if covered and state.get('word_evidence') and getattr(worker, 'STANDARD_PIPELINE', False) is True:
+            from language_evidence import withhold_dialogue_gaps
+            readings = (job.get('language_reader_plan') or {}).get('readings', ())
+            state['units'][:] = withhold_dialogue_gaps(state['units'], total, state['word_evidence'], readings)
         result=specialist_regions(worker, device, sorted(state['units'] + covered, key=lambda item:item['start']),
                                   total, allow_empty=primary is not None)
         state.update(status='complete',regions=result,

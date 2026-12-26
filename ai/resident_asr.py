@@ -7,6 +7,10 @@ import sys
 import tempfile
 
 
+class ReaderExited(RuntimeError):
+    """The child disappeared before returning a result."""
+
+
 class ResidentASRProcess:
     def __init__(self, command):
         self.reply, signal = os.pipe()
@@ -22,12 +26,15 @@ class ResidentASRProcess:
         with tempfile.TemporaryDirectory(prefix='resident-asr-') as folder:
             response = Path(folder)/'response.json'
             command = json.dumps([*arguments, str(response)]).encode() + b'\n'
-            self.process.stdin.write(command)
+            try:
+                self.process.stdin.write(command)
+            except BrokenPipeError as error:
+                raise ReaderExited('Modellprocessen avslutades före läsningen.') from error
             ready, _, _ = select.select([self.reply], [], [], timeout)
             if not ready:
                 raise TimeoutError('Modellprocessen överskred sin tidsgräns.')
             if os.read(self.reply, 1) != b'1':
-                raise RuntimeError('Modellprocessen avslutades utan svar.')
+                raise ReaderExited('Modellprocessen avslutades utan svar.')
             result = json.loads(response.read_text())
             if result.get('status') != 'ok':
                 raise RuntimeError(result.get('error') or 'Modellprocessen lämnade ett ogiltigt svar.')

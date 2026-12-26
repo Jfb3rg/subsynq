@@ -84,7 +84,12 @@ def load(device):
 
 def infer(body,device):
     import torch
-    audio,samples,spans=decode(body);torch.set_num_threads(6)
+    audio,samples,spans=decode(body)
+    if device == 'cpu':
+        from memory_pressure import cpu_budget
+        torch.set_num_threads(cpu_budget(min(6, torch.get_num_threads())))
+    else:
+        torch.set_num_threads(6)
     model,frontend,tokenizer,locked=load(device)
     segments=[]
     for span in spans:

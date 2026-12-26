@@ -26,6 +26,7 @@ from types import SimpleNamespace
 
 import psutil
 import native_whisper
+from memory_pressure import cpu_budget
 import cpu_recovery
 import job_attempts
 import cpu_performance as performance
@@ -574,7 +575,7 @@ V2_FRAGMENT_ENABLED = os.environ.get('SUBSYNQ_WHISPER_V2_FRAGMENT_ENABLED', '0')
     '0', 'false', 'no', 'off')
 GPU_WAIT_SECONDS = max(15, int(os.environ.get('SUBSYNQ_GPU_WAIT_SECONDS', '180')))
 ALLOWED_ROOTS = tuple(Path(path) for path in ('/tv', '/movies', '/extra'))
-VERSION = '0.8.581'
+VERSION = '0.8.583'
 CONFIG = Path('/config')
 # Downloading ~20 GB of models onto a fresh server takes far longer than a bare image start.
 CLOUD_CHAIN_SPINUP_SECONDS = 2700
@@ -645,8 +646,7 @@ class BrokenSourceRows(SourceQualityError):
         self.ids = list(ids)
 
 
-# The user, 2026-10-27 (SampleFilm: music under the speech): rows the source audit still calls broken after reading them again are kept with
-# their best reading and reported as doubtful lines; the file is refused only when more than this share of its rows is unclear.
+# Keep and report uncertain readings. Reject the file only above this fraction of unclear rows.
 SOURCE_DOUBTFUL_SHARE = 1 / 3
 
 
@@ -1207,6 +1207,8 @@ def _qwen_request_json(request, attempts, retry_delay, timeout):
     for attempt in range(attempts):
         try:
             client_start = time.monotonic_ns()
+            if attempt and getattr(request, '_series_retry', None):
+                request._series_retry(request)
             performance.service_attempt()
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 result = json.load(response)
@@ -1336,8 +1338,9 @@ def qwen_language_batch(clips, device):
     body=json.dumps({'clips':[{'audio':r['audio'],'sha256':r['sha256']} for r in sources]}).encode()
     request=urllib.request.Request(QWEN_ASR_URL+'/languages',data=body,
                                   headers={'Content-Type':'application/json','Content-Length':str(len(body))})
+    import pair_client
     with performance.operation('lid', 'qwen3-asr'):
-        result=qwen_request_json(request)
+        result=pair_client.send(request, 'languages', None, qwen_request_json)
     expected='cpu' if device=='cpu' else 'cuda'
     labels=result.get('languages')
     if (result.get('status')!='ok' or result.get('device')!=expected
@@ -1717,7 +1720,7 @@ def reread_whisper(model_name):
     with performance.stage('load', model_name, 'loads'):
         if device == native_whisper.DEVICE_ID:
             return native_whisper.load_model(model_name, 'cuda')
-        return WhisperModel(model_name, device='cpu', compute_type='int8', cpu_threads=6, download_root='/models', local_files_only=True)
+        return WhisperModel(model_name, device='cpu', compute_type='int8', cpu_threads=cpu_budget(6), download_root='/models', local_files_only=True)
 
 
 def make_chain_certificate():
@@ -2848,7 +2851,7 @@ def opensubtitles_request_loop():
 
 
 def emergency_subtitle(job):
-    """The user's emergency fallback (2026-11-02): when an AI job ends refused and automatic OpenSubtitles is switched on, fetch a Swedish
+    """After a refused job, automatic OpenSubtitles can fetch a Swedish
     subtitle for exactly this file (app/opensubtitles.py: file hash or the whole file name, never a title) and say so on the job. Never
     raises and never touches the job's status."""
     try:
@@ -10839,6 +10842,8 @@ class SequentialASRModels:
         if self.remote is not None:
             self.remote.runtime_state.pop('last_clip', None)
             return self.remote.with_model(args[0])
+        if kwargs.get('device') == 'cpu' and kwargs.get('cpu_threads'):
+            kwargs['cpu_threads'] = cpu_budget(kwargs['cpu_threads'])
         settings = (args, kwargs)
         window, self.primary_window = self.primary_window, None
         if window and self.active is not None and self.active_settings is None and STANDARD_PIPELINE:
@@ -11541,7 +11546,7 @@ def main():
                     with performance.stage('load', 'large-v3', 'loads'):
                         import primary_handoff
                         cpu_model = primary_handoff.setup(lambda: WhisperModel(
-                            'large-v3', device='cpu', compute_type='int8', cpu_threads=6,
+                            'large-v3', device='cpu', compute_type='int8', cpu_threads=cpu_budget(6),
                             download_root='/models', local_files_only=True),
                             device, job['id'], getattr(MODEL_JOB, 'attempt', None))
                 model = cpu_model
@@ -11569,7 +11574,7 @@ def main():
                                    'Källan underkändes med large-v3 - provar reservmodellen '
                                    f'Whisper large-v2 ({str(error)[:200]})')
                         cpu_fallback_model = WhisperModel(
-                            'large-v2', device='cpu', compute_type='int8', cpu_threads=6,
+                            'large-v2', device='cpu', compute_type='int8', cpu_threads=cpu_budget(6),
                             download_root='/models', local_files_only=True)
                     work(job, cpu_fallback_model, device, health,
                          asr_label='Whisper large-v2 (reservmodell efter underkänd large-v3)')

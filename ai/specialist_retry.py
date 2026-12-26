@@ -2,11 +2,10 @@ from pathlib import Path
 
 import reader_reuse as model_reuse
 from language_readers import reader_for, timed_rows
-from language_evidence import normalized, usable
+from language_evidence import MAX_DIALOGUE_GAP, MIN_MAP_SUPPORT, normalized, usable
 from language_regions import MIN_LANGUAGE_PROBABILITY, THIRD_ABSTAINS_BELOW, language_conflict
 
 
-MIN_MAP_SUPPORT = .75
 MAX_NEIGHBOR_DISTANCE = 8.  # The same silence limit as normal specialist regions.
 CONTEXT = 1.
 SECOND_CONTEXT = .35
@@ -30,7 +29,7 @@ def contradicted(unit, language):
 def proposal(units, index):
     unit = units[index]
     start, end = unit['start'], unit['end']
-    if unit['status'] != 'unresolved' or not .6 <= end - start <= 4.:
+    if unit['status'] != 'unresolved' or not .6 <= end - start <= MAX_DIALOGUE_GAP:
         return None
     supported = {obs.get('language') for obs in unit.get('native_observations') or []
                  if (obs.get('language_probability') or 0.) >= MIN_MAP_SUPPORT

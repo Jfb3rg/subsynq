@@ -6,6 +6,13 @@ De äldre posterna nedan beskriver läget vid respektive version. Senare
 rättelser gäller framför äldre slutsatser. Detta är inte en fullständig lista
 över varje version; mellanliggande ändringar finns i Git-historiken.
 
+## 0.8.583
+
+* Språkgranskningen kan gå vidare när en mycket kort passage förblir osäker efter alla kontroller. Luckan redovisas i rapporten. Tekniska fel kan fortfarande stoppa jobbet.
+* Lokal taligenkänning anpassar antalet CPU-trådar efter tillgängliga resurser.
+* Qwen kan dela en modelladdning mellan flera språk- och ordkontroller. Varje ljudklipp granskas separat. Funktionen är valbar i Docker Compose.
+* Om kontakten med modellen bryts kan läsningen fortsätta med ett nytt försök. Ett avbrutet jobb behåller sin avbrottsorsak även om modellen inte bekräftar att den frigjort minnet.
+
 ## 0.8.581
 
 * Undertexter skyddas bättre vid avbrott, omstart och filbyten. Om videon eller undertexten har ändrats behöver du uppdatera biblioteket före en ny borttagning.

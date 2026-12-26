@@ -10,7 +10,18 @@ granskar resultatet och sparar en SRT-fil bredvid videon.
 > har passerat; kontrollera undertexten mot ljudet innan du betraktar den som
 > godkänd.
 
-## Nytt i 0.8.581
+## Nytt i 0.8.583
+
+En kort passage med osäkert språk kan nu markeras som en lucka i rapporten
+så att resten av textningen kan fortsätta. Det kräver att den övriga
+dialogen redan är tidsatt och att alla kontroller av passagen är klara.
+SubSynq fyller inte i ord som saknar stöd i ljudet.
+
+När du kör lokalt på CPU anpassas antalet trådar för taligenkänningen till
+tillgängliga resurser. Om du använder Docker Compose kan du välja att låta
+Qwen dela en modelladdning mellan närliggande språk- och ordkontroller.
+Sätt `SUBSYNQ_REUSE_SERVICE=identify` i `.env` för att aktivera det för
+både worker och Qwen. Standardvärdet är `0` (av).
 
 Öppna **Prestanda** på ett jobb för att se vilka moment som tog tid och när
 modeller laddades. Äldre jobb kan sakna mätvärden. Vid en filkonflikt

@@ -347,6 +347,8 @@ class RetryTransitionTests(Base):
                 self.assertEqual((record['outcome'], record.get('reason')), (outcome, reason))
                 self.clean()
 
+    # Keep the effective settings distinct even on a two-core test runner.
+    @patch.object(worker, 'cpu_budget', lambda ceiling: min(6, ceiling))
     def test_failed_load_with_other_settings_leaves_nothing_loaded(self):
         def other_threads(job, media, models, device, region_, clip, *, pcm_source=None):
             if region_['start'] != 20.:

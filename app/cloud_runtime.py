@@ -98,7 +98,14 @@ def resident_service(source):
     # The bootstrap always sets SEQUENTIAL=0, including in CPU emulation.
     # Leave the local memory-saving aligner in the local service only. Reject
     # a mismatched launcher explicitly instead of silently changing its profile.
+    # The standalone bootstrap starts before memory_pressure is installed.
+    # Exclude only the dedicated local CPU block, never the main entry point.
+    def local_threads(node):
+        return isinstance(node, ast.If) and isinstance(node.body[0], ast.ImportFrom) and (
+            node.body[0].module == 'memory_pressure' and node.body[0].names[0].name == 'configure_cpu')
+
     tree.body = [node for node in tree.body if not (
+        local_threads(node) or
         isinstance(node, ast.ClassDef) and node.name == 'LazyAligner'
         or isinstance(node, ast.FunctionDef) and node.name == 'free_memory')]
     for node in tree.body:
@@ -372,4 +379,7 @@ def identify_language_batch(base, clips):
                 or not isinstance(label['language'], str) or type(confidence) not in (int, float)
                 or not math.isfinite(confidence) or not 0 <= confidence <= 1):
             raise CloudRequestError('Whispers språkbesked matchar inte ljudet.')
-    return [{'language': label['language'], 'probability': label['probability']} for label in labels]
+    # Keep the same clip-bound verdict as a local Whisper language check.
+    return [dict(language=label['language'], probability=label['probability'], source_sha256=label['source_sha256'],
+                 validation=dict(schema='model-response-v1', status='valid', reasons=[],
+                                 model='large-v3', role='language-label', device='cuda')) for label in labels]

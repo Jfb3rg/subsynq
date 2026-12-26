@@ -1046,8 +1046,7 @@ _SCANDINAVIAN_WORDS = re.compile(r"\b(?:likegyldig\w*|ikke|jeg|hvorfor|hvordan|h
 
 _CALL_WORDS = {'hey', 'oh', 'yes', 'no', 'sir', 'and', 'mr', 'mrs', 'ms', 'dr', 'doc'}
 
-# "sir" as an address is "sir" in Swedish subtitles (user's choice 2026-11-10). One episode had "herre" 6 times, "befäl" 4 and "sir" 2 for the
-# same address. Only when the source itself says "sir" and no other word that "herre"/"befäl" could render.
+# Preserve "sir" only when the source uses it and no other word can account for "herre" or "befäl".
 _SIR = re.compile(r'\bsir\b', re.IGNORECASE)
 _SIR_OTHER_SOURCES = re.compile(r'\b(?:lord|master|gentlem[ae]n|mister|mr|sire|commander|officer|chief|captain|lieutenant|sergeant|general|'
                                 r'colonel|major|boss)\b', re.IGNORECASE)
