@@ -575,7 +575,7 @@ V2_FRAGMENT_ENABLED = os.environ.get('SUBSYNQ_WHISPER_V2_FRAGMENT_ENABLED', '0')
     '0', 'false', 'no', 'off')
 GPU_WAIT_SECONDS = max(15, int(os.environ.get('SUBSYNQ_GPU_WAIT_SECONDS', '180')))
 ALLOWED_ROOTS = tuple(Path(path) for path in ('/tv', '/movies', '/extra'))
-VERSION = '0.8.583'
+VERSION = '0.8.584'
 CONFIG = Path('/config')
 # Downloading ~20 GB of models onto a fresh server takes far longer than a bare image start.
 CLOUD_CHAIN_SPINUP_SECONDS = 2700

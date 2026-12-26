@@ -6,6 +6,10 @@ De äldre posterna nedan beskriver läget vid respektive version. Senare
 rättelser gäller framför äldre slutsatser. Detta är inte en fullständig lista
 över varje version; mellanliggande ändringar finns i Git-historiken.
 
+## 0.8.584
+
+* Rättade ett fel som kunde stoppa textningen när två ljudfönster gav samma ord men något olika tider. SubSynq kan nu välja ett uppmätt tidsintervall som passar båda orden. Kontrollen av motstridiga ord och överlapp finns kvar.
+
 ## 0.8.583
 
 * Språkgranskningen kan gå vidare när en mycket kort passage förblir osäker efter alla kontroller. Luckan redovisas i rapporten. Tekniska fel kan fortfarande stoppa jobbet.

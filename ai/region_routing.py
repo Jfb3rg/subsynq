@@ -565,3 +565,101 @@ def join_seams(records, rows):
                                  **({'rival': [w['text'] for w in rival]} if rival else {}),
                                  'reread': True})
     return outcomes
+
+
+def _measured_pair(record, a, b, boundary):
+    """Both adjacent tokens must occur exactly once at these times, in this order."""
+    from boundary_words import _pair_matches
+    from speech_intervals import speaker
+    reading = record.get('timed_reading') or {}
+    items = reading.get('items') or []
+    words = _seam_words(record)
+    if len(words) != len(items):
+        return None
+    indices = []
+    for expected in (a, b):
+        matches = [i for i, word in enumerate(words) if _pair_matches(word, expected)]
+        if len(matches) != 1 or words[matches[0]]['text'] != expected['text']:
+            return None
+        indices.append(matches[0])
+    i, j = indices
+    if j != i + 1 or words[i]['end'] > words[j]['start'] + _SEAM_EPS or not _mid(words[i]) < boundary <= _mid(words[j]):
+        return None
+    if any(words[k]['language'] != record['language'] or items[k].get('time_conflict')
+           or speaker(items[k]) not in (None, speaker(record)) for k in indices):
+        return None
+    return words[i], words[j]
+
+
+def reconcile_seam_times(records, rows, plan):
+    """Resolve a split timing decision using one complete measured pair. Never trim a word.
+
+    Each reader can have a valid A followed by B, yet the selected A from the left
+    window overlaps B from the right. Only reuse a measurement wholly inside the
+    selected word. This cannot extend a row into a neighbour or add text evidence.
+    """
+    from boundary_words import DUPLICATE_SECONDS, is_control_clip
+    from speech_intervals import speaker
+
+    ordered = sorted(rows, key=lambda row: (row['start'], row['end']))
+    overlaps = [(x, y) for x, y in zip(ordered, ordered[1:]) if y['start'] < x['end'] - .001]
+    if not overlaps:
+        return
+    owners = {id(row): r for r in records if r.get('status') == 'timed' and not is_control_clip(r)
+              and not r.get('timing_error') for row in r.get('rows', ())}
+    for x, y in overlaps:
+        overlap = x['end'] - y['start']
+        event = dict(left_end=x['end'], right_start=y['start'], overlap_ms=round(overlap*1000), status='unresolved')
+        plan.setdefault('seam_timing', []).append(event)
+        left, right = owners.get(id(x)), owners.get(id(y))
+        if not left or not right or left is right or overlap > DUPLICATE_SECONDS + _SEAM_EPS:
+            continue
+        boundary = left.get('owner_end')
+        if boundary is None or boundary != right.get('owner_start'):
+            continue
+        event.update(boundary=boundary, left_readings=x.get('reading_parents', []),
+                     right_readings=y.get('reading_parents', []))
+        if any(s.get('boundary') == boundary for s in plan.get('seam_joins', ())):
+            continue
+        first, second = left.get('timed_reading') or {}, right.get('timed_reading') or {}
+        if (first.get('alignment') == 'native-prefix-aligned-suffix'
+                or any(first.get(k) != second.get(k) for k in ('alignment', 'time_source'))
+                or any(row.get('source_alignment') != first.get('alignment') for row in (x, y))):
+            continue
+        reader, language = left['reader'], left['language']
+        # Some readers have no separate revision field. Require the complete
+        # model descriptors from this one selected track to be identical.
+        if (not reader.get('id') or not reader.get('name') or not language or reader != right['reader']
+                or right['language'] != language or any(speaker(r) != speaker(left) for r in (right, x, y))
+                or any(not r.get('asr_words') or r.get('source_language') != language
+                       or r.get('source_reader') != reader['id'] or r.get('source_unclear') for r in (x, y))):
+            continue
+        a, b = x['asr_words'][-1], y['asr_words'][0]
+        if (_seam_key(a['text']) == _seam_key(b['text']) or round(a['end'], 3) != x['end']
+                or round(b['start'], 3) != y['start']):
+            continue
+        pair_l = _measured_pair(left, a, b, boundary)
+        pair_r = _measured_pair(right, a, b, boundary)
+        if not pair_l or not pair_r:
+            continue
+
+        def span(word):
+            return word['start'], word['end']
+
+        if span(pair_l[0]) != span(a) or span(pair_r[1]) != span(b):
+            continue
+        event.update(reader=reader['id'], left=list(map(span, pair_l)), right=list(map(span, pair_r)))
+        # Retain row identity, offsets, hashes and the original timed readings.
+        for row, index, candidate, side in ((y, 0, pair_l[1], 'left'), (x, -1, pair_r[0], 'right')):
+            words = row['asr_words']
+            start, end = span(candidate)
+            if (start < words[index]['start'] - _SEAM_EPS or end > words[index]['end'] + _SEAM_EPS
+                    or round(start, 3) >= round(end, 3)):
+                continue
+            words[index] = {**words[index], 'start': start, 'end': end}
+            if index == 0 or len(words) == 1:
+                row['start'] = round(start, 3)
+            if index == -1 or len(words) == 1:
+                row['end'] = round(end, 3)
+            event.update(status='measured_pair', selected=side)
+            break

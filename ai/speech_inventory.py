@@ -324,7 +324,7 @@ def read_inventory(worker, job, media, models, device, inventory, folder):
         raise ValueError('Specialisternas källunderlag behöver kontroll: '+primary_errors[0])
     # E3/A08: one decision per shared seam, before the overlap check, so a word both readings left to the
     # other (or both kept) is kept exactly once; unresolved seams are reported, never guessed.
-    from region_routing import join_seams
+    from region_routing import join_seams, reconcile_seam_times
     plan['first_readings'] = first_readings(primary_readings.values(), job, inventory)
     plan['seam_joins'] = join_seams([primary_readings[i] for i in sorted(primary_readings)], rows)
     plan['boundary_forbidden'] = [(s['start'],s['end']) for s in plan['seam_joins']
@@ -333,6 +333,7 @@ def read_inventory(worker, job, media, models, device, inventory, folder):
         from reader_timing import schedule_after_seams
         schedule_after_seams(worker, job, models, device, timing_inputs, rows, total)
     primary_boundaries(worker, [primary_readings[i] for i in sorted(primary_readings)], rows, plan, routing)
+    reconcile_seam_times(primary_readings.values(), rows, plan)
     from contextlib import ExitStack
     with ExitStack() as reuse_scope:
         if getattr(worker,'UNREAD_SPEECH_ENABLED',False):

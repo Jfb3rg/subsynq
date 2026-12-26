@@ -59,7 +59,7 @@ Valt moln-GPU-läge gäller även KB-Whisper för svenska, NB-Whisper för norsk
 - Se [README](README.md#modeller-och-körsätt) för produktionsmodeller.
   Större molnmodeller kan väljas separat; automatvalet beror på GPU-minnet.
   Modellernas egna licenser gäller även på hyrda servrar.
-- Lämna `SUBSYNQ_CLOUD_IMAGE` tom. I 0.8.583 spärras starten av en ny
+- Lämna `SUBSYNQ_CLOUD_IMAGE` tom. I 0.8.584 spärras starten av en ny
   molnsession om en egen avbild har valts. Ta bort valet och återskapa
   worker-containern när alla jobb och hyror har avslutats. Kontrollera sedan
   kostnadsplanen på nytt.

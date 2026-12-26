@@ -10,7 +10,14 @@ granskar resultatet och sparar en SRT-fil bredvid videon.
 > har passerat; kontrollera undertexten mot ljudet innan du betraktar den som
 > godkänd.
 
-## Nytt i 0.8.583
+## Nytt i 0.8.584
+
+När två ljudfönster innehåller samma ord kan deras ordtider skilja sig
+något. Om det skapar ett litet överlapp kan SubSynq nu använda ett helt
+tidsintervall från en av läsningarna och fortsätta textningen. Orden
+behålls. Om tiderna fortfarande krockar stoppas jobbet.
+
+## Språkkontroll och prestanda
 
 En kort passage med osäkert språk kan nu markeras som en lucka i rapporten
 så att resten av textningen kan fortsätta. Det kräver att den övriga
