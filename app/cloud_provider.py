@@ -80,7 +80,7 @@ def _call(provider, method, url, api_key, body=None, timeout=READ_TIMEOUT):
     if not isinstance(api_key, str) or not _API_KEY.fullmatch(api_key):
         raise NotSent(f'{provider}: API-nyckeln saknas eller är ogiltig.')
     request = Request(url, method=method, data=None if body is None else json.dumps(body).encode('utf-8'), headers={
-        'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json', 'User-Agent': 'SubSynq/0.8.584'})
+        'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json', 'User-Agent': 'SubSynq/0.8.585'})
     try:
         with cloud_gpu.urlopen(request, timeout=timeout) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)

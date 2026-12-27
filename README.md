@@ -10,7 +10,22 @@ granskar resultatet och sparar en SRT-fil bredvid videon.
 > har passerat; kontrollera undertexten mot ljudet innan du betraktar den som
 > godkänd.
 
-## Nytt i 0.8.584
+## Nytt i 0.8.585
+
+Under **Inställningar → Modeller → Återuppta översättning** finns två
+val. Ändra dem när kön är ledig. Båda är avstängda från början.
+
+* **Spara och återanvänd matchande utkast** kan spara tid om en översättning
+  avbryts av ett tekniskt fel. Slå på valet före körningen. Starta sedan
+  ett nytt jobb för samma video om körningen avbryts. SubSynq kontrollerar
+  underlaget, återanvänder matchande svar och granskar texten på nytt.
+  Utkasten sparas privat på hemservern i högst sju dygn efter avbrottet.
+  Du kan rensa dem utan att ta bort en färdig undertext.
+* **Vänta på översättningsmotorn vid tillfälliga fel** kan ge motorn tid
+  att återhämta sig. Om det är oklart om en fråga redan skickats stoppas
+  översättningen för att undvika dubbla anrop.
+
+## Ordtider vid överlapp
 
 När två ljudfönster innehåller samma ord kan deras ordtider skilja sig
 något. Om det skapar ett litet överlapp kan SubSynq nu använda ett helt

@@ -171,7 +171,7 @@ class Meter:
             # Keep room for core totals, release reasons and direct assignments.
             core = (key in ('work_active_ms','work_partial','load_ms','prompt_ms','eval_ms','eval_tokens','calls','http') or
                     key.startswith('ml_') and ('_release_' in key or key.endswith(('_starts','_load_ms','_reused')))
-                    or key.startswith(('trial_', 'risk_')) or op_total(key))
+                    or key.startswith(('trial_', 'risk_', 'draft_')) or op_total(key))
             # Reserve two totals per phase, even when the detail ring is full.
             cap = 485 - 2 * len(PHASE_CODES) if core else 400 if key.startswith(('ml_', 'svc_')) or op_field(key) else 340
             if key not in metrics and len(metrics) >= cap:
@@ -325,6 +325,17 @@ def finish(database):
 def add(key, value=1):
     if _active:
         _active.add(key, value)
+
+
+@safe
+def draft_value(key, value):
+    """Keep terminal and first-fault codes after the event ring has wrapped."""
+    meter = _active
+    if meter and key.startswith('draft_') and type(value) is int and value >= 0:
+        with meter.lock:
+            metrics = meter.a['metrics']
+            if key in metrics or len(metrics) < 485 - 2 * len(PHASE_CODES):
+                metrics[key] = value
 
 
 @safe

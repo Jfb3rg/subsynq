@@ -360,6 +360,74 @@ def operations(gateway):
         return gateway['full_operations']
 
 
+def text_entries(status, model):
+    """Entries for exactly this model in an Ollama /api/tags or /api/ps answer. None when the answer proves nothing."""
+    rows = status.get('models') if isinstance(status, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None
+    full = lambda name: name if ':' in name.rsplit('/', 1)[-1] else name+':latest'
+    found = []
+    for row in rows:
+        names = {full(row[key]) for key in ('name', 'model') if isinstance(row.get(key), str) and row[key]}
+        if not names or full(model) in names and len(names) > 1:
+            return None
+        if full(model) in names:
+            found.append({key: row.get(key) for key in ('digest', 'size', 'size_vram')})
+    return found
+
+
+def gpu_profile():
+    """The one NVIDIA card and its driver. None when a value is missing or several cards make the placement ambiguous."""
+    import re
+    import subprocess
+    def ask(*arguments):
+        return subprocess.run(['nvidia-smi', *arguments], capture_output=True, text=True, timeout=10, check=True).stdout
+    try:
+        rows = ask('--query-gpu=name,memory.total,driver_version', '--format=csv,noheader,nounits').strip().splitlines()
+        name, memory, driver = [part.strip() for part in rows[0].rsplit(',', 2)]
+        cuda = re.search(r'CUDA (?:UMD )?Version:\s*(\d+(?:\.\d+)*)', ask())
+        if len(rows) != 1 or not name or not cuda or not re.fullmatch(r'\d+(?:\.\d+)+', driver) or int(memory) <= 0:
+            return None
+        return {'gpu': name, 'vram_mib': int(memory), 'driver': driver, 'cuda': cuda[1]}
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+def text_parallel(proc='/proc'):
+    """OLLAMA_NUM_PARALLEL of the one running engine, read from the process itself. No other variable is looked at."""
+    values = []
+    for folder in Path(proc).glob('[0-9]*'):
+        try:
+            command = (folder/'cmdline').read_bytes().split(b'\0')
+            if os.path.basename(command[0]) == b'ollama' and command[1:2] == [b'serve']:
+                values.append([item.partition(b'=')[2] for item in (folder/'environ').read_bytes().split(b'\0')
+                               if item.startswith(b'OLLAMA_NUM_PARALLEL=')])
+        except OSError:
+            continue
+    return int(values[0][0]) if len(values) == 1 and len(values[0]) == 1 and values[0][0].isdigit() else None
+
+
+def text_identity(handler, gateway):
+    """Facts about one approved text model. The client judges them; other models are never mentioned."""
+    asked = json.loads(handler.read_body(1024))
+    model = asked.get('model') if isinstance(asked, dict) and set(asked) == {'model'} else None
+    if gateway['DEVICE'] != 'cuda' or not isinstance(model, str) or not model:
+        raise ValueError('Ogiltig fråga om textmodellens identitet.')
+    aliases = gateway['MODEL_ALIASES']
+    if model not in {*gateway['REQUIRED_MODELS'], *aliases.values()} or aliases.get(model, model) != model:
+        handler.respond(409, {'status':'error', 'kind':'text_model_alias' if model in aliases else 'text_model_unplanned',
+                              'error':'Modellen ingår inte under detta namn i den aktiva planen.'})
+        return
+    ask = lambda path: gateway['local_json'](gateway['OLLAMA_PORT'], path)
+    version = ask('/api/version')
+    installed = text_entries(ask('/api/tags'), model)
+    handler.respond(200, {'status':'ok', 'model':model, 'device':'cuda',
+                          'runtime_sha256':os.environ.get('SUBSYNQ_CLOUD_RUNTIME_SHA256'),
+                          'engine_version':version.get('version') if isinstance(version, dict) else None,
+                          'installed':installed, 'resident':text_entries(ask('/api/ps'), model),
+                          'gpu':gpu_profile(), 'parallel':text_parallel()})
+
+
 def handle(handler, path, gateway):
     try:
         if path.startswith('/full/operations/'):
@@ -375,6 +443,9 @@ def handle(handler, path, gateway):
             from parakeet_process import owner_memory, whisper_cuda_memory, idle_cuda_memory
             handler.respond(200, dict(status='ok', memory=dict(
                 cgroup_after=owner_memory(), cuda=whisper_cuda_memory() or idle_cuda_memory())))
+            return
+        if path == '/full/text-identity':
+            text_identity(handler, gateway)
             return
         if path == '/full/models':
             handler.read_body(1)

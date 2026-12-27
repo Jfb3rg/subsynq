@@ -26,6 +26,12 @@ för just den hyran. Ett jobb eller ett nytt försök startar aldrig en ny hyra
 på egen hand. Ett jobb som kräver moln-GPU väntar i kön tills sessionen är
 redo. Installation och modellhämtning på den hyrda servern ingår i hyrtiden.
 
+Om leverantörens hälsokontroll tillfälligt uteblir kan översättningen
+vänta i upp till 90 sekunder på en ny kontroll av samma server och pris.
+Hyrtiden fortsätter under väntan. Sparade översättningsutkast ligger på
+hemservern. De kan återanvändas först när den nya körningen har verifierat
+att modell, körsätt och underlag matchar.
+
 Flera jobb kan använda samma server och modeller. Välj **Stoppa molnsession**
 när du är klar. Ett pågående jobb får avslutas först. Efter en timme utan
 jobb begär programmet också att servern ska stängas.
@@ -59,7 +65,7 @@ Valt moln-GPU-läge gäller även KB-Whisper för svenska, NB-Whisper för norsk
 - Se [README](README.md#modeller-och-körsätt) för produktionsmodeller.
   Större molnmodeller kan väljas separat; automatvalet beror på GPU-minnet.
   Modellernas egna licenser gäller även på hyrda servrar.
-- Lämna `SUBSYNQ_CLOUD_IMAGE` tom. I 0.8.584 spärras starten av en ny
+- Lämna `SUBSYNQ_CLOUD_IMAGE` tom. I 0.8.585 spärras starten av en ny
   molnsession om en egen avbild har valts. Ta bort valet och återskapa
   worker-containern när alla jobb och hyror har avslutats. Kontrollera sedan
   kostnadsplanen på nytt.

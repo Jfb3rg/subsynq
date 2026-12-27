@@ -495,6 +495,8 @@ def _summary(metrics, lang):
 
 
 def _handled(key):
+    if key.startswith('draft_'):
+        return True
     return (key in SPECIAL or bool(ML.fullmatch(key)) or key == "op_split" or bool(OP_KEY.fullmatch(key))
             or key.startswith(("trial_", "risk_")))
 
@@ -815,6 +817,28 @@ def _final_wait(attempt, lang):
     return body + f"<p>{_lines(' · '.join(items) for items in parts)}</p>"
 
 
+def _drafts(metrics, lang):
+    from translation_settings import FAULTS
+    sections = []
+    for target in ('sv', 'en'):
+        prefix = 'draft_' + target + '_'
+        parts = []
+        for key, value in sorted(metrics.items()):
+            if not key.startswith(prefix):
+                continue
+            field = key[len(prefix):]
+            if 'draft_' + field not in STRINGS:
+                continue
+            if field in ('first','last'):
+                value = t('draft_' + FAULTS[value if 0 <= value < len(FAULTS) else 0], lang)
+            parts.append(escape(f"{t('draft_' + field,lang)} {value}"))
+        if parts:
+            sections.append(f"<p><strong>{target.upper()}</strong> " + ' · '.join(parts) + '</p>')
+    if not sections:
+        return ''
+    return f"<h2>{escape(t('draft_title', lang))}</h2>" + ''.join(sections) + escape(t('draft_memory', lang))
+
+
 def _models(attempt, lang):
     metrics = attempt["metrics"]
     body = f"<h2>{escape(t('perf_models_heading', lang))}</h2>"
@@ -823,7 +847,7 @@ def _models(attempt, lang):
                for k in sorted((k for k in metrics if k not in METRICS and not _handled(k)), key=_dynamic_order)]
     if not metrics:
         body += f"<p class='muted'>{escape(t('perf_no_metrics', lang))}</p>"
-    body += _summary(metrics, lang)
+    body += _summary(metrics, lang) + _drafts(metrics, lang)
     details = ratios(metrics, lang)
     if details:
         body += f'<p>{details}</p>'

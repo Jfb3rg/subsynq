@@ -53,7 +53,7 @@ import subtitle_cleanup
 from file_generation import same_generation
 from subtitle_paths import existing_targets, is_target, subtitle_candidates, isolated as isolated_outputs  # noqa: F401
 
-VERSION = "0.8.584"
+VERSION = "0.8.585"
 CLEANUP_ROOTS = (Path("/movies"), Path("/tv"), Path("/extra"))
 # Vast.ai and Runpod.io can both rent a server running the whole AI chain
 # (ai/worker.py rent_cloud_chain() via cloud_gpu.py's provider facade). A saved
@@ -2164,7 +2164,7 @@ class Handler(BaseHTTPRequestHandler):
                              '/cleanup/trash', '/cleanup/restore', '/cleanup/empty', '/cleanup/retention', '/cleanup/rewrap',
                              '/jobs/bulk', '/jobs/history/clear', '/jobs/history/show', '/models/remove', '/models/update', '/models/pack', '/models/pause', '/login', '/settings/security',
                              '/api/client-timing', '/cloud/session/start', '/cloud/session/stop', '/cloud/session/check',
-                             '/settings/opensubtitles', '/jobs/opensubtitles'):
+                             '/settings/opensubtitles', '/jobs/opensubtitles', '/settings/translation'):
             self.respond(404, "text/plain", "Sidan saknas")
             return
         try:
@@ -2195,6 +2195,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not secrets.compare_digest(form.get("token", [""])[0], SCAN_TOKEN):
             self.respond(403, "text/plain", "Ladda om sidan och försök igen.")
+            return
+        if self.path == '/settings/translation':
+            import translation_settings
+            result = translation_settings.change(DATABASE, form)
+            self.send_response(303)
+            self.send_header('Location', '/settings/models?draft=' + result + '#translation-resume')
+            self.end_headers()
             return
         if self.path == '/api/art/refresh':
             self.serve_artwork(form,bool(password_hash),True)
@@ -3548,6 +3555,9 @@ class Handler(BaseHTTPRequestHandler):
                 content = models_card.render_models_page(
                     models_card.load_status(CONFIG), SCAN_TOKEN, data["ui_language"],
                     requested=query.get("requested", [""])[0])
+                import translation_settings
+                content += translation_settings.render(DATABASE, SCAN_TOKEN, data['ui_language'],
+                                                       query.get('draft', [''])[0])
                 page_title, active_nav = t("page_title_settings_models", data["ui_language"]), "settings:models"
             elif path == "/settings/log":
                 try:

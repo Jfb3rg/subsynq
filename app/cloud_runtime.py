@@ -188,10 +188,10 @@ def package(qwen_source=None):
             'gateway_hook':source_file('cloud_runtime_gateway.py')}
 
 
-def request(base, path, data=None, headers=None, *, timeout=900, accept='ok'):
+def request(base, path, data=None, headers=None, *, timeout=900, accept='ok', opener=None):
     req = urllib.request.Request(base+path,data=data,headers=headers or {})
     try:
-        with urllib.request.urlopen(req,timeout=timeout) as response:
+        with (opener or urllib.request.urlopen)(req,timeout=timeout) as response:
             result = json.load(response)
     except urllib.error.HTTPError as error:
         try:
@@ -223,6 +223,16 @@ def reader_records():
 def verified_readers(base):
     readers = request(base,'/full/models',b'').get('readers')
     return {name for name, ready in readers.items() if ready is True} if isinstance(readers,dict) else set()
+
+
+def text_identity(base, model, *, timeout=10):
+    """What the rented server's own text engine says about one model in the active plan. See ai/translation_identity.py."""
+    import time
+    from functools import partial
+    from translation_recovery import open_request
+    return request(base,'/full/text-identity',json.dumps({'model':model}).encode(),
+                   {'Content-Type':'application/json'},timeout=timeout,
+                   opener=partial(open_request, deadline=time.monotonic()+timeout))
 
 
 def prepare_reader(base, reader):

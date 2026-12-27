@@ -6,6 +6,13 @@ De äldre posterna nedan beskriver läget vid respektive version. Senare
 rättelser gäller framför äldre slutsatser. Detta är inte en fullständig lista
 över varje version; mellanliggande ändringar finns i Git-historiken.
 
+## 0.8.585
+
+* Två val på modellsidan styr återanvändning av översättningsutkast och väntan vid tillfälliga motorfel. Båda är avstängda från början.
+* En pausad alternativmodell redovisas på de rader som berörs. Ett tomt extrasvar för en delad mening lämnar de enskilda svaren för granskning.
+* När den engelska översättningen pågår visar kön att den svenska undertexten är klar.
+* Lokala jobb väntar om föregående modell inte har bekräftats avlastad. En tillfälligt osäker molnsession måste bekräftas på nytt innan översättningen fortsätter.
+
 ## 0.8.584
 
 * Rättade ett fel som kunde stoppa textningen när två ljudfönster gav samma ord men något olika tider. SubSynq kan nu välja ett uppmätt tidsintervall som passar båda orden. Kontrollen av motstridiga ord och överlapp finns kvar.

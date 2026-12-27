@@ -41,6 +41,8 @@ from faster_whisper.audio import decode_audio
 from faster_whisper.vad import VadOptions, get_speech_timestamps as local_speech_timestamps
 
 sys.path.insert(0, '/app')
+import local_engine_guard
+import translation_session
 from selected_audio import CLOCK_FILTER
 import subtitle_publication as publication
 from asr_windows import (replace_outvoted_single_readings, replace_one_word_outvoted, replace_outvoted_word, plan_lead_word_probes, refine_starts, corroborate_rescue, correct_rescue_onset_drift,
@@ -575,7 +577,7 @@ V2_FRAGMENT_ENABLED = os.environ.get('SUBSYNQ_WHISPER_V2_FRAGMENT_ENABLED', '0')
     '0', 'false', 'no', 'off')
 GPU_WAIT_SECONDS = max(15, int(os.environ.get('SUBSYNQ_GPU_WAIT_SECONDS', '180')))
 ALLOWED_ROOTS = tuple(Path(path) for path in ('/tv', '/movies', '/extra'))
-VERSION = '0.8.584'
+VERSION = '0.8.585'
 CONFIG = Path('/config')
 # Downloading ~20 GB of models onto a fresh server takes far longer than a bare image start.
 CLOUD_CHAIN_SPINUP_SECONDS = 2700
@@ -661,6 +663,10 @@ class ReviewTransportError(RuntimeError):
 
 class ReviewTimeout(ReviewTransportError):
     pass
+
+
+class ReviewEngineHeld(ReviewTimeout):
+    """The local engine's unload is unsettled. Like a timeout it ends optional review for this target: no more inference on top of it."""
 
 
 class OutputTruncated(RuntimeError):
@@ -879,6 +885,7 @@ def claim_job(only_deletes=False, *, wait_local=False):
             eligible = f" AND (status='delete_queued' OR NOT ({waiting}))"
             parameters.extend((default_mode, *waiting_modes))
         if STANDARD_PIPELINE and wait_local and not only_deletes:
+            waiting_message = local_engine_guard.MESSAGES.get(wait_local, WAITING_FOR_MODELS_MESSAGE)
             # Auto follows a ready/starting session. Interrupted CPU retries stay local.
             local_modes = ['cpu', 'local-gpu']
             if not ready and 'auto' not in waiting_modes:
@@ -889,8 +896,7 @@ def claim_job(only_deletes=False, *, wait_local=False):
             db.execute(f"""UPDATE subtitle_jobs SET message=?,updated_at=?
                            WHERE status IN ('queued','restart_queued') AND ({local})
                            AND COALESCE(message,'') != ?""",
-                       (WAITING_FOR_MODELS_MESSAGE, stamp(), default_mode, *local_modes,
-                        WAITING_FOR_MODELS_MESSAGE))
+                       (waiting_message, stamp(), default_mode, *local_modes, waiting_message))
             eligible += f" AND (status='delete_queued' OR NOT ({local}))"
             parameters.extend((default_mode, *local_modes))
         row = db.execute(f"""SELECT * FROM subtitle_jobs
@@ -5524,7 +5530,9 @@ def call_ollama(request):
                                             device=device, cloud=cloud, value=BATCH_TRIAL)
     gate = getattr(MODEL_JOB, 'review_validation', None)
     deferred = gate is not None and gate[0] is original
-    key = call_cache_key(request, validated=deferred)
+    base_session = translation_session.specialist._draft.get()
+    base_query = base_session and base_session.active and request.get('keep_alive') != 0
+    key = None if base_query else call_cache_key(request, validated=deferred)
     if key is not None:
         key = (key, getattr(MODEL_JOB, 'device', None), getattr(MODEL_JOB, 'attempt', None),
                getattr(MODEL_JOB, 'phase', None), revision, performance.current_role(),
@@ -5572,7 +5580,8 @@ def call_ollama(request):
             if deferred and all(type(i) is int for i in seen) and (
                     min(seen) < 0 or sum(seen) > limits.get('num_ctx',float('inf'))):
                 raise OutputTruncated('Ofullständig granskningskontext.')
-        if measured is not None:
+        replayed = base_query and base_session.replayed
+        if measured is not None and not replayed:
             reported = result.get('prompt_eval_count')
             if type(reported) is int and reported == measured:
                 performance.add('count_exact')
@@ -5581,7 +5590,7 @@ def call_ollama(request):
                 pipeline_token_count.clear(MODEL_JOB)
                 if counting == 'exact':
                     raise RuntimeError('Förhandsräkningen skiljer sig från motorns indatamängd.')
-        if reason in ('raised', 'fits', 'verify'):
+        if not replayed and reason in ('raised', 'fits', 'verify'):
             if reason == 'fits':
                 performance.add('ctx_fits')
             evidence = context_policy.check_response(result, request, strict_engine=True,
@@ -5637,6 +5646,20 @@ def send_ollama(request):
         return _send_ollama(request)
 
 
+def local_engine_step(action, *failures):
+    """One step of the local hold. Only optional review turns the named failures into a missing review; the hold itself stays."""
+    try:
+        return action()
+    except failures as error:
+        if getattr(MODEL_JOB, 'optional_review', False) is not True:
+            raise
+        if getattr(MODEL_JOB, 'job_id', None) is not None:
+            check_cancelled(MODEL_JOB.job_id)
+        if isinstance(error, TimeoutError) or isinstance(getattr(error, 'reason', None), TimeoutError):
+            performance.add('timeouts')
+        raise ReviewEngineHeld('Granskningen uteblev. Den lokala motorns avlastning är inte bekräftad.') from error
+
+
 def _send_ollama(request):
     import comparison_budget
 
@@ -5674,6 +5697,22 @@ def _send_ollama(request):
         if getattr(MODEL_JOB, 'job_id', None) is not None:
             check_cancelled(MODEL_JOB.job_id)
         require_text_model(request.get('model'))
+
+    def still_owned():
+        still_allowed()
+        job_id = getattr(MODEL_JOB, 'job_id', None)
+        owner = _CLAIMS.get(claim_key(job_id))
+        if owner:
+            with contextlib.closing(sqlite3.connect(DATABASE, timeout=1)) as db:
+                if not job_attempts.owns(db, job_id, owner):
+                    raise JobSuperseded('Jobbet har tagits över av ett senare försök')
+    session = translation_session.specialist._draft.get()
+    if session and session.active and request.get('keep_alive') != 0:
+        if gated:
+            request = {**request, 'options':{**request.get('options',{}), 'num_gpu':999}}
+        replay = session.lookup(request, actual)
+        if replay is not None:
+            return replay
     if getattr(MODEL_JOB, 'job_id', None) is not None and request.get('keep_alive') != 0:
         check_cancelled(MODEL_JOB.job_id)
         previous = getattr(MODEL_JOB, 'active_model', None)
@@ -5681,6 +5720,19 @@ def _send_ollama(request):
         if previous and previous != requested and shown_model_name(previous) != actual:
             call_ollama({'model': previous, 'keep_alive': 0})
         MODEL_JOB.active_model = requested
+    local_guard = getattr(MODEL_JOB, 'guard_local', False) is True and not device.startswith('cloud-') and not cloud_base_url()
+    if local_guard and request.get('keep_alive') == 0:
+        return local_engine_step(
+            lambda: local_engine_guard.release(DATABASE, TRANSLATE_URL, request['model'], time.monotonic()+30),
+            local_engine_guard.EngineHeld, OSError, http.client.HTTPException, ValueError)
+    if session and session.active and request.get('keep_alive') != 0:
+        return session.send(request, actual)
+    if local_guard:
+        # Errors from the check itself (paused model, lost claim, unreadable settings) are never a missing review.
+        local_engine_step(
+            lambda: local_engine_guard.mark(DATABASE, TRANSLATE_URL, request.get('model',MODEL_NAME),
+                                            check=still_owned, deadline=time.monotonic()+local_engine_guard.BUSY_SECONDS),
+            local_engine_guard.EngineHeld)
     payload = json.dumps(request, ensure_ascii=False).encode()
     last_error = None
     for attempt in range(3):
@@ -9858,11 +9910,13 @@ def translate_and_review(job, rows, *, announce=lambda stage: None):
         changed = {row['id'] for row in rows if prepared.get(row['id']) != row['source']}
         if changed:
             restore_source_punctuation(rows, source_punctuation_call, only_ids=changed)
-    translated = translate(job, rows)
+    with translation_session.base(sys.modules[__name__], job, 'sv'):
+        translated = translate(job, rows)
     check_cancelled(job['id'])
     announce('review')
     try:
-        review_and_save_translation(job, translated)
+        with translation_session.reviewing(sys.modules[__name__], job, 'sv'):
+            review_and_save_translation(job, translated)
         return translated
     except (SourceQualityError, TranslationReviewResponseError) as first_error:
         refused = refused_translations(job)
@@ -10199,16 +10253,19 @@ def alternative_translators(job):
         return []
 
     def ask(request):
-        from model_pause import require, ModelPaused
+        from model_pause import require, ModelPaused, ModelStatusUnknown
         try:
             require('/config', name=name)
-        except ModelPaused:
+        except (ModelPaused, ModelStatusUnknown):
             return None
         try:
             return call_ollama(request)
         except JobCancelled:
             raise
         except (RuntimeError, OutputTruncated, ValueError) as error:
+            if translation_session.specialist._draft.get() is not None:
+                # A lease, model identity or owner failure is binding for the entire base pass.
+                raise
             print(f'VARNING: {name} kunde inte ge en ny formulering och hoppas över: {error!r}'[:300], flush=True)
             return None
     return [(name, ask)]
@@ -11080,6 +11137,7 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
                            verified_edits=reviewed)
     job['_english_requested'] = include_english_subtitle()
     output = write_srt(job, media, translated)
+    translation_session.discard(sys.modules[__name__], job, 'sv')
     performance.milestone('srt_ms')
     skipped = job.get('qwen_skipped_windows', [])
     note = (f' · Qwen hoppade över {len(skipped)} osäkra tidsfönster '
@@ -11161,22 +11219,24 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
                 raise FileExistsError('Befintlig engelsk undertext skyddades.')
             # An open English conflict is only the English target's concern. Do not translate what cannot be saved.
             publication.language_settled(DATABASE, media, 'en')
-            update_job(job['id'], 'translating', 100, f'Klar · {len(rows)} repliker{note} · '
-                       'översätter även till engelska',
+            update_job(job['id'], 'translating', 98, f'Svensk text klar · engelska 0 av {len(rows)}',
                        model=f'Engelsk översättning med {active_gemma_models()[0]}')
             MODEL_JOB.phase = 'english_translation'
-            english_rows = translate(job, rows, target_key='en', target_language='English')
+            with translation_session.base(sys.modules[__name__], job, 'en'):
+                english_rows = translate(job, rows, target_key='en', target_language='English')
             check_cancelled(job['id'])
             MODEL_JOB.phase = 'english_final_review'
-            review_and_save_translation(job, english_rows, target_key='en', target_language='English')
+            with translation_session.reviewing(sys.modules[__name__], job, 'en'):
+                review_and_save_translation(job, english_rows, target_key='en', target_language='English')
             check_cancelled(job['id'])
             write_srt(job, media, english_rows, target_key='en')
+            translation_session.discard(sys.modules[__name__], job, 'en')
             note += ' · engelsk undertext skapad'
         except FileExistsError:
             note = ' · engelsk undertext fanns redan' + note
         except JobCancelled:
             raise
-        except (SourceQualityError, RuntimeError, ValueError, OSError) as error:
+        except (SourceQualityError, RuntimeError, ValueError, OSError, sqlite3.Error) as error:
             # ValueError: the shared final SRT check refused the English cues; no English file was written.
             note = f' · engelsk undertext underkändes: {error}' + note
             from speech_coverage import for_target
@@ -11388,6 +11448,7 @@ def main():
         threading.Thread(target=model_downloads.run_forever, daemon=True).start()
     last_probe = time.monotonic()
     last_waiting_note = 0.0
+    draft_sweep = 0
     while True:
 
         if pending_storage and time.monotonic() >= retry_storage:
@@ -11407,7 +11468,12 @@ def main():
             continue
         try:
             if STANDARD_PIPELINE:
-                job = claim_job(wait_local=model_downloads is not None and model_downloads.waiting_for_core())
+                if time.monotonic() >= draft_sweep:
+                    quietly('drafts', translation_session.maintain, sys.modules[__name__])
+                    draft_sweep = time.monotonic() + 30
+                blocked = local_engine_guard.waiting(DATABASE, TRANSLATE_URL, MODEL_JOB)
+                job = claim_job(wait_local=blocked or (
+                    model_downloads is not None and model_downloads.waiting_for_core()))
             else:
                 job = claim_job(only_deletes=waiting_for_models)
         except sqlite3.OperationalError as error:
@@ -11431,6 +11497,7 @@ def main():
         if _CONTROL:
             _CONTROL.busy=True
         MODEL_JOB.job_id = job['id']
+        MODEL_JOB.guard_local = STANDARD_PIPELINE
         job['_budgeted_comparisons'] = True
         MODEL_JOB.used = False
         MODEL_JOB.active_model = None
@@ -11452,6 +11519,7 @@ def main():
             preflight_job(job)
             if job['status'] == 'restart_queued':
                 update_job(job['id'], 'transcribing', 1, 'Kör om · befintlig text behålls tills den nya är klar')
+            MODEL_JOB.device = preference
             prepare_asr_job()
             health, use_gpu = select_job_hardware(job, preference)
             MODEL_JOB.device = 'cpu' if preference == 'cpu' else preference
@@ -11604,6 +11672,8 @@ def main():
             quietly('models', finish_model_job, job['id'])
             quietly('performance', performance.finish, DATABASE)
             if STANDARD_PIPELINE:
+                MODEL_JOB.guard_local = False
+                draft_sweep = 0
                 cpu_recovery.clear_finished(DATABASE, job['id'])
                 try:
                     import source_audit_report

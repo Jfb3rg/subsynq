@@ -1,9 +1,12 @@
+import contextvars
 import hashlib
+import json
 import os
 import re
 
 import language_registry
 from language_registry import macro, same_language, translation_support
+from model_pause import ModelPaused, ModelStatusUnknown
 from speech_timing import boundary_between
 
 from subtitle_layout import WORD_MARKS
@@ -200,6 +203,27 @@ def same_utterance(left, right):
     return a[0] == b[0] and b[1] == a[1] + 1 and 0 <= gap <= .08
 
 
+_draft = contextvars.ContextVar('translation_draft', default=None)
+
+# Unlike retry evidence this projection excludes random reading and word IDs.
+_MARK_FIELDS = ('id', 'start', 'end', 'source', 'source_reader', 'source_revision',
+                'source_language', 'source_language_raw', 'source_language_basis',
+                'confirmed_language', 'asr_source_sha256', 'source_unclear',
+                'source_disputed', 'speaker', 'speaker_id', 'speaker_verified',
+                'track', 'audio_track', 'clip_boundary', 'break_before', 'break_after',
+                'source_pause', 'pause_word_uncertain', 'source_warning', 'source_punctuation')
+
+
+def stable_reference(row):
+    view = {k: row[k] for k in _MARK_FIELDS if k in row}
+    for key in ('words', 'asr_words', 'pause_words', 'confirmed_source_words'):
+        if isinstance(row.get(key), list):
+            view[key] = [{k: w[k] for k in ('text', 'word', 'start', 'end', 'speaker', 'language')
+                          if k in w} if isinstance(w, dict) else w for w in row[key]]
+    return hashlib.sha256(json.dumps(['cue-v1',view], sort_keys=True, ensure_ascii=False,
+                                     allow_nan=False).encode()).hexdigest()
+
+
 def occurrence(rows, index, first, last):
     from speech_intervals import speaker_support
     from translation_retry_evidence import identity
@@ -208,7 +232,12 @@ def occurrence(rows, index, first, last):
     if who is not None:
         who = hashlib.sha256(repr(who).encode()).hexdigest()[:8]
     gap = round(1000 * (r['start'] - rows[index-1]['end'])) if index and 'start' in r and 'end' in rows[index-1] else None
-    mark = hashlib.sha256(repr([identity(x) for x in rows[first:last+1]]).encode()).hexdigest()[:16]
+    state = _draft.get()
+    window = rows[first:last+1]
+    if state is not None and state.stable:
+        mark = hashlib.sha256(('v1:' + ''.join(state.refs[x['id']] for x in window)).encode()).hexdigest()[:16]
+    else:
+        mark = hashlib.sha256(repr([identity(x) for x in window]).encode()).hexdigest()[:16]
     return (f"Translate line {index-first+1} of {last-first+1} only. "
             f"ID={r['id']} voice={who} pause_ms={gap} uncertain={int(bool(r.get('source_unclear')))} ref={mark}")
 
@@ -527,13 +556,16 @@ def translate_rows(rows, *, model, target_key, target_language,
             else:
                 blocked.append({**support, 'id': row['id'], 'source_raw': raw, 'language_basis': basis[row['id']]})
     stopped = {item['id'] for item in blocked}
+    state = _draft.get()
+    if state is not None:
+        state.prepare(context_rows or rows, languages, basis, given, model)
     names = person_name_references(context_rows) if context_rows and target_key == 'sv' else {}
     passage = [] if reuse_prefix else None
     done = {}                  # id -> the translation made in this call (the start of a cut sentence is known when its continuation is translated)
-    for row in rows:
+    def process(row):
         cancelled()
         if row['id'] in stopped:
-            continue
+            return
         source = languages[row['id']]
         name, ask, support = routes[row['id']]
         row = {**row, 'translation_source_language': source}
@@ -548,7 +580,8 @@ def translate_rows(rows, *, model, target_key, target_language,
         if source == target:
             result.append({**decide('source_copy', 0, row['source']), target_key: row['source']})
             done[row['id']] = row['source']
-            continue
+            if state: state.finished(copy=True)
+            return
         metadata = None
         calls = 0
         if target == 'sv' and source in ('en', 'fr') and context_rows is not None:
@@ -558,21 +591,30 @@ def translate_rows(rows, *, model, target_key, target_language,
                     and not any(normalized(row['source']) == normalized(old) for old in previous)):
                 text = row['source'].strip()
                 done[row['id']] = text
+                if state: state.finished(copy=True)
                 result.append({**decide('verified_address', 0, text), target_key: text, 'translation_context': {'mode': 'verified_address'}})
-                continue
+                return
         if context_rows is not None:
             request, metadata = context_request(name, row, source, target, context_rows, positions,
                                                 languages, rejected=previous, passage=passage, fixed=fixed)
         else:
             request = build_request(name, row['source'], source, target, rejected=previous)
-        response = ask(request)
+        if state and name != model:
+            state.check_block()  # A primary model pause must not be assigned to an alternative.
+        try:
+            response = (state.query(ask, request, row, metadata, row['source'], 'single')
+                        if state else ask(request))
+        except (ModelPaused, ModelStatusUnknown):
+            if name == model:
+                raise
+            response = None
         calls += 1
         if response is None and name != model:
             # The permitted alternative is paused or not installed. No other translator may take the pair.
             blocked.append({**support, 'id': row['id'], 'source_raw': given[row['id']], 'language_basis': basis[row['id']],
                             'allowed': False, 'status': 'unavailable', 'reason': 'translator_unavailable'})
             stopped.add(row['id'])
-            continue
+            return
         text = complete_answer(response, row['source'])
         if text is None:
             raise TranslationRejected(f"TranslateGemma gav inget komplett svar för rad {row['id']}.")
@@ -582,7 +624,14 @@ def translate_rows(rows, *, model, target_key, target_language,
         if fragment == 'before' and not previous and context_rows is not None:
             start_row = context_rows[positions[row['id']] - 1]
             if start_row['id'] in done:
-                whole = ask(build_request(name, f"{start_row['source'].strip()} {row['source'].strip()}", source, target))
+                joined = f"{start_row['source'].strip()} {row['source'].strip()}"
+                pair = build_request(name, joined, source, target)
+                try:
+                    whole = (state.query(ask, pair, row, metadata, joined, 'pair') if state else ask(pair))
+                except (ModelPaused, ModelStatusUnknown):
+                    if name == model:
+                        raise
+                    whole = None
                 calls += 1
                 whole_text = complete_answer(whole, f"{start_row['source']} {row['source']}")
                 rest = continuation_from_joined(done[start_row['id']], whole_text) if whole_text else None
@@ -632,8 +681,15 @@ def translate_rows(rows, *, model, target_key, target_language,
                 text = corrected
                 metadata = {**(metadata or {}), 'swedish_grammar_repaired': True}
         done[row['id']] = text
+        if state: state.finished()
         result.append({**decide('model', calls, text), target_key: text,
                        **({'translation_context': metadata} if metadata is not None else {})})
+
+    if state:
+        state.run_rows(rows, process, result, done, passage)
+    else:
+        for row in rows:
+            process(row)
     if blocked:
         raise UnsupportedTranslation(blocked_message(blocked, target_key, len(result)), blocked, result)
     return result
