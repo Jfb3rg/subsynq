@@ -28,19 +28,6 @@ def source_file(name):
 
 
 def without_trials(source):
-    class StandaloneChild(ast.NodeTransformer):
-        def visit_If(self, node):
-            if (isinstance(node.test, ast.Name) and node.test.id == 'meter'
-                    or any(isinstance(n, ast.Constant) and n.value in ('SUBSYNQ_QWEN_PERF', 'SUBSYNQ_QWEN_PERF_FILE')
-                           for n in ast.walk(node.test))):
-                return None
-            return self.generic_visit(node)
-
-        def visit_IfExp(self, node):
-            if isinstance(node.test, ast.Name) and node.test.id == 'meter':
-                return node.orelse
-            return self.generic_visit(node)
-
     class Ordinary(ast.NodeTransformer):
         def visit_ImportFrom(self, node):
             # The two standalone services have NumPy, but no installed extension.
@@ -61,7 +48,9 @@ def seconds(x):
             if node.name in ('pinned_primary','pair_ready'):
                 return None
             if node.name in ('child_main','run_child'):
-                node = StandaloneChild().visit(node)
+                # The bootstrap pins SEQUENTIAL=0, so only the extension's own routes start a child, and their
+                # code never reaches an ordinary installation. Same HTTP 500, without shipping the dead process code.
+                node.body = ast.parse("raise RuntimeError('Molnruntimen saknas.')").body
             if node.name == 'do_POST' and any(isinstance(n,ast.Name) and n.id=='pair_ready' for n in ast.walk(node)):
                 node.body = ast.parse('return self.ordinary_post()').body
             return self.generic_visit(node)
@@ -116,6 +105,30 @@ def resident_service(source):
     return ast.unparse(ast.fix_missing_locations(tree)) + '\n'
 
 
+def split_gateway(source):
+    """(gateway, module): function bodies the specialist boot script has no room for travel in the checksummed runtime.
+    serialize_segments already needed that runtime (word_times). The sampling behind the two reports stays in the
+    gateway and runs from the start; until the runtime is installed /pressure answers with version and age only and
+    /vram that it has no report."""
+    tree = ast.parse(source)
+    early = {'pressure_report':"{'version':1,'age_ms':0}", 'report':"{'enabled':False}", 'serialize_segments':None}
+    moved = []
+    for scope in [tree] + [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'VramMonitor']:
+        for item in scope.body:
+            if isinstance(item, ast.FunctionDef) and item.name in early:
+                moved.append(copy.deepcopy(item))
+                load, answer = f'from cloud_pressure import {item.name} as fn\n', early[item.name]
+                if answer:
+                    load = f'try:\n    {load}except ImportError:\n    return {answer}\n'
+                # The function keeps the running service's globals: its file reader and its latest sample.
+                item.body = ast.parse(load+'from types import FunctionType\nreturn FunctionType(fn.__code__,globals())('
+                                      +','.join(a.arg for a in item.args.args)+')').body
+    if sorted(item.name for item in moved) != sorted(early):
+        raise ValueError('Molntjänstens flyttbara funktioner saknas.')
+    return (ast.unparse(ast.fix_missing_locations(tree))+'\n',
+            ast.unparse(ast.Module(body=moved,type_ignores=[]))+'\n')
+
+
 def package(qwen_source=None):
     source = qwen_source if qwen_source is not None else source_file('qwen_asr_service.py')
     tree = ast.parse(resident_service(source))
@@ -161,6 +174,7 @@ def package(qwen_source=None):
                                   ','.join(params)+')').body
     files = {'cloud_inference.py':ast.unparse(ast.Module(body=inference,type_ignores=[]))+'\n',
              'cloud_children.py':ast.unparse(ast.fix_missing_locations(ast.Module(body=children,type_ignores=[])))+'\n',
+             'cloud_pressure.py':split_gateway(source_file('cloud_cpu_service.py'))[1],
              'cloud_full_track.py':source_file('cloud_full_track.py'),
              'cloud_operations.py':source_file('cloud_operations.py'),
              'resident_asr.py':source_file('resident_asr.py'),
@@ -179,7 +193,7 @@ def package(qwen_source=None):
              'ctc_specialists.py':source_file('ctc_specialists.py'),
              'ctc_model_files.json':source_file('ctc_model_files.json'),
              'cloud_readers.json':(Path(__file__).resolve().parent/'reader_files.json').read_text()}
-    names = {'cloud_full_track.py', 'cloud_operations.py', 'resident_asr.py', 'service_pair.py', 'memory_pressure.py', 'parakeet_process.py', 'full_track_whisper.py', 'cloud_children.py', 'cloud_inference.py', 'cloud_readers.json', 'forced_alignment.py', 'word_times.py', 'ctc_specialists.py', 'ctc_model_files.json', 'sensevoice.py', 'sensevoice_files.json', 'qwen_languages.py', 'requirements-ruamel-clib.txt', 'cloud_mrx.py', 'mrx_audio.py'}
+    names = {'cloud_pressure.py', 'cloud_full_track.py', 'cloud_operations.py', 'resident_asr.py', 'service_pair.py', 'memory_pressure.py', 'parakeet_process.py', 'full_track_whisper.py', 'cloud_children.py', 'cloud_inference.py', 'cloud_readers.json', 'forced_alignment.py', 'word_times.py', 'ctc_specialists.py', 'ctc_model_files.json', 'sensevoice.py', 'sensevoice_files.json', 'qwen_languages.py', 'requirements-ruamel-clib.txt', 'cloud_mrx.py', 'mrx_audio.py'}
     if set(files) != names:
         raise ValueError('Fel filuppsättning för molnet.')
     payload = json.dumps(files,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
@@ -188,7 +202,10 @@ def package(qwen_source=None):
             'gateway_hook':source_file('cloud_runtime_gateway.py')}
 
 
-def request(base, path, data=None, headers=None, *, timeout=900, accept='ok', opener=None):
+def request(base, path, data=None, headers=None, *, timeout=None, accept='ok', opener=None):
+    """`timeout` is per socket operation: the manifest check and file transfer have separate limits."""
+    if timeout is None:
+        timeout = cloud_operation.STATUS_TIMEOUT if path == '/full/models' else getattr(data,'timeout',900)
     req = urllib.request.Request(base+path,data=data,headers=headers or {})
     try:
         with (opener or urllib.request.urlopen)(req,timeout=timeout) as response:
@@ -235,25 +252,58 @@ def text_identity(base, model, *, timeout=10):
                    opener=partial(open_request, deadline=time.monotonic()+timeout))
 
 
-def prepare_reader(base, reader):
-    record = reader_records().get(reader)
-    if record is None:
-        raise ValueError('Okänd molnspecialist.')
-    if reader in verified_readers(base):
-        return
-    # The whole set is checked before the first byte is sent, so a half-downloaded reader never starts a transfer.
-    found = model_files.problems(record, content=True)
+def unsent_files(base, reader, record):
+    """The files this very server has not verified, by name and SHA256. Asked anew each time, so nothing is carried over to another
+    server or another revision. Every file to send is checked here first: a half-downloaded reader never starts a transfer."""
+    answer = request(base,'/full/models',b'')
+    readers, files = answer.get('readers'), answer.get('files')
+    if isinstance(readers,dict) and readers.get(reader) is True:
+        return {}
+    held = files.get(reader) if isinstance(files,dict) else None
+    held = held if isinstance(held,dict) else {}
+    # No complete reader but no missing file either is a contradiction: send everything.
+    unsent = {name:spec for name,spec in record['files'].items() if held.get(name) != spec['sha256']} or dict(record['files'])
+    found = model_files.problems(dict(record,files=unsent), content=True)
     if found:
         labels = {'missing':'saknas','size':'fel storlek','content':'fel innehåll'}
         raise RuntimeError('Språkspecialistens lokala modellfiler är inte klara: '
                            +', '.join(f'{name} ({labels[kind]})' for name,kind in found.items())+'.')
-    for name,spec in record['files'].items():
-        path = Path(record['local_path'])/name
-        with path.open('rb') as source:
-            result = request(base,'/full/model/'+reader+'/'+name,source,
-                             {'Content-Type':'application/octet-stream','Content-Length':str(spec['bytes'])})
+    return unsent
+
+
+def prepare_reader(base, reader, *, check=None):
+    """Send the files the server lacks. `check` raises when the job must stop; without it the one from cloud_operation.watch() is
+    used. It is asked before every file and about once a second during a transfer, and its exception reaches the caller unchanged.
+
+    A broken connection is followed by a new question about what arrived, UPLOAD_ATTEMPTS failures in all. A refusal is final."""
+    record = reader_records().get(reader)
+    if record is None:
+        raise ValueError('Okänd molnspecialist.')
+    stop = cloud_operation.Stop(check)
+    unsent, failures = None, 0
+    while unsent is None or unsent:
+        stop(force=True)
+        try:
+            if unsent is None:
+                unsent = unsent_files(base,reader,record)
+                continue
+            name,spec = next(iter(unsent.items()))
+            with (Path(record['local_path'])/name).open('rb') as source:
+                result = request(base,'/full/model/'+reader+'/'+name,cloud_operation.Upload(source,stop),
+                                 {'Content-Type':'application/octet-stream','Content-Length':str(spec['bytes'])})
+        except CloudRequestError as error:
+            if stop.raised is not None:
+                raise stop.raised
+            failures += 1
+            # None: no answer arrived. 502 and 504 come from a proxy in front of the server, never from the server itself.
+            if error.code not in (None,502,504) or failures >= cloud_operation.UPLOAD_ATTEMPTS:
+                raise
+            stop.wait(failures)
+            unsent = None
+            continue
         if result.get('sha256') != spec['sha256']:
             raise RuntimeError('Molnspecialistens överförda modellfil har fel SHA256.')
+        del unsent[name]
 
 
 def music_payload(windows):

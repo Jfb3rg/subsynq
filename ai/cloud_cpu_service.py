@@ -7,6 +7,7 @@ ger 404. Bakom grinden körs hela AI-kedjan på serverns CPU eller GPU
 - `/<token>/transcribe`  Whisper large-v3 (faster-whisper; int8 på CPU, float16 på CUDA), körs här.
 - `/<token>/qwen/...`    vidarebefordras till qwen_asr_service.py (CPU).
 - `/<token>/ollama/...`  vidarebefordras till Ollama (Gemma-modellerna).
+- `/<token>/pressure`    minne just nu för servern, hela lånets cgroup och grafikkortet (version 1).
 - `/<token>/health`      `ready` först när ALLA tre backender svarar, minnet räcker och
                          (CUDA) en GPU med tillräckligt VRAM faktiskt finns.
 
@@ -23,6 +24,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import ssl
 import subprocess
 import tempfile
@@ -114,26 +116,51 @@ def configure_vad():
 
 
 
+def read_numbers(path):
+    """Whole numbers by name from a /proc or cgroup file, `kB` as bytes. A bare number is named "",
+    a pressure line gives its `total`. Anything else (`max`, a missing file) is left out."""
+    try:
+        with open(path, encoding="ascii") as source:
+            return {name: int(value) * (1024 if unit else 1) for name, value, unit in
+                    re.findall(r"^(\S*?)(?::| .*=)? *(\d+)( kB)?$", source.read(), re.M)}
+    except (OSError, ValueError):
+        return {}
+
+
 def available_memory_bytes():
     """Smallest of the machine's RAM and the container's memory limit."""
-    limits = []
-    try:
-        with open("/proc/meminfo", encoding="ascii") as meminfo:
-            for line in meminfo:
-                if line.startswith("MemTotal:"):
-                    limits.append(int(line.split()[1]) * 1024)
-                    break
-    except (OSError, ValueError, IndexError):
-        pass
+    limits = [read_numbers("/proc/meminfo").get("MemTotal")]
     for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
-        try:
-            with open(path, encoding="ascii") as limit:
-                value = limit.read().strip()
-            if value.isdigit() and int(value) < 1 << 60:
-                limits.append(int(value))
-        except OSError:
-            pass
-    return min(limits) if limits else None
+        limits.append(read_numbers(path).get(""))
+    return min((value for value in limits if value is not None and value < 1 << 60), default=None)
+
+
+def pressure_report():
+    """What this server measures right now, only whole numbers; a value it cannot vouch for is left out.
+    Reads files and the VRAM monitor's own latest sample: starts nothing and counts as no work.
+    `age_ms` is the age of the oldest value in the answer."""
+    started, sample = time.monotonic(), card
+    host = read_numbers("/proc/meminfo")
+    report = {"available": host.get("MemAvailable"), "total": host.get("MemTotal")}
+    group = "/sys/fs/cgroup/memory."
+    current = read_numbers(group + "current").get("")
+    # The machine's root group has memory.stat but no memory.current: its numbers are not this rental's.
+    if current is not None:
+        events, stat = read_numbers(group + "events"), read_numbers(group + "stat")
+        report.update(current=current, limit=read_numbers(group + "max").get(""),
+                      psi=read_numbers(group + "pressure").get("some"))
+        for name in ("anon", "file"):
+            report[name] = stat.get(name)
+        for name in ("high", "max", "oom", "oom_kill"):
+            report[name] = events.get(name)
+    # With several cards nothing says which one the models use, and an old sample says nothing about now.
+    match = sample and started - sample[0] <= 3 and re.fullmatch(r"\d+, *(\d+), *(\d+)\s*", sample[1])
+    if match:
+        report.update(group_age_ms=int((time.monotonic()-started)*1000), gpu_seq=int(sample[0]*1000))
+        started = min(started, sample[0])
+        report["vram_total"], report["vram_free"] = [int(value) * 1024 ** 2 for value in match.groups()]
+    return {"version": 1, "age_ms": int((time.monotonic() - started) * 1000),
+            **{name: value for name, value in report.items() if value is not None}}
 
 
 def whisper_arguments():
@@ -144,24 +171,33 @@ def whisper_arguments():
 
 
 def gpu_info():
-    """(name, total VRAM in bytes) of the first NVIDIA GPU, or None if there is none."""
+    """(name, total VRAM in bytes) of the first NVIDIA GPU, None if absent, () if the query timed out."""
     try:
         output = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=15, check=True).stdout
+            capture_output=True, text=True, timeout=3, check=True).stdout
         name, memory = [part.strip() for part in output.splitlines()[0].rsplit(",", 1)]
         return name, int(float(memory)) * 1024 ** 2
+    except subprocess.TimeoutExpired:
+        return ()
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return None
 
 
+# (time before the reading, nvidia-smi's own answer) from the latest good sample, for pressure_report().
+card = None
+
+
 def vram_sample():
     """(used MiB, total MiB, [{pid, name, mib}]) of the first NVIDIA GPU, or None."""
+    global card
+    started = time.monotonic()
     try:
         overall = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total,memory.free", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=10, check=True).stdout
-        used, total = [int(float(part)) for part in overall.splitlines()[0].split(",")]
+        used, total = [int(float(part)) for part in overall.splitlines()[0].split(",")[:2]]
+        card = started, overall
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return None
     processes = []
@@ -318,7 +354,7 @@ def clear_whisper():
         try:
             whisper.model.unload_model()
         except Exception:
-            pass
+            whisper_state["unload_failed"] = True
     whisper = whisper_loaded = None
     gc.collect()
     return had
@@ -332,7 +368,10 @@ def release_gpu_memory():
     with whisper_lock:
         had = clear_whisper()
     answer = local_json(QWEN_PORT, "/unload?hard=1", 20, "POST")
-    result = {"whisper": had, "qwen": answer.get("restarting") if isinstance(answer, dict) else None}
+    ok = isinstance(answer, dict) and answer.get("status") == "ready" and answer.get("model_loaded") is False
+    result = {"whisper": had, "qwen": answer.get("restarting") if ok else None}
+    if whisper_state.get("unload_failed"):
+        result["whisper_error"] = True
     if isinstance(answer, dict) and answer.get('pair_protocol') == 1:
         result.update(pair_server=answer.get('pair_server'), pair_active=answer.get('pair_active'))
     return result
@@ -423,15 +462,17 @@ def log_tails(limit=3000):
 
 def health_report():
     ram = available_memory_bytes()
-    qwen = local_json(QWEN_PORT, "/health")
+    qwen = local_json(QWEN_PORT, "/health", 2)
     qwen_ready = isinstance(qwen, dict) and qwen.get("status") == "ready"
-    tags = local_json(OLLAMA_PORT, "/api/tags")
+    tags = local_json(OLLAMA_PORT, "/api/tags", 2)
     present = {item.get("name") for item in (tags or {}).get("models", []) if isinstance(item, dict)}
     missing = [name for name in REQUIRED_MODELS if name not in present]
     ollama_ready = tags is not None and not missing
     report = {
         "whisper": whisper_state["status"], "whisper_model": WHISPER_NAME, "weights_loaded": whisper is not None,
         "qwen": qwen_ready, "ollama": ollama_ready, "missing_models": missing,
+        "asr_idle": (qwen_ready and qwen.get("model_loaded") is False and not qwen.get("pair_active")
+                     and whisper is None and not whisper_state.get("unload_failed") and not whisper_lock.locked()),
         "ram_bytes": ram, "min_ram_bytes": MIN_RAM_BYTES, "device": DEVICE,
     }
     if PRIMARY_SNAPSHOT:
@@ -450,6 +491,8 @@ def health_report():
                       min_vram_bytes=MIN_VRAM_BYTES)
     if failed:
         report["status"] = "bootstrap_failed"
+    elif gpu == ():
+        report["status"] = "loading"
     elif DEVICE == "cuda" and gpu is None:
         # Never let Ollama or Qwen quietly fall back to CPU on a "GPU" rental.
         report["status"] = "no_gpu"
@@ -476,9 +519,9 @@ def parse_options(header):
         allowed = ALLOWED_OPTIONS.get(name)
         if allowed is None or not isinstance(value, allowed) or (
                 isinstance(value, bool) and bool not in allowed):
-            raise ValueError(f"Whisper-alternativet {name!r} är inte tillåtet.")
+            raise ValueError(f"Ogiltigt Whisper-val {name!r}.")
     if len(options.get("hotwords", "")) > MAX_HOTWORDS_CHARACTERS:
-        raise ValueError("Whisper-alternativet 'hotwords' är för långt.")
+        raise ValueError("För långt 'hotwords'.")
     return options
 
 
@@ -550,6 +593,8 @@ class Handler(BaseHTTPRequestHandler):
             self.forward("GET", QWEN_PORT, "/health")
         elif path == "/log":
             self.respond(200, {"status": "ok", "logs": log_tails()})
+        elif path == "/pressure":
+            self.respond(200, pressure_report())
         elif path == "/vram":
             self.respond(200, VRAM.report() if VRAM is not None else {"enabled": False})
         else:
@@ -599,7 +644,7 @@ class Handler(BaseHTTPRequestHandler):
         options = parse_options(self.headers.get("X-SubSynq-Options"))
         name = self.headers.get("X-SubSynq-Whisper-Model") or WHISPER_NAME
         if name not in ALLOWED_WHISPER_MODELS:
-            raise ValueError(f"Whisper-modellen {name!r} är inte tillåten.")
+            raise ValueError(f"Ogiltig Whisper-modell {name!r}.")
         if whisper_state["status"] != "ready":
             self.respond(503, {"status": "error", "error": f"Whisper är inte redo ({whisper_state['status']})."})
             return
@@ -637,14 +682,14 @@ def build_server(address, cert_file, key_file):
 
 if __name__ == "__main__":
     if not TOKEN or len(TOKEN) < 16:
-        raise SystemExit("SUBSYNQ_CLOUD_TOKEN saknas eller är för kort; tjänsten startas inte.")
+        raise SystemExit("Ogiltig SUBSYNQ_CLOUD_TOKEN.")
     cert_file, key_file = os.environ.get("SUBSYNQ_CLOUD_TLS_CERT"), os.environ.get("SUBSYNQ_CLOUD_TLS_KEY")
     if not cert_file or not key_file:
-        raise SystemExit("SUBSYNQ_CLOUD_TLS_CERT/KEY saknas; tjänsten startas aldrig utan kryptering.")
+        raise SystemExit("Start utan kryptering nekas.")
     server = build_server(("0.0.0.0", PORT), cert_file, key_file)
     if not DIAG_ONLY:
         threading.Thread(target=load_whisper, daemon=True).start()
         if VRAM is not None:
             VRAM.start()
-    print(f"Molntjänsten lyssnar på port {PORT} (HTTPS, {DEVICE})", flush=True)
+    print(f"HTTPS {PORT} ({DEVICE})", flush=True)
     server.serve_forever()

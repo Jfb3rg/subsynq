@@ -19,6 +19,10 @@ class VideoChanged(ValueError):
     pass
 
 
+class StorageWait(OSError):
+    """The published file cannot be inspected right now. No outcome may be stored before it can."""
+
+
 class ViewChanged(ValueError):
     pass
 
@@ -662,8 +666,13 @@ def publish(database, job, media, language, text, count, cancelled):
             _refresh(db, media, language, target, version)
         db.commit()
         # The new text is in place and registered. A leftover copy is a cleaning error, never a failed subtitle.
-        _settle_cleanup(db, _row(db, key), directory)
-        db.commit()
+        try:
+            _settle_cleanup(db, _row(db, key), directory)
+            db.commit()
+        except sqlite3.Error as error:
+            # The journal keeps the name of the copy, so the next reconciliation cleans up.
+            db.rollback()
+            print(f'VARNING: städningen efter publicering väntar på databasen ({type(error).__name__}).', flush=True)
         return target
 
 
@@ -862,12 +871,17 @@ def _resolve(db, row):
             raise ValueError('Filkonflikt vid återställning.')
 
 
-def reconcile(database):
+def reconcile(database, job_id=None):
+    """Run before queue recovery, including after a crash between exchange and commit.
+
+    A conflict is tried again only when one of the files involved has changed. Each language is settled on its own.
+    With job_id only that job's own file operations are settled, as when it ends without a restart."""
     deferred = set()
     with connection(database) as db:
         initialize(db)
         rows = db.execute("""SELECT * FROM subtitle_outputs WHERE temporary IS NOT NULL AND
-                             state IN ('staging','prepared','published','conflict')""").fetchall()
+                             state IN ('staging','prepared','published','conflict') AND (? IS NULL OR job_id=?)""",
+                          (job_id, job_id)).fetchall()
         db.commit()
         for row in rows:
             was_conflict = row['state'] == 'conflict'
@@ -887,7 +901,8 @@ def reconcile(database):
                 if was_conflict and _row(db, (row['job_id'], row['language'], row['attempt']))['state'] != 'conflict':
                     _show_conflicts(db, row['media'])
             db.commit()
-    settle_removals(database)
+    if job_id is None:
+        settle_removals(database)
     return deferred
 
 
@@ -1036,25 +1051,176 @@ def status_note(db, job_id):
     return note
 
 
+ENDED = ('completed', 'cancelled', 'failed', 'quality_failed')
+MISSING = 'Den publicerade svenska filen saknas.'
+CANCELLED_OFFLINE = 'Avbruten av användaren · den publicerade filen kunde inte kontrolleras medan lagringen var otillgänglig.'
+# Outcomes beside the file itself. They are shown on their own and never fail the text.
+SEPARATE = (' · Rapporten blev inte klar', ' · En tidigare arbetsfil återstår att städa', ' · Rapporten hann inte sparas')
+CHANGED = 'Den publicerade undertexten har ändrats.'
+
+
+def _check_published(db, row):
+    """'ok' only while the exact published text still lies beside the video it was made for.
+
+    Raises OSError when that cannot be decided yet. The path or the journal row alone proves nothing."""
+    media, target = Path(row['media']), Path(row['target'])
+    try:
+        actual = video_id(media)
+    except FileNotFoundError:
+        # An absent or empty folder is an unmounted share. Beside other files the video itself is gone.
+        with os.scandir(media.parent) as entries:
+            if not any(entries):
+                raise
+        raise VideoChanged('Videon saknas.') from None
+    if row['video']:
+        saved = proof_of(db, row['job_id'])
+        found = content_proof(media) if saved else None
+        if saved and not found:
+            raise StorageWait('Videon kan inte läsas just nu.')
+        same = found == saved if saved else (
+            actual == row['video'] or (same_metadata(actual, row['video'])
+                                       and json.loads(actual)[0] != json.loads(row['video'])[0]))
+        if not same:
+            raise VideoChanged('Videon har ändrats efter publiceringen.')
+    if os.path.lexists(target) and not stat.S_ISREG(target.lstat().st_mode):
+        raise ValueError(CHANGED)
+    current = digest(target)
+    if current == row['new_sha']:
+        return 'ok'
+    if current is not None:
+        raise ValueError(CHANGED)
+    others = [path for path in existing_targets(media, row['language']) if path != target]
+    if len(others) == 1 and stat.S_ISREG(others[0].lstat().st_mode) and digest(others[0]) == row['new_sha']:
+        # The same text under the target's other known spelling.
+        db.execute('UPDATE subtitle_outputs SET target=? WHERE job_id=? AND language=? AND attempt=?',
+                   (str(others[0]), row['job_id'], row['language'], row['attempt']))
+        return 'ok'
+    return 'missing'
+
+
+def _verify_job(db, job_id):
+    """Check the newest published file of each language. Returns what was found, per language."""
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
+    rows = cursor.execute("""SELECT * FROM subtitle_outputs o WHERE job_id=? AND state='published' AND attempt=
+                             (SELECT MAX(attempt) FROM subtitle_outputs WHERE job_id=o.job_id AND language=o.language
+                              AND state='published')""", (job_id,)).fetchall()
+    found = {}
+    # Every file is read before a conflict is marked, so unreachable storage leaves no half-made decision.
+    for row in rows:
+        try:
+            found[row['language']] = _check_published(db, row)
+        except ValueError as error:
+            found[row['language']] = error
+    for row in rows:
+        error = found[row['language']]
+        if isinstance(error, ValueError):
+            previous, db.row_factory = db.row_factory, sqlite3.Row
+            try:
+                _mark_conflict(db, row, error, 'video' if isinstance(error, VideoChanged) else 'target')
+            finally:
+                db.row_factory = previous
+            found[row['language']] = 'conflict'
+    return found
+
+
+def _ending(db, job_id, status, found):
+    """The one judgement of a job with files: (status, note), or None when nothing was published.
+
+    A verified Swedish file decides. Neither English nor a report can fail it, and cancellation stays a cancellation."""
+    note = status_note(db, job_id)
+    if not note:
+        return None
+    cancelled = status in ('cancelled', 'cancel_requested')
+    if note.startswith('Filkonflikt') or found.get('sv') == 'missing':
+        return 'cancelled' if cancelled else 'failed', MISSING if found.get('sv') == 'missing' else note
+    if found.get('en') == 'missing':
+        note = note.replace('Engelska klar', 'Engelska filen saknas')
+    if any(entry['report'] == 'pending' for entry in results(db, job_id).values() if entry['state'] == 'published'):
+        note += ' · Rapporten hann inte sparas'
+    return 'cancelled' if cancelled else 'completed', note
+
+
+def settle_end(database, job_id, status, message, owner=None):
+    """How a run that ends without a restart is stored: (status, message, path of the Swedish file or None).
+
+    Uses the same evidence as a restart. Raises StorageWait while the files cannot be inspected."""
+    with connection(database) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='subtitle_outputs'").fetchone() or not db.execute(
+                'SELECT 1 FROM subtitle_outputs WHERE job_id=?', (job_id,)).fetchone():
+            return status, message, None
+        initialize(db)
+        if owner:
+            held = db.execute('SELECT owner FROM subtitle_attempts WHERE job_id=?', (job_id,)).fetchone()
+            if not held or held[0] != owner:
+                return status, message, None      # a later attempt decides, and this one is refused by the status write
+        current = db.execute('SELECT status FROM subtitle_jobs WHERE id=?', (job_id,)).fetchone()
+        if not current or current[0] in (*ENDED, 'deleted'):
+            return status, message, None
+    if job_id in reconcile(database, job_id):
+        raise StorageWait('Filbytet kan inte kontrolleras just nu.')
+    with connection(database) as db:
+        try:
+            found = _verify_job(db, job_id)
+        except OSError as error:
+            # Reconciliation above already ruled out an outstanding file exchange.
+            # Cancellation needs no positive proof of a file and must not report one.
+            if status == 'cancelled' or current[0] == 'cancel_requested':
+                return 'cancelled', CANCELLED_OFFLINE, None
+            raise StorageWait('Den publicerade filen kan inte kontrolleras just nu.') from error
+        ending = _ending(db, job_id, status, found)
+        if not ending:
+            return status, message, None
+        result, note = ending
+        row = db.execute("""SELECT target FROM subtitle_outputs WHERE job_id=? AND language='sv' AND state='published'
+                            ORDER BY attempt DESC""", (job_id,)).fetchone()
+        path = row[0] if row and found.get('sv') == 'ok' else None
+        if status == 'completed':
+            if result != 'completed':
+                message = note
+            elif found.get('en') in ('missing', 'conflict'):
+                message = note + ' · ' + message
+            else:
+                extra = ''.join(part for part in SEPARATE if part in note)
+                message = message[:500 - len(extra)] + extra
+        elif result == 'completed':
+            message = f'{note} · Ett senare steg blev inte klart: {message}'
+        else:
+            message = f'{note} · {message}'
+        return result, message, path
+
+
 def settle_jobs(db, stamp, deferred=()):
+    """An interrupted bonus translation never restarts the entire Swedish job. Returns jobs that still wait for storage."""
     pending = db.execute("""SELECT DISTINCT j.id,j.status FROM subtitle_jobs j
                           JOIN subtitle_outputs o ON o.job_id=j.id
                           WHERE j.status IN ('transcribing','translating','verifying','writing','cancel_requested')""").fetchall()
+    waiting = set()
     for job_id, status in pending:
         if job_id in deferred:
             continue
-        note = status_note(db, job_id)
-        if not note:
+        try:
+            found = _verify_job(db, job_id)
+        except OSError:
+            if status == 'cancel_requested':
+                db.execute("""UPDATE subtitle_jobs SET status='cancelled',progress=0,message=?,updated_at=?
+                              WHERE id=? AND status='cancel_requested'""", (CANCELLED_OFFLINE, stamp, job_id))
+            else:
+                waiting.add(job_id)
             continue
-        cancelled = status == 'cancel_requested'
-        if note.startswith('Filkonflikt'):
-            result = 'failed'
-        else:
-            result = 'cancelled' if cancelled else 'completed'
+        ending = _ending(db, job_id, status, found)
+        if not ending:
+            continue
+        result, note = ending
+        if found.get('sv') == 'ok':
             if 'Engelska' not in note and not _intent(db, job_id) and status in ('translating', 'verifying'):
                 note += ' · Engelska avbruten'
-            if any(entry['report'] == 'pending' for entry in results(db, job_id).values() if entry['state'] == 'published'):
-                note += ' · Rapporten hann inte sparas'
-            note += ' · Avbruten av användaren' if cancelled else ' · Avstämd efter omstart'
+            note += ' · Avbruten av användaren' if result == 'cancelled' else ' · Avstämd efter omstart'
+        elif result == 'cancelled':
+            note += ' · Avbruten av användaren'
         db.execute("UPDATE subtitle_jobs SET status=?,progress=?,message=?,updated_at=? WHERE id=?",
                    (result, 100 if result == 'completed' else 0, note, stamp, job_id))
+        if found.get('sv') == 'ok':
+            db.execute("""UPDATE subtitle_jobs SET output_path=(SELECT target FROM subtitle_outputs WHERE job_id=?
+                          AND language='sv' AND state='published' ORDER BY attempt DESC LIMIT 1) WHERE id=?""", (job_id, job_id))
+    return waiting

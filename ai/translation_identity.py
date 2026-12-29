@@ -43,10 +43,12 @@ def processor(cpuinfo='/proc/cpuinfo'):
     return names.pop()[:120] or None if len(names) == 1 else None
 
 
-def local_facts(url, actual, device, remaining):
-    from cloud_full_track import gpu_profile, text_entries
+def local_facts(url, actual, remaining, loaded):
+    from cloud_full_track import text_entries
 
     def ask(path):
+        if not remaining():
+            return None
         try:
             with open_request(url[:-len('generate')] + path, deadline=time.monotonic()+remaining()) as response:
                 body = response.read(MAX_ANSWER_BYTES + 1)
@@ -55,13 +57,18 @@ def local_facts(url, actual, device, remaining):
             return None
 
     version = ask('version')
-    facts = {'engine_version': version.get('version') if isinstance(version, dict) else None,
-             'installed': text_entries(ask('tags'), actual), 'resident': text_entries(ask('ps'), actual)}
+    return {'engine_version': version.get('version') if isinstance(version, dict) else None,
+            'installed': text_entries(ask('tags'), actual),
+            'resident': text_entries(ask('ps'), actual) if loaded else None}
+
+
+def local_hardware(device, deadline):
     if device == 'cpu':
         name = processor()
-        return facts, {'class': 'cpu', 'cpu': name} if name else None
-    card = gpu_profile()
-    return facts, {'class': LOCAL_GPU, **card} if card else None
+        return {'class': 'cpu', 'cpu': name} if name else None
+    from cloud_full_track import gpu_profile_before
+    card = gpu_profile_before(deadline)
+    return {'class': LOCAL_GPU, **card} if card else None
 
 
 @functools.lru_cache(maxsize=1)
@@ -122,8 +129,9 @@ def profile(url, actual, device, *, loaded=False, timeout=20):
     """A stable JSON dict for the engine behind `url`, or None when something is unknown (then nothing may be reused).
 
     `actual` is the model's real name after aliases. `loaded` also proves the copy in memory: use it after the preload,
-    since a model that is not loaded raises. `timeout` covers all requests together. ProfileMismatch must stop the use
-    of this engine's answers; it is never the same as None. The provider is left out on purpose."""
+    since a model that is not loaded raises. `timeout` is one absolute limit for all steps, the graphics card included:
+    a profile that is finished later is None. ProfileMismatch must stop the use of this engine's answers; it is never
+    the same as None, and a proven contradiction is raised even when time is up. The provider is left out on purpose."""
     if (device not in ('cpu', LOCAL_GPU, *CLOUD_GPU) or not isinstance(url, str) or not url.endswith(GENERATE)
             or not isinstance(actual, str) or not actual.strip()):
         return None
@@ -132,10 +140,11 @@ def profile(url, actual, device, *, loaded=False, timeout=20):
     deadline = time.monotonic() + timeout
 
     def remaining():
-        return max(.001, deadline - time.monotonic())
+        return max(0, deadline - time.monotonic())
 
-    facts, hardware = (cloud_facts(url, actual, remaining) if device in CLOUD_GPU
-                       else local_facts(url, actual, device, remaining))
+    cloud = device in CLOUD_GPU
+    facts, hardware = (cloud_facts(url, actual, remaining) if cloud
+                       else (local_facts(url, actual, remaining, loaded), None))
     if facts is None:
         return None
     installed = facts.get('installed')
@@ -143,7 +152,11 @@ def profile(url, actual, device, *, loaded=False, timeout=20):
     if loaded and not check_loaded(facts.get('resident'), digest, device):
         return None
     version = engine_version(facts.get('engine_version'))
-    if not digest or not version or not hardware:
+    if not digest or not version:
+        return None
+    if not cloud:
+        hardware = local_hardware(device, deadline)     # last: nvidia-smi is only started when its answer can be used
+    if not hardware or not remaining():
         return None
     return {'schema': SCHEMA, 'model': actual, 'digest': digest, 'engine': 'ollama', 'engine_version': version,
             'device': hardware}

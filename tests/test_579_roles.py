@@ -59,7 +59,7 @@ class Engine:
             self.loaded.clear()
             if self.after_crash:
                 self.after_crash()
-            raise urllib.error.HTTPError(url, 500, 'x', {}, io.BytesIO(b'{"error":"unexpected EOF"}'))
+            raise urllib.error.HTTPError(url, 500, 'x', {}, io.BytesIO(b'{"error":"llama runner process has terminated: exit status 2"}'))
         return self.reply({'done': True, 'done_reason': 'stop', 'response': self.response, 'model': self.answer_model or model})
 
     @staticmethod

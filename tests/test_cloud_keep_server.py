@@ -61,6 +61,7 @@ class FinishCloudChainTests(KeepServerBase):
         with patch.object(worker, 'hardware_preference', return_value=preference), \
                 patch.object(worker, 'CLOUD_KEEP_SERVER', keep), \
                 patch.object(worker, 'destroy_cloud_gpu') as destroy, \
+                patch.object(worker, 'cloud_server_is_ready', return_value=True), \
                 patch.object(worker, 'unload_cloud_models', return_value=unloaded) as unload, \
                 patch.object(worker, 'cloud_wanted_gpu', return_value='RTX 4090'):
             worker.finish_cloud_chain({'id': 1}, 'vast', 'cuda', 555, 'https://cloud:41000/token', 'ctx', reusable)
@@ -103,6 +104,7 @@ class FinishCloudChainTests(KeepServerBase):
         with patch.object(worker, 'destroy_cloud_gpu') as destroy, \
                 patch.object(worker, 'hardware_preference', return_value='cloud-vast'), \
                 patch.object(worker, 'unload_cloud_models', return_value=True), \
+                patch.object(worker, 'cloud_server_is_ready', return_value=True), \
                 patch.object(worker, 'cloud_wanted_gpu', return_value='RTX 4090'):
             worker.finish_cloud_chain({'id': 1}, 'vast', 'cuda', 556, 'u', 'ctx', True)
         destroy.assert_not_called()

@@ -53,7 +53,7 @@ import subtitle_cleanup
 from file_generation import same_generation
 from subtitle_paths import existing_targets, is_target, subtitle_candidates, isolated as isolated_outputs  # noqa: F401
 
-VERSION = "0.8.585"
+VERSION = "0.8.589"
 CLEANUP_ROOTS = (Path("/movies"), Path("/tv"), Path("/extra"))
 # Vast.ai and Runpod.io can both rent a server running the whole AI chain
 # (ai/worker.py rent_cloud_chain() via cloud_gpu.py's provider facade). A saved
@@ -273,6 +273,39 @@ class BusyError(Exception):
     """Raised when a library scan is already running."""
 
 
+def keep_concurrent_updates(db, saved, items):
+    """Do not overwrite a publication or deletion committed while files were being inspected."""
+    current = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
+    if not current or (saved and current[0] == saved[0]):
+        return
+    original = {m['path']: m for m in json.loads(saved[0]).get('items', [])} if saved else {}
+    changes = {m['path']: m for m in json.loads(current[0]).get('items', []) if original.get(m['path']) != m}
+    for index, item in enumerate(items):
+        path = item['path']
+        latest = changes.get(path)
+        if not latest or item.get('unavailable'):
+            continue
+        old = original.get(path, {})
+        if item == old:
+            items[index] = latest
+            continue
+        # A new video or external track from this scan must not inherit the previous film's row.
+        if any(item.get(k) != latest.get(k) for k in ('video_id', 'video_ctime_ns', 'content_proof')):
+            continue
+        for lang in ('sv', 'en'):
+            for field in ('exists', 'path', 'state'):
+                key = f'ai_{lang}_{field}'
+                if latest.get(key) != old.get(key):
+                    item[key] = latest.get(key)
+        versions = item.setdefault('sidecar_versions', {})
+        prior, newer = (row.get('sidecar_versions', {}) for row in (old, latest))
+        for name in prior.keys() | newer.keys():
+            if name not in newer:
+                versions.pop(name, None)
+            elif prior.get(name) != newer[name]:
+                versions[name] = newer[name]
+
+
 def perform_library_scan(choice=scan_state.ALL, quick=False):
     """Scan one library ('movie', 'episode' or 'media') or all of them and persist the result. Shared by the
     scan buttons and the background automatic scan loop. A scan of one library keeps the others' earlier results.
@@ -306,6 +339,7 @@ def perform_library_scan(choice=scan_state.ALL, quick=False):
             directories.update(state.get("directories") or {})
             with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                 db.execute("BEGIN IMMEDIATE")
+                keep_concurrent_updates(db, saved, result['items'])
                 publication.annotate(db, result['items'])
                 db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_scan', ?)", (json.dumps(result),))
                 db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_directories', ?)", (json.dumps(directories),))
@@ -448,12 +482,84 @@ def resolve_webhook_media_per_root(path_str, root_prefixes):
         "Kontrollera rotmapparna under Inställningar.")
 
 
-def refresh_changed_view(media_path):
+def refresh_changed_view(media_path, *, wait=2):
+    """The page showed older files than the disk holds. Read just this video again, so the next page shows the truth."""
     try:
-        return add_media_to_library(Path(media_path), wait=2) is not None
+        item = add_media_to_library(Path(media_path), wait=wait)
+        return bool(item and publication.item_view(item))
     except (OSError, sqlite3.Error, ValueError):
         logging.exception("Den ändrade filen kunde inte läsas in igen")
         return False
+
+
+def upgrade_legacy_views():
+    """Backfill pre-fingerprint library rows once. Never discover new files or start work."""
+    try:
+        with contextlib.closing(sqlite3.connect(DATABASE)) as db:
+            saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
+            if not saved:
+                return
+        pending = [m for m in json.loads(saved[0]).get('items', [])
+                   if 'content_proof' not in m and not m.get('unavailable') and m.get('path')]
+        updated = 0
+        for offset in range(0, len(pending), 64):
+            try:
+                updated += upgrade_view_batch(pending[offset:offset + 64])
+            except (OSError, sqlite3.Error, ValueError):
+                logging.exception("En grupp äldre biblioteksrader kunde inte uppdateras")
+        if pending:
+            logging.info("Äldre filuppgifter uppdaterade för %d av %d videor", updated, len(pending))
+    except (OSError, sqlite3.Error, ValueError):
+        logging.exception("Äldre biblioteksrader kunde inte kontrolleras")
+
+
+def upgrade_view_batch(previous):
+    # No lock or write transaction during disk reads. Only merge rows still identical to the snapshot.
+    roots = [Path(root) for root in scan_state.LIBRARY_ROOTS.values()]
+    before, folders = {}, {}
+    for item in previous:
+        media = Path(item['path'])
+        root = next((r for r in roots if media.is_relative_to(r)), None)
+        try:
+            if root is None or media.resolve() != media or not media.is_file():
+                continue
+        except (OSError, RuntimeError):
+            continue
+        before[str(media)] = item
+        folders[media.parent] = root
+    if not folders:
+        return 0
+    fresh = {}
+    for folder, root in folders.items():
+        try:
+            found = scan_library([folder], probe=probe_media, previous=before.values(), recursive=False, only=before)
+        except (OSError, ValueError):
+            continue
+        for item in found:
+            path = item['path']
+            if path not in before or not publication.item_view(item):
+                continue
+            item.update(episode_identity(Path(path), root), kind=before[path]['kind'])
+            fresh[path] = item
+    if not fresh:
+        return 0
+    extra_library.remember_additions(fresh.values(), previous, time.time_ns() // 1_000_000)
+    with SCAN_LOCK, publication.connection(DATABASE) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
+        if not row:
+            return 0
+        library = json.loads(row[0])
+        changed = []
+        for index, item in enumerate(library['items']):
+            path = item['path']
+            if path in fresh and before[path] == item:
+                library['items'][index] = fresh[path]
+                changed.append(fresh[path])
+        if changed:
+            publication.annotate(db, changed)
+            db.execute("UPDATE metadata SET value=? WHERE key='library_scan'", (json.dumps(library),))
+        return len(changed)
 
 
 def shown_versions(form):
@@ -463,7 +569,7 @@ def shown_versions(form):
 def add_media_to_library(media, wait=60):
     root = next((Path(root) for root in scan_state.LIBRARY_ROOTS.values()
                  if str(media) == root or str(media).startswith(root.rstrip("/") + "/")), None)
-    if root is None or not media.is_file():
+    if root is None or media.resolve() != media or not media.is_file():
         return None
     overrides_path = CONFIG / "kind-overrides.json"
     overrides = json.loads(overrides_path.read_text(encoding="utf-8-sig")) if overrides_path.exists() else {}
@@ -477,7 +583,7 @@ def add_media_to_library(media, wait=60):
         directories = json.loads(saved_directories[0]) if saved_directories else {}
         found = [item for item in scan_library([media.parent], probe=probe_media, kind_overrides=overrides,
                                                previous=library.get("items") or [], recursive=False,
-                                               reread=(str(media),)) if item["path"] == str(media)]
+                                               reread=(str(media),), only={str(media)}) if item["path"] == str(media)]
         if not found:
             return None
         item = {**found[0], "kind": overrides.get(str(media), "episode" if root.name == "tv" else "movie" if root.name == "movies" else "media"),
@@ -491,6 +597,8 @@ def add_media_to_library(media, wait=60):
         directories.pop(str(media.parent), None)
         with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
             db.execute("BEGIN IMMEDIATE")
+            keep_concurrent_updates(db, saved, library["items"])
+            item = library["items"][position]
             publication.annotate(db, [item])
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_scan', ?)", (json.dumps(library),))
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_directories', ?)", (json.dumps(directories),))
@@ -1307,6 +1415,10 @@ def render_lokal_motor(hardware, lang="sv"):
     else:
         gpu_status, gpu_fill, gpu_colour = t("none_found", lang), "0%", "var(--mut)"
         gpu_note = t("no_gpu_block_detected", lang)
+    if hardware.get("resources_stale"):
+        cpu_status = ram_status = gpu_status = "—"
+        cpu_fill = ram_fill = gpu_fill = "0%"
+        gpu_state_line = ""
     cpu_name = escape(cpu["name"]) if cpu else "CPU"
     note = t("cpu_active_for", lang).format(cpu=cpu_name, gpu=gpu_note)
     return (
@@ -1456,7 +1568,7 @@ def retry_failed_job(database, media_path, job_id, *, replace_existing=False, sh
     if item.get('embedded_sv_exists') and not (ignore and ignore[0] == '1'):
         raise ValueError('Filen har redan en inbäddad svensk undertext.')
     return enqueue_job(database, item['path'], item['name'], job.get('audio_track'), origin='retry', expected_video=item.get('video_id'),
-                       shown=shown if item.get('video_id') else None)
+                       shown=shown)
 
 
 def render_message_badges(message, status):
@@ -1525,7 +1637,7 @@ def job_number_html(job_id, lang="sv"):
     return f"<span class='job-no' title='{escape(t('queue_job_number', lang).format(number=number), quote=True)}'>#{escape(number)}</span> "
 
 
-def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv"):
+def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv", history_page=1):
     job = asr_display(job, lang)
     icons = {"movie": "🎬", "episode": "📺", "media": "🎞️"}
     kind = library_by_path.get(job.get("media_path"), {}).get("kind", "media")
@@ -1541,13 +1653,14 @@ def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv")
     progress_html = ""
     cancel_html = ""
     retry_html = ""
+    page_field = f"<input type='hidden' name='history_page' value='{int(history_page)}'>"
     item = library_by_path.get(job.get('media_path'))
     if not cancellable and status in RERUNNABLE_STATUSES and token and item:
         replace = bool(item.get('ai_sv_exists'))
         confirmation = (f" onsubmit=\"return confirm('{escape(t('confirm_restart', lang), quote=True)}')\""
                         if replace else '')
         retry_html = (
-            f"<form action='/jobs/retry' method='post'{confirmation}>"
+            f"<form action='/jobs/retry' method='post'{confirmation}>{page_field}"
             f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
             f"<input type='hidden' name='media_path' value='{escape(job.get('media_path') or '', quote=True)}'>"
             f"<input type='hidden' name='job_id' value='{int(job.get('id') or 0)}'>"
@@ -1567,7 +1680,7 @@ def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv")
             f"<input type='hidden' name='delete_version' value='{removal_version(item)}'>"
             f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
             f"<input type='hidden' name='media_path' value='{escape(job.get('media_path') or '', quote=True)}'>"
-            "<input type='hidden' name='return_kind' value='queue'>"
+            f"<input type='hidden' name='return_kind' value='queue'>{page_field}"
             f"<button type='submit' class='small-button danger'>{escape(t('action_delete', lang))}</button></form>")
     if cancellable:
         progress = int(job.get("progress") or 0)
@@ -1670,7 +1783,7 @@ def render_queue_content(library_items, jobs, token, queue_page=1, history_page=
                           for job in queued_items) or f"<p class='muted'>{escape(t('no_queued_jobs', lang))}</p>"
 
     finished_items, history_page, history_pages = paginate(finished, history_page)
-    finished_body = "".join(render_queue_job_row(job, library_by_path, token, cancellable=False, lang=lang)
+    finished_body = "".join(render_queue_job_row(job, library_by_path, token, cancellable=False, lang=lang, history_page=history_page)
                             for job in finished_items) or f"<p class='muted'>{escape(t('history_cleared_empty' if hidden_count else 'no_history_yet', lang))}</p>"
 
     return (
@@ -2151,6 +2264,22 @@ class Handler(BaseHTTPRequestHandler):
         started = getattr(self, "_request_started", None)
         took = format_request_time(time.monotonic() - started) if started is not None else ""
         self.log_message('"%s" %s %s%s', self.requestline, str(code), str(size), took)
+
+    def review_changed_view(self, form, kind):
+        # Never replay an old confirmation, even when the new files can be read immediately.
+        refreshed = refresh_changed_view(form.get('media_path', [''])[0])
+        event = 'review' if refreshed else 'unverified'
+        if kind == 'queue':
+            location = '/queue?job=' + event
+            page = form.get('history_page', [''])[0]
+            if re.fullmatch(r'[1-9][0-9]{0,8}', page) and page != '1':
+                location += '&page=' + page
+        else:
+            location = library_return_path(kind, event, form.get('return_show', [''])[0])
+        self.send_response(303)
+        self.send_header('Location', location)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
 
     def do_POST(self):
         path = urlsplit(self.path).path
@@ -2718,10 +2847,8 @@ class Handler(BaseHTTPRequestHandler):
                 retry_failed_job(DATABASE, form.get('media_path', [''])[0],
                                  int(form.get('job_id', ['0'])[0]),
                                  replace_existing=form.get('replace_existing', ['0'])[0] == '1', shown=shown_versions(form))
-            except publication.ViewChanged as error:
-                refresh_changed_view(form.get('media_path', [''])[0])
-                self.respond(409, 'text/plain', str(error))
-                return
+            except publication.ViewChanged:
+                return self.review_changed_view(form, 'queue')
             except (ValueError, sqlite3.Error, OSError) as error:
                 self.respond(400, 'text/plain', str(error))
                 return
@@ -2748,11 +2875,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Avsnittet har redan en inbäddad svensk undertext.')
                 enqueue_job(DATABASE, item['path'], item['name'],
                             requested_audio_track(form.get('audio_track', [''])[0], item), expected_video=item.get('video_id'),
-                            shown=shown_versions(form) if item.get('video_id') else None)
-            except publication.ViewChanged as error:
-                refresh_changed_view(media_path)
-                self.respond(409, 'text/plain', str(error))
-                return
+                            shown=shown_versions(form))
+            except publication.ViewChanged:
+                return self.review_changed_view(form, item['kind'])
             except (ValueError, sqlite3.Error, OSError) as error:
                 self.respond(400, 'text/plain', str(error))
                 return
@@ -2779,7 +2904,7 @@ class Handler(BaseHTTPRequestHandler):
             except (sqlite3.Error, OSError, ValueError):
                 self.respond(503, 'text/plain', 'Biblioteket kunde inte läsas.')
                 return
-            done = skipped = 0
+            done = skipped = changed = 0
             # Same rules as the single-file buttons; a file that no longer qualifies
             # (or already has an active job) is skipped, never forced.
             for media_path in media_paths:
@@ -2793,7 +2918,7 @@ class Handler(BaseHTTPRequestHandler):
                                 or not needs_swedish_subtitle(item, ignore_existing)):
                             raise ValueError('not eligible')
                         enqueue_job(DATABASE, item['path'], item['name'], expected_video=item.get('video_id'),
-                                    shown=shown_versions(form) if item.get('video_id') else None)
+                                    shown=shown_versions(form))
                     else:
                         if not item.get('ai_sv_exists') or not item.get('ai_sv_path'):
                             raise ValueError('not eligible')
@@ -2804,14 +2929,16 @@ class Handler(BaseHTTPRequestHandler):
                                                 confirmed=set(form.get('delete_version', [])))
                     done += 1
                 except publication.ViewChanged:
-                    refresh_changed_view(media_path)
+                    refresh_changed_view(media_path, wait=0)
+                    changed += 1
                     skipped += 1
                 except (ValueError, sqlite3.Error, OSError):
                     skipped += 1
             logging.info('Flervalsåtgärd %s: %d köade, %d hoppades över', action, done, skipped)
             self.send_response(303)
             self.send_header('Location', library_return_path(return_kind, 'bulk', form.get('return_show', [''])[0])
-                             + f'&bulk_action={action}&done={done}&skipped={skipped}')
+                             + f'&bulk_action={action}&done={done}&skipped={skipped}'
+                             + ('&review=1' if changed else ''))
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
@@ -2833,6 +2960,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Ett aktivt jobb måste avslutas innan AI-undertexten kan tas bort.')
                 delete_subtitle_now(DATABASE, item['path'], item['name'], item['ai_sv_path'],
                                     confirmed=set(form.get('delete_version', [])))
+            except publication.ViewChanged:
+                kind = 'queue' if form.get('return_kind', [''])[0] == 'queue' else item['kind']
+                return self.review_changed_view(form, kind)
             except (ValueError, sqlite3.Error, OSError) as error:
                 self.respond(400, 'text/plain', str(error))
                 return
@@ -2894,10 +3024,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not subtitle_is_stale(item, job) and form.get('recreate', ['0'])[0] != '1':
                     raise ValueError('Videofilen matchar fortfarande undertexten; ingen omkörning behövs.')
                 enqueue_restart(DATABASE, item['path'], item['name'], item['ai_sv_path'], shown=shown_versions(form))
-            except publication.ViewChanged as error:
-                refresh_changed_view(media_path)
-                self.respond(409, 'text/plain', str(error))
-                return
+            except publication.ViewChanged:
+                return self.review_changed_view(form, item['kind'])
             except (ValueError, sqlite3.Error, OSError) as error:
                 self.respond(400, 'text/plain', str(error))
                 return
@@ -3584,12 +3712,19 @@ class Handler(BaseHTTPRequestHandler):
                         query.get('bulk_action', [''])[0], 'bulk_notice_deleted')
                     queued_notice = ('<p class="success" role="status">' + escape(t(notice_key, data["ui_language"]).format(
                         done=query.get("done", ["0"])[0][:9], skipped=query.get("skipped", ["0"])[0][:9])) + '</p>')
+                    if query.get('review', [''])[0] == '1':
+                        message = escape(t('bulk_review', data['ui_language']))
+                        queued_notice += f'<p role="alert">{message}</p>'
                 kind_keys = {"movie": "kind_movie", "episode": "kind_episode", "media": "kind_media"}
                 kind_label = t(kind_keys.get(selected, "kind_media"), data["ui_language"])
                 content = render_extra_page(library, data["paths"], everything, jobs,
                                             data["ignore_existing_subtitle"], show, SCAN_TOKEN,
                                             SCAN_STATUS.running, queued_notice, data["ui_language"], selected)
                 page_title, active_nav = kind_label, f"library:{selected}"
+            event = query.get('job', [''])[0]
+            if path in ('/queue', '/library') and event in ('review', 'unverified'):
+                notice = escape(t('view_' + event, data["ui_language"]))
+                content = f'<div class="card" role="alert">{notice}</div>' + content
             body = render_page(page_title, active_nav, content, data["theme"], data["accent"],
                                 jobs, display_hardware, SCAN_TOKEN, data["ui_language"])
             self.respond(200, "text/html", body)
@@ -3621,6 +3756,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     initialize()
+    threading.Thread(target=upgrade_legacy_views, daemon=True).start()
     threading.Thread(target=auto_scan_loop, daemon=True).start()
     threading.Thread(target=trash_purge_loop, daemon=True).start()
     logging.info("SubSynq %s listening on port 8080", VERSION)

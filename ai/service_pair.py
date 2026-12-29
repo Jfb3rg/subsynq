@@ -1,4 +1,7 @@
+"""Bounded uploads and serial handoffs. No audio, words or predictions survive a request."""
+from contextlib import contextmanager
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +14,58 @@ import time
 
 HEADER = 'X-SubSynq-Pair'
 GIB = 1024**3
+# One request body must arrive whole within this time, and only this many bodies are held in memory at once.
+UPLOAD_SECONDS = 120
+upload_slots = threading.BoundedSemaphore(4)
+
+
+class Upload:
+    """Stands in for a request's rfile. read() returns the whole body or raises. It is always called before a model lock is
+    taken, so a stalled sender never delays /unload."""
+    def __init__(self, stream, link, patience):
+        self.stream, self.link, self.patience = stream, link, patience
+        self.held = self.late = False
+
+    def read(self, size):
+        if not self.held and not upload_slots.acquire(timeout=self.patience):
+            self.late = True
+            raise TimeoutError('Tjänsten är upptagen.')
+        self.held = True
+        body, end, before = bytearray(), time.monotonic()+UPLOAD_SECONDS, self.link.gettimeout()
+        try:
+            while len(body) < size:
+                left = end-time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                self.link.settimeout(left)
+                part = self.stream.read1(min(65536, size-len(body)))
+                if not part:
+                    raise ValueError('Avbruten överföring.')
+                body += part
+        except TimeoutError:
+            self.late = True
+            raise TimeoutError('Överföringen tog för lång tid.') from None
+        finally:
+            self.link.settimeout(before)
+        return bytes(body)
+
+
+@contextmanager
+def upload(handler, patience):
+    """Bound the request's body. The slot is kept until the request ends, since the body stays in memory that long.
+    A late upload never reached a model, so whichever route reports it answers 503: the client may send it again."""
+    if getattr(handler, 'connection', None) is None:        # called directly: there is no sender to wait for
+        yield
+        return
+    stream, send = handler.rfile, handler.send_json
+    handler.rfile = bounded = Upload(stream, handler.connection, patience)
+    handler.send_json = lambda status, data: send(503 if bounded.late else status, data)
+    try:
+        yield
+    finally:
+        handler.rfile, handler.send_json = stream, send
+        if bounded.held:
+            upload_slots.release()
 
 
 def enabled(operation):
@@ -330,18 +385,40 @@ class Pairs:
         return answer
 
     def post(self, handler, ns):
-        with self.dispatch:
-            header = handler.headers.get(HEADER)
-            if header is not None:
-                return self.handle(handler, ns, header)
-            with ns['model_lock']:
-                self.close()
-            return handler.ordinary_post()
+        header = handler.headers.get(HEADER)
+        if header is not None:
+            return self.handle(handler, ns, header)
+        # The whole body arrives before the dispatch lock, so /unload only ever waits for models, never for a sender.
+        # A size the ordinary route refuses is left unread for it to refuse.
+        stream = getattr(handler, 'rfile', None)
+        try:
+            size = int(handler.headers.get('Content-Length') or 0)
+            if size > 0 and size <= self.limit(handler.path.partition('?')[0], ns):
+                body = stream.read(size)
+                if len(body) != size:
+                    raise ValueError('Avbruten överföring.')
+                handler.rfile = io.BytesIO(body)
+        except Exception as error:
+            handler.send_json(500, dict(status='error', error=str(error)[:500]))
+            return
+        try:
+            with self.dispatch:
+                with ns['model_lock']:
+                    self.close()
+                return handler.ordinary_post()
+        finally:
+            handler.rfile = stream
+
+    @staticmethod
+    def limit(route, ns):
+        from forced_alignment import MAX_BODY
+        return {'/vad': 64*1024**2, '/align': MAX_BODY}.get(route, ns['MAX_AUDIO_BYTES'] if route in (
+            '/transcribe', '/identify', '/languages', '/specialist/parakeet-en-v2') else 0)
 
     def handle(self, handler, ns, value):
         from forced_alignment import MAX_BODY
         # A stalled upload is not an accepted call. Let the idle timer
-        # expire while bytes arrive, then check the token under the lock.
+        # expire while bytes arrive, then check the token under the locks.
         try:
             size = int(handler.headers.get('Content-Length',0))
             op = handler.path[1:]
@@ -351,11 +428,13 @@ class Pairs:
             if len(body) != size:
                 raise ValueError('Avbruten överföring.')
         except Exception:
+            # End the pair this upload belonged to. One that failed late must not end somebody else's.
             with ns['model_lock']:
-                self.close()
+                if self.pending and value.rpartition('.')[2] == self.pending['token']:
+                    self.close()
             handler.send_json(400,dict(status='error',error='Ogiltigt modellunderlag.'))
             return
-        with ns['model_lock']:
+        with self.dispatch, ns['model_lock']:
             self.busy = True
             try:
                 result = self.request(ns,op,value,body,handler.headers.get('X-SubSynq-Language'))

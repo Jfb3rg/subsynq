@@ -103,7 +103,8 @@ class JobExecutionRouteTests(unittest.TestCase):
                             ('library_scan', __import__('json').dumps({'items':[item]}))])
         page = urllib.request.urlopen(self.base + '/', timeout=10).read().decode()
         self.assertIn('value="auto" selected', page)
-        body = urllib.parse.urlencode({'token':server.SCAN_TOKEN, 'media_path':item['path']}).encode()
+        self.enterContext(patch.object(server.publication, 'disk_view', return_value='shown'))
+        body = urllib.parse.urlencode({'token':server.SCAN_TOKEN, 'media_path':item['path'], 'view_version':'shown'}).encode()
         request = urllib.request.Request(self.base + '/jobs/start', body)
         with self.assertRaises(urllib.error.HTTPError) as response:
             urllib.request.build_opener(NoRedirect).open(request, timeout=10)

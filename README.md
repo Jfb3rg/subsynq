@@ -10,7 +10,17 @@ granskar resultatet och sparar en SRT-fil bredvid videon.
 > har passerat; kontrollera undertexten mot ljudet innan du betraktar den som
 > godkänd.
 
-## Nytt i 0.8.585
+## Nytt i 0.8.589
+
+Äldre biblioteksrader kompletteras vid webbstart. Det kan ge extra diskläsning
+första gången. Om en fil har bytts ut behöver du kontrollera den uppdaterade
+raden innan du försöker igen. En avvisad åtgärd upprepas aldrig automatiskt.
+
+I jobbrapporten syns nu minnestryck och saknade mätningar. För att även mäta
+översättningsmotorns egen container finns ett [valfritt tillägg](docs/engine-pressure.md).
+Som standard används rapportläge. Se [ändringarna sedan 0.8.585](CHANGELOG.md).
+
+## Återuppta översättning
 
 Under **Inställningar → Modeller → Återuppta översättning** finns två
 val. Ändra dem när kön är ledig. Båda är avstängda från början.
@@ -19,7 +29,9 @@ val. Ändra dem när kön är ledig. Båda är avstängda från början.
   avbryts av ett tekniskt fel. Slå på valet före körningen. Starta sedan
   ett nytt jobb för samma video om körningen avbryts. SubSynq kontrollerar
   underlaget, återanvänder matchande svar och granskar texten på nytt.
-  Utkasten sparas privat på hemservern i högst sju dygn efter avbrottet.
+  Utkasten sparas privat på hemservern i högst sju dygn efter att
+  jobbet avslutats med ett tekniskt fel. Tiden börjar inte löpa medan
+  jobbet pågår eller står i kö, även om det återköats efter en omstart.
   Du kan rensa dem utan att ta bort en färdig undertext.
 * **Vänta på översättningsmotorn vid tillfälliga fel** kan ge motorn tid
   att återhämta sig. Om det är oklart om en fråga redan skickats stoppas

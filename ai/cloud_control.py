@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import sqlite3
 import ssl
 import threading
 import time
@@ -11,6 +12,22 @@ import cloud_lease as journal
 import cloud_provider as api
 import cloud_market
 
+PROBE_SECONDS = 30
+RETURN_CHECK_SECONDS = 60  # How long a returned server may take to answer for an earlier failed check.
+RETURN_PROBE_SECONDS = 10  # Between the checks during that time.
+HEALTH_SECONDS = 20  # The whole answer, not one socket operation.
+HEALTH_BYTES = 1024 * 1024
+
+
+def read_health(response):
+    """One bounded answer. A server that sends a little at a time must not hold up the supervision."""
+    end, body = time.monotonic() + HEALTH_SECONDS, b''
+    while chunk := response.read1(65536):
+        body += chunk
+        if len(body) > HEALTH_BYTES or time.monotonic() > end:
+            raise ValueError('Hälsosvaret är för stort eller för långsamt.')
+    return json.loads(body)
+
 
 class Supervisor:
     def __init__(self, database, config):
@@ -19,11 +36,44 @@ class Supervisor:
         self.thread = threading.Thread(target=self.loop, name='cloud-supervisor', daemon=True)
         self.busy = False
         self.server = None
-        self.last_probe = 0
+        self.last_probe = self.retry_at = 0
         self.unsafe = threading.Event()
         self.active = set()
         self.lock = None
         self.abandoned = set()
+        self._return_lock = threading.Lock()
+        self._returns = {}
+        self._checks = {}  # Returned loan -> when its new check must have succeeded.
+
+    def give_back(self, generation, job, reusable, *, used):
+        # Record the decision BEFORE touching SQLite. A process restart closes
+        # the previous generation via journal.recover, never reusing its loan.
+        with self._return_lock:
+            self._returns.setdefault((generation, job), (reusable, used, time.time()))
+        if not self.flush_returns():
+            self.wake.set()
+
+    def flush_returns(self):
+        """True when every returned loan is settled.
+
+        An earlier failed check does not close a reusable server at once. The loan is kept, so no job can take it, while the supervisor
+        asks the provider and the server again. Without a complete answer in time the server closes, as it does for a stop meanwhile."""
+        with self._return_lock:
+            for (gen, job), (ok, used, finished) in list(self._returns.items()):
+                server, end = self.server, self._checks.get((gen, job))
+                recheck = bool(server and server['generation'] == gen and (end is None or time.monotonic() < end))
+                try:
+                    settled = journal.release(self.database, job, ok and not self.unsafe.is_set(),
+                                              generation=gen, used=used, finished=finished, recheck=recheck)
+                except sqlite3.Error:
+                    return False
+                if settled:
+                    del self._returns[gen, job]
+                    self._checks.pop((gen, job), None)
+                elif end is None:
+                    self._checks[gen, job] = time.monotonic() + RETURN_CHECK_SECONDS
+                    self.last_probe = 0
+            return not self._checks
 
     def start(self):
         self.lock = open(self.config / '.cloud-worker.lock', 'a')
@@ -60,6 +110,7 @@ class Supervisor:
                 self.wake.wait(2)
 
     def tick(self, pool):
+        self.flush_returns()
         now = time.time()
         with journal.write(self.database) as db:
             journal.put(db, 'cloud_heartbeat', str(now))
@@ -89,7 +140,11 @@ class Supervisor:
         ):
             if now + 900 >= self.server['expires'] and not l['job']:
                 self.retire(l['generation'], 'Certifikatets giltighetstid håller på att gå ut.')
-            elif now - self.last_probe >= 30 and 'health' not in self.active:
+            elif (
+                now >= self.retry_at
+                and now - self.last_probe >= (RETURN_PROBE_SECONDS if self._checks else PROBE_SECONDS)
+                and 'health' not in self.active
+            ):
                 self.last_probe = now
                 self.active.add('health')
                 pool.submit(self.background, 'health', self.probe, self.server)
@@ -121,11 +176,11 @@ class Supervisor:
                 fatal = True
             except api.ProviderError as error:
                 if error.retry_after:
-                    self.last_probe = max(self.last_probe, time.time() + error.retry_after - 30)
+                    self.retry_at = max(self.retry_at, time.time() + error.retry_after)
         try:
             client = urllib.request.build_opener(urllib.request.HTTPSHandler(context=server['tls_context']))
-            with client.open(server['base_url'] + '/health', timeout=8) as response:
-                health = json.load(response)
+            with client.open(server['base_url'] + '/health', timeout=10) as response:
+                health = read_health(response)
                 healthy = health.get('status') == 'ready'
                 if healthy and health.get('device') != 'cuda':
                     fatal = True

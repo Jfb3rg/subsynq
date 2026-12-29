@@ -196,7 +196,7 @@ def _remove_confirmed(media, target, video, subtitle, digest, directory, *, proo
     if (not proof or publication.content_proof(media) != proof
             or ambiguous_target(media) or publication.video_id(media) != video or publication.video_id(target) != subtitle
             or (change_times and (media.lstat().st_ctime_ns, target.lstat().st_ctime_ns) != change_times)):
-        raise ValueError('Videon eller undertexten ändrades. Läs in biblioteket igen.')
+        raise publication.ViewChanged('Videon eller undertexten ändrades. Läs in biblioteket igen.')
     private = private or media.parent / ('.subsynq-delete-' + secrets.token_hex(8))
     private.mkdir(mode=0o700)
     held = private / 'subtitle'
@@ -207,7 +207,7 @@ def _remove_confirmed(media, target, video, subtitle, digest, directory, *, proo
                     or publication.video_id(media) != video or ambiguous_target(media)
                     or publication.content_proof(media) != proof
                     or (change_times and media.lstat().st_ctime_ns != change_times[0])):
-                raise ValueError('Filbyte under borttagningen. Ingen undertext raderades.')
+                raise publication.ViewChanged('Filbyte under borttagningen. Ingen undertext raderades.')
             publication._sync_parent(held)
             held.unlink()
         except Exception:
@@ -246,7 +246,7 @@ def delete_subtitle_now(database, media_path, media_name, subtitle_path, roots=M
     proof = publication.content_proof(media) if video and subtitle else None
     if subtitle and (not video or not proof or (confirmed is not None and
             deletion_version(media, requested, video, subtitle, *times, digest, proof) not in confirmed)):
-        raise ValueError('Videon eller undertexten ändrades. Läs in biblioteket igen.')
+        raise publication.ViewChanged('Videon eller undertexten ändrades. Läs in biblioteket igen.')
     guard = publication.locked(media.parent) if media.parent.is_dir() else contextlib.nullcontext()
     with guard as directory, publication.connection(database) as db:
         db.execute("BEGIN IMMEDIATE")

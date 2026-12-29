@@ -16,7 +16,12 @@ class ComparisonUnavailable(RuntimeError):
     pass
 
 
+class DeliveryUncertain(ComparisonUnavailable):
+    """The engine may have received the question. It is not sent again; the current text stays."""
+
+
 class RecoverableTransport(ComparisonUnavailable):
+    """The question provably never left, or the model process ended. A new, separately charged attempt may solve it."""
 
     def __init__(self, message, pause=2):
         super().__init__(message)
@@ -35,7 +40,10 @@ class OwnerLost(RuntimeError):
     pass
 
 
-def recoverable(error):
+def connection_lost(error):
+    """True only for a known, passing connection failure. Certificates and anything unknown are not.
+
+    It says nothing about whether the question was received: translation_recovery.may_resend decides that."""
     seen, queue = [], [error]
     while queue:
         item = queue.pop()

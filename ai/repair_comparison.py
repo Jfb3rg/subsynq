@@ -4,7 +4,7 @@ import json
 import os
 
 import strict_json
-from comparison_budget import AnswerCutOff, BudgetRefused, RecoverableTransport
+from comparison_budget import AnswerCutOff, BudgetRefused, DeliveryUncertain, RecoverableTransport
 from context_policy import CPU, prompt_bound
 from translation_qa import target_grammar_notes
 from translation_review_prompt import UNCERTAIN_SOURCE_RULE
@@ -169,6 +169,9 @@ def _ask_pair(work, ids, *, call, allowance, extra, cancelled, prepare, hopeless
                 except AnswerCutOff:
                     traffic['errors'] += 1
                     return fresh, invalid, 'cut_off', traffic
+                except DeliveryUncertain:
+                    traffic['errors'] += 1
+                    return fresh, invalid, 'transport', traffic
                 except RecoverableTransport as error:
                     traffic['errors'] += 1
                     failure = 'transport'

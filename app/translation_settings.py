@@ -5,7 +5,9 @@ import secrets
 import sqlite3
 
 FAULTS = ('unknown', 'dns', 'refused', 'unreachable', 'runner', 'timeout', 'ambiguous',
-          'tls', 'http', 'model', 'gpu', 'invalid_reply')
+          'tls', 'http', 'model', 'gpu', 'invalid_reply', 'memory_reported', 'killed', 'broken')
+STAGES = ('unknown', 'generation', 'preload', 'placement', 'probe', 'verification', 'guard')
+DECISIONS = ('unknown', 'resumed', 'stopped', 'cancelled')
 FLAGS = ('translation_resume', 'translation_recovery')
 EPOCH = 'translation_discard'
 CLEARED = 'translation_cleared'

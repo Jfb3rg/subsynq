@@ -30,11 +30,12 @@ class OllamaConnectionTests(unittest.TestCase):
         opening.assert_called_once()
         sleeping.assert_not_called()
 
-    def crash(self, text='an error was encountered while running the model: unexpected EOF'):
+    def crash(self, text='llama runner process has terminated: exit status 2'):
         return urllib.error.HTTPError('http://model', 500, 'failed', {}, io.BytesIO(json.dumps({'error': text}).encode()))
 
     @classic_pipeline
     def test_a_crashed_model_runner_is_asked_again(self):
+
         answer = Response(json.dumps({'model': 'test', 'done': True, 'done_reason': 'stop', 'response': 'Hej.'}).encode())
         with patch.object(worker.urllib.request, 'urlopen', side_effect=[self.crash(), answer]) as opening, patch.object(worker.time, 'sleep') as sleeping:
             result = worker.call_ollama({'model': 'test'})
@@ -44,7 +45,7 @@ class OllamaConnectionTests(unittest.TestCase):
 
     @classic_pipeline
     def test_the_other_runner_crash_wordings_are_asked_again_too(self):
-        for text in ('llama runner process has terminated: exit status 2', 'model runner terminated unexpectedly'):
+        for text in ('an error was encountered while running the model: llama runner process no longer running: 2', 'model runner terminated unexpectedly'):
             answer = Response(json.dumps({'model': 'test', 'done': True, 'done_reason': 'stop', 'response': 'Hej.'}).encode())
             with self.subTest(text=text), patch.object(worker.urllib.request, 'urlopen', side_effect=[self.crash(text), answer]) as opening, \
                     patch.object(worker.time, 'sleep'):
@@ -55,7 +56,7 @@ class OllamaConnectionTests(unittest.TestCase):
     def test_a_runner_that_keeps_crashing_stops_after_three_attempts_with_its_own_message(self):
         with patch.object(worker.urllib.request, 'urlopen', side_effect=[self.crash(), self.crash(), self.crash()]) as opening, \
                 patch.object(worker.time, 'sleep') as sleeping:
-            with self.assertRaisesRegex(RuntimeError, 'HTTP 500.*unexpected EOF.*Tekniskt modellfel'):
+            with self.assertRaisesRegex(RuntimeError, 'HTTP 500.*runner process has terminated.*Tekniskt modellfel'):
                 worker.call_ollama({'model': 'test'})
         self.assertEqual(opening.call_count, 3)
         self.assertEqual([call.args[0] for call in sleeping.call_args_list], [5, 10])
@@ -73,7 +74,7 @@ class OllamaConnectionTests(unittest.TestCase):
     @classic_pipeline
     def test_transport_refusal_has_only_three_attempts(self):
         with patch.object(worker.urllib.request, 'urlopen', side_effect=
-                          urllib.error.URLError('refused')) as opening, \
+                          urllib.error.URLError(ConnectionRefusedError('refused'))) as opening, \
                 patch.object(worker.time, 'sleep') as sleeping:
             with self.assertRaises(RuntimeError):
                 worker.call_ollama({'model': 'test'})

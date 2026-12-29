@@ -5,7 +5,7 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, ANY
 
 sys.path[:0] = ['/app', '/ai']
 import worker
@@ -81,7 +81,7 @@ class CloudLogTests(unittest.TestCase):
                             raise RuntimeError('Översättningsmotorn svarade HTTP 500')
                 except RuntimeError:
                     pass
-                logs.assert_called_once_with({'id': 84}, 'https://cloud:1/t', failed=outcome == 'error')
+                logs.assert_called_once_with({'id': 84}, 'https://cloud:1/t', failed=outcome == 'error', deadline=ANY)
 
     def test_the_failure_of_the_job_is_not_hidden_by_the_recorder(self):
         with patch.object(worker, 'record_cloud_vram'), patch.object(worker, 'record_cloud_logs'):

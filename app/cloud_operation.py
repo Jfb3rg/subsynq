@@ -55,7 +55,38 @@ def failure(message, kind=None, *, unusable=False):
     return error
 
 
+class Stop:
+    """The job's own check for a file transfer, asked at most once a second unless forced.
+
+    Uses `check`, else the one from watch(). `raised` keeps the original exception, since the transport may have wrapped it."""
+    def __init__(self, check=None):
+        watching = _watch.get()
+        self.ask = check or (watching.check if watching else None)
+        self.asked = self.raised = None
+
+    def __call__(self, force=False):
+        now = _clock()
+        if self.ask is None or not force and self.asked is not None and now-self.asked < 1:
+            return
+        self.asked = now
+        try:
+            self.ask()
+        except BaseException as error:
+            self.raised = error
+            raise
+
+    def wait(self, seconds):
+        end = _clock()+seconds
+        while (left := end-_clock()) > 0:
+            self()
+            _sleep(min(1, left))
+        self(force=True)
+
+
 class Upload:
+    """A file body that notices a cancelled job between blocks."""
+    timeout = TRANSFER_TIMEOUT
+
     def __init__(self, source, check):
         self.source, self.check = source, check
 

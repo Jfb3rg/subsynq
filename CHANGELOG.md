@@ -6,6 +6,30 @@ De äldre posterna nedan beskriver läget vid respektive version. Senare
 rättelser gäller framför äldre slutsatser. Detta är inte en fullständig lista
 över varje version; mellanliggande ändringar finns i Git-historiken.
 
+## 0.8.589
+
+* Äldre skanningar kompletteras med uppgifter om video och undertext. Köning, omkörning och borttagning jämför versionerna på sidan med filerna på disk.
+* Om en fil ändrats uppdateras den berörda raden. Varningen syns även på små skärmar. Ett pågående jobb för en annan video hindrar inte åtgärden.
+
+## 0.8.588
+
+* Jobbrapporter skiljer väntan på mätvärden från saknad utrustning och skyddas mot sena svar från ett tidigare försök.
+* Hämtning av undertexter använder en korrigerad tidsgräns. Molnanslutningen kontrolleras även när modeller ska frigöras efter avbrott.
+* Utkast för pågående eller återköade jobb skyddas vid gallring.
+
+## 0.8.587
+
+* Jobbrapporten visar när minnet var som lägst, var det mättes och om mätningar saknas. Översättningsmotorns egna värden kräver en ansluten mätkälla.
+* Även korta modellfrågor ingår i tidsmätningen. Ny förebyggande avlastning är avstängd i rapportläget.
+* Rapporten skrivs i bakgrunden så att långsam lagring inte håller kvar mätlåset. Avslutade försök skyddas mot sena uppdateringar.
+
+## 0.8.586
+
+* När kön är låst väntar slutbeskedet. En redan publicerad undertext kontrolleras mot videon och filen innan jobbet markeras som klart.
+* Ett molnjobb som väntar på färskt pris och hälsobesked lämnar plats åt körbara lokala jobb. Om modellerna inte kunde avlastas spärras servern för återbruk.
+* Översättningsrapporten visar när ett fel inträffade och om ett omförsök lyckades. En fråga med osäker leverans upprepas inte automatiskt.
+* En långsam ljudöverföring till taltjänsten blockerar inte längre avlastningen. Gamla resursvärden döljs när mätningen uteblir.
+
 ## 0.8.585
 
 * Två val på modellsidan styr återanvändning av översättningsutkast och väntan vid tillfälliga motorfel. Båda är avstängda från början.

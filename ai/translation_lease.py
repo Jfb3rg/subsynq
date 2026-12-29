@@ -60,7 +60,7 @@ def _read(worker, control, server, job, device):
     with contextlib.closing(sqlite3.connect(worker.DATABASE, timeout=1)) as db:
         db.execute('BEGIN')         # the supervisor writes health and price together; read them together
         lease = journal.current(db)
-        price = journal.get(db, journal.KEY)
+        affordable = lease and journal.price_allowed(db, lease)
         blocked = journal.get(db, 'cloud_disabled') or journal.get(db, 'cloud_key_change')
         stale = journal.stale(db)
     if control.unsafe.is_set() or lease and lease['stop'] or blocked:
@@ -78,12 +78,6 @@ def _read(worker, control, server, job, device):
         raise LeaseError('identity') from None
     if not same:
         raise LeaseError('identity')
-    try:
-        quote = json.loads(price)
-        cap = journal.amount(plan['limit'])
-        affordable = journal.amount(quote['price']) <= cap and journal.amount(quote['quoted_price']) <= cap
-    except (ValueError, KeyError, TypeError):
-        affordable = False
     if not affordable:
         raise LeaseError('price')
     if expired:
@@ -93,6 +87,9 @@ def _read(worker, control, server, job, device):
     fault = lease['health_error']
     if fault is not None and not _timestamp(fault):
         raise LeaseError('health')
+    # Even a live supervisor may be waiting for a provider response.
+    if fault is None and not journal.fresh_check(lease):
+        fault = 'stale'
     return fault, lease.get('last_checked')
 
 

@@ -366,6 +366,13 @@ def final_review_status():
 
 
 def block_release_due():
+    monitor = performance.pressure()
+    if monitor and translation_session.pressure_policy.owns_decision(
+            monitor, translation_session.specialist._draft.get(), getattr(MODEL_JOB, 'active_model', None)):
+        # A profile with exclusive ownership owns all preventive decisions.
+        # Reviews have no durable boundary. Normal cleanup remains mandatory.
+        MODEL_JOB.engine_slow = False
+        return False
     slow = bool(getattr(MODEL_JOB, 'engine_slow', False))
     block = pipeline_text_speed.block_boundary(MODEL_JOB, released=slow)
     if block:
@@ -577,7 +584,7 @@ V2_FRAGMENT_ENABLED = os.environ.get('SUBSYNQ_WHISPER_V2_FRAGMENT_ENABLED', '0')
     '0', 'false', 'no', 'off')
 GPU_WAIT_SECONDS = max(15, int(os.environ.get('SUBSYNQ_GPU_WAIT_SECONDS', '180')))
 ALLOWED_ROOTS = tuple(Path(path) for path in ('/tv', '/movies', '/extra'))
-VERSION = '0.8.585'
+VERSION = '0.8.589'
 CONFIG = Path('/config')
 # Downloading ~20 GB of models onto a fresh server takes far longer than a bare image start.
 CLOUD_CHAIN_SPINUP_SECONDS = 2700
@@ -617,8 +624,8 @@ class JobSuperseded(JobCancelled):
     pass
 
 
-_CLAIMS = {}
-_UNSAVED_ENDS = {}
+_CLAIMS = {}         # (database, job id) -> owner name of the claim this process holds
+_UNSAVED_ENDS = {}   # (database, job id) -> (owner, status, message, values, waits for storage) not stored yet
 
 
 def claim_key(job_id):
@@ -718,17 +725,24 @@ def refresh_resource_usage(include_gpu=False):
     """Merge a fresh CPU/RAM (and optionally GPU VRAM) sample into
     hardware-status.json without touching its other fields."""
     usage = resource_usage()
+    observation = performance.gpu_begin() if include_gpu else None
     gpu = gpu_health(timeout=2) if include_gpu and (GPU_ASR_ENABLED or NATIVE_CUDA_ENABLED) else None
+    if observation and NATIVE_CUDA_ENABLED and gpu:
+        gpu = native_whisper.with_memory(gpu)
     if usage is None and not include_gpu:
         return
     # Also called from the background resource_refresh_loop thread, concurrently
     # with the main thread's own writes (update_job/set_hardware) -- without the
     # lock both sides race on the same hardware-status.tmp file and one of them
     # loses os.replace with "No such file or directory", crashing the job.
+    if observation:
+        performance.gpu_sample(gpu, observation)
     with HARDWARE_LOCK:
         try:
             data = json.loads(HARDWARE.read_text(encoding='utf-8-sig'))
         except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
             return
         if usage is not None:
             data['resources'] = usage
@@ -737,9 +751,17 @@ def refresh_resource_usage(include_gpu=False):
                 'vram_used_gb': round((gpu['vram_total_bytes'] - gpu['vram_free_bytes']) / (1024 ** 3), 1),
                 'vram_total_gb': round(gpu['vram_total_bytes'] / (1024 ** 3), 1),
             } if gpu and 'vram_total_bytes' in gpu and 'vram_free_bytes' in gpu else None
-        temporary = HARDWARE.with_suffix('.tmp')
+        write_hardware_display(data)
+
+
+def write_hardware_display(data):
+    """The queue and device policy must never depend on an optional UI snapshot."""
+    temporary = HARDWARE.with_suffix('.tmp')
+    try:
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
         os.replace(temporary, HARDWARE)
+    except OSError as error:
+        print(f'VARNING: statusfilen kunde inte uppdateras ({type(error).__name__}).', flush=True)
 
 
 def resource_refresh_loop():
@@ -751,7 +773,9 @@ def resource_refresh_loop():
     CPU/RAM refresh cadence."""
     counter = 0
     while True:
-        refresh_resource_usage(include_gpu=(counter % 3 == 0))
+        monitor = performance.pressure()
+        measuring = monitor and not monitor.remote and monitor.device != 'cpu'
+        quietly('resource-sample', refresh_resource_usage, include_gpu=bool(measuring or counter % 3 == 0))
         counter += 1
         time.sleep(2)
 
@@ -768,6 +792,16 @@ def update_job(job_id, status, progress, message, **values):
         cloud_session.update(DATABASE, message=str(message)[:300])
         return
     refresh_resource_usage()
+    owner = values.get('_owner') or _CLAIMS.get(claim_key(job_id))
+    if status in publication.ENDED:
+        # The published file decides together with its journal, exactly as after a restart.
+        wanted = status
+        status, message, path = publication.settle_end(DATABASE, job_id, status, str(message), owner)
+        if status != wanted:
+            progress = 100 if status == 'completed' else 0
+            values.pop('output_path', None)
+        if path and status == 'completed':
+            values['output_path'] = path
     assignments = ['status=?', 'progress=?', 'message=?', 'updated_at=?']
     params = [status, max(0, min(100, int(progress))), message[:500], stamp()]
     for key in ('output_path', 'hardware', 'model', 'media_size_bytes', 'media_mtime_ns',
@@ -777,13 +811,7 @@ def update_job(job_id, status, progress, message, **values):
             params.append(values[key])
     params.extend((job_id, status))
     with contextlib.closing(sqlite3.connect(DATABASE, timeout=10)) as connection, connection as db:
-        if status in ('cancelled', 'failed') and db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='subtitle_outputs'").fetchone():
-            note = publication.status_note(db, job_id)
-            if note:
-                params[2] = (note + ' · ' + message)[:500]
         guard = ''
-        owner = _CLAIMS.get(claim_key(job_id))
         if owner:
 
             guard = (" AND EXISTS (SELECT 1 FROM subtitle_attempts WHERE job_id=? AND owner=?)"
@@ -804,25 +832,67 @@ def update_job(job_id, status, progress, message, **values):
         check_cancelled(job_id)
 
 
-def end_job(job_id, status, message):
+def end_job(job_id, status, message, owner=None, **values):
+    """The one place a run ends. Cancellation wins over a simultaneous failure, a finished job keeps its outcome,
+    and no error here may stop the worker. It can be repeated without changing the result."""
     message = str(message)
+    key = claim_key(job_id)
+    owner = owner or _CLAIMS.get(key)
+    kept = _UNSAVED_ENDS.pop(key, None)
+    if kept and kept[0] == owner and kept[1] in ('completed', 'cancelled') and status != 'cancelled':
+        # The run had already reached its end. An error after that belongs to the cleaning up.
+        status, message, values = kept[1:4]
+    late = {'_owner': owner} if owner != _CLAIMS.get(key) else {}
     try:
         try:
-            update_job(job_id, status, 0, message)
+            update_job(job_id, status, 100 if status == 'completed' else 0, message, **late, **values)
         except JobCancelled as cancelled:
-            detail = '' if str(cancelled) == message else f' · Samtidigt tekniskt fel: {message}'
-            update_job(job_id, 'cancelled', 0, f'{cancelled}{detail}')
+            detail = ('' if status == 'completed' or str(cancelled) == message
+                      else f' · Samtidigt tekniskt fel: {message}')
+            update_job(job_id, 'cancelled', 0, f'{cancelled}{detail}', **late)
     except (sqlite3.Error, OSError) as error:
-        _UNSAVED_ENDS[claim_key(job_id)] = (_CLAIMS.get(claim_key(job_id)), status, message)
-        print(f'VARNING: jobbets slutläge kunde inte sparas ännu ({type(error).__name__}).', flush=True)
+        waiting = isinstance(error, publication.StorageWait)
+        _UNSAVED_ENDS[key] = (owner, status, message, values, waiting)
+        if waiting:
+            quietly('storage', show_storage_wait, job_id, owner)
+        if not (kept and kept[4] == waiting):
+            print(f'VARNING: jobbets slutläge kunde inte sparas ännu ({type(error).__name__}).', flush=True)
+
+
+def complete_job(job_id, message, **values):
+    """The subtitle is already published. A busy database or unreachable storage only delays this receipt."""
+    try:
+        update_job(job_id, 'completed', 100, message, **values)
+    except (sqlite3.Error, OSError) as error:
+        _UNSAVED_ENDS[claim_key(job_id)] = (_CLAIMS.get(claim_key(job_id)), 'completed', message, values,
+                                            isinstance(error, publication.StorageWait))
+        print(f'VARNING: klarbeskedet kunde inte sparas ännu ({type(error).__name__}).', flush=True)
+
+
+def show_storage_wait(job_id, owner):
+    note = 'Väntar på lagring för att kontrollera filbytet'
+    with contextlib.closing(sqlite3.connect(DATABASE, timeout=2)) as connection, connection as db:
+        if not owner or job_attempts.owns(db, job_id, owner):
+            db.execute(f"""UPDATE subtitle_jobs SET message=? WHERE id=? AND COALESCE(message,'')!=?
+                           AND status NOT IN ({','.join('?' * len(job_attempts.FINAL))})""",
+                       (note, job_id, note, *job_attempts.FINAL))
 
 
 def save_pending_ends():
-    for key, (owner, status, message) in list(_UNSAVED_ENDS.items()):
-        del _UNSAVED_ENDS[key]
-        if key == claim_key(key[1]) and owner == _CLAIMS.get(key):
-            end_job(key[1], status, message)
-    return not _UNSAVED_ENDS
+    """Before the next claim: store the outcomes the database could not take. A later owner's status is never touched.
+
+    True when the database took all it could. A job that only waits for its storage keeps its outcome here, stays
+    active and is never claimed again, while other jobs may go on."""
+    for key, (owner, status, message, values, _) in list(_UNSAVED_ENDS.items()):
+        if key != claim_key(key[1]) or _CLAIMS.get(key, owner) != owner:
+            del _UNSAVED_ENDS[key]
+            continue
+        end_job(key[1], status, message, owner, **values)
+        if key not in _UNSAVED_ENDS:
+            quietly('performance', performance.settle, DATABASE, key[1])
+            if STANDARD_PIPELINE:
+                quietly('recovery', cpu_recovery.clear_finished, DATABASE, key[1])
+    return all(entry[4] for entry in _UNSAVED_ENDS.values())
 
 
 def quietly(step, action, *args, **values):
@@ -834,16 +904,13 @@ def quietly(step, action, *args, **values):
         return None
 
 
-def release_lease(job_id):
-    for attempt in range(2):
-        try:
-            cloud_lease.release(DATABASE, job_id, not _CONTROL.unsafe.is_set(), used=False)
-            return
-        except sqlite3.Error as error:
-            print(f'VARNING: molnlånet kunde inte lämnas tillbaka ({type(error).__name__}).', flush=True)
-            if not attempt:
-                time.sleep(1)
-    _CONTROL.unsafe.set()
+def release_lease(job):
+    """Retry the recorded decision. Only unstarted work may return an unused loan."""
+    if job.get('_cloud_handback'):
+        _CONTROL.flush_returns()
+    else:
+        _CONTROL.give_back(job['_cloud_generation'], job['id'],
+                           not job.get('_cloud_started'), used=False)
 
 
 def show_idle(error=None):
@@ -865,7 +932,11 @@ def claim_job(only_deletes=False, *, wait_local=False):
                 cloud_lease.close(db, kept['generation'], 'Certifikatets giltighetstid håller på att gå ut.')
                 session=cloud_session.read_state(db)
             ready = (session.get('state') == 'ready' and not session.get('stop_requested')
-                     and kept.get('session') and kept.get('mode') == 'cuda')
+                     and kept.get('session') and kept.get('mode') == 'cuda'
+                     and (not _CONTROL or (
+                         not _CONTROL.unsafe.is_set() and _CONTROL.server is not None
+                         and _CONTROL.server.get('generation') == kept.get('generation')
+                         and cloud_lease.available(db, kept.get('generation')))))
             if not ready:
                 waiting_modes.append('cloud-gpu')
                 if session.get('state') in ('starting', 'ready') and not session.get('stop_requested'):
@@ -955,18 +1026,27 @@ def check_cancelled(job_id):
 
 
 def recover_interrupted_jobs():
+    # Between jobs this process may still hold an outcome that is not stored. That job is ended, not interrupted.
+    held = {key[1] for key in _UNSAVED_ENDS if key == claim_key(key[1])}
     deferred = publication.reconcile(DATABASE)
     with contextlib.closing(sqlite3.connect(DATABASE, timeout=10)) as connection, connection as db:
         db.execute('BEGIN IMMEDIATE')
         if STANDARD_PIPELINE:
             interrupted = {row[0] for row in db.execute(
                 "SELECT id FROM subtitle_jobs WHERE status IN ('cancel_requested','transcribing','translating','verifying','writing')")}
+            job_attempts.initialize(db)
+            numbers = {}
+            for job_id in interrupted:
+                marker = cpu_recovery.marked(db, job_id)
+                stops = db.execute('SELECT interruptions FROM subtitle_attempts WHERE job_id=?', (job_id,)).fetchone()
+                numbers[job_id] = 2 if marker and marker[0] == 'cpu.v1.2' else 1 if not (stops and stops[0]) else None
+        deferred |= publication.settle_jobs(db, stamp(), deferred | held)
         db.execute('CREATE TEMP TABLE pending_storage (id INTEGER PRIMARY KEY)')
         db.executemany('INSERT INTO pending_storage VALUES (?)', ((i,) for i in deferred))
         db.execute("""UPDATE subtitle_jobs SET message='Väntar på lagring för att kontrollera filbytet'
                       WHERE id IN (SELECT id FROM pending_storage)
                       AND status IN ('transcribing','translating','verifying','writing','cancel_requested')""")
-        publication.settle_jobs(db, stamp(), deferred)
+        db.executemany('INSERT OR IGNORE INTO pending_storage VALUES (?)', ((i,) for i in held))
         db.execute("""UPDATE subtitle_jobs
                       SET status='cancelled', progress=0,
                           message='Avbruten av användaren · ingen undertext skapades', updated_at=?
@@ -975,9 +1055,9 @@ def recover_interrupted_jobs():
                       message='Den underkända AI-undertexten är borttagen · Avstämd efter omstart', updated_at=?
                       WHERE status='deleting' AND EXISTS (SELECT 1 FROM subtitle_removals r
                       WHERE r.job_id=subtitle_jobs.id AND r.state='done')""", (stamp(),))
-        job_attempts.stop_repeated(db, stamp(), deferred)
+        job_attempts.stop_repeated(db, stamp(), deferred | held)
         if STANDARD_PIPELINE:
-            cpu_recovery.recover(db, stamp(), deferred)
+            cpu_recovery.recover(db, stamp(), deferred | held)
         db.execute("""UPDATE subtitle_jobs
                       SET status='queued', progress=0,
                           message='Workern startade om; jobbet återupptas från början', updated_at=?
@@ -986,15 +1066,15 @@ def recover_interrupted_jobs():
         db.execute("""UPDATE subtitle_jobs
                       SET status='delete_queued', progress=0,
                           message='Workern startade om; borttagningen återupptas', updated_at=?
-                      WHERE status='deleting'""", (stamp(),))
+                      WHERE status='deleting' AND id NOT IN (SELECT id FROM pending_storage)""", (stamp(),))
         db.execute("""UPDATE subtitle_jobs
                       SET status='restart_queued', progress=0,
                           message='Workern startade om; omkörningen återupptas', updated_at=?
-                      WHERE status='restarting'""", (stamp(),))
+                      WHERE status='restarting' AND id NOT IN (SELECT id FROM pending_storage)""", (stamp(),))
 
 
     if STANDARD_PIPELINE:
-        performance.reconcile(CONFIG, DATABASE, interrupted - deferred)
+        performance.reconcile(CONFIG, DATABASE, interrupted - deferred - held, numbers)
     return deferred
 
 
@@ -1775,15 +1855,38 @@ def cloud_chain_endpoints(base_url, context):
     saved = TRANSLATE_URL, QWEN_ASR_URL
     TRANSLATE_URL = f'{base_url}/ollama/api/generate'
     QWEN_ASR_URL = f'{base_url}/qwen'
-    install_tls_opener(context)
+    # Each acquisition owns its cleanup. Even a reused address is a new scope.
+    local_pending = getattr(ASR_JOB, 'pending', None)
+    ASR_JOB.pending = None
+    ASR_JOB.scope = object()
+    MODEL_JOB.asr_uncertain = MODEL_JOB.asr_unload_failed = False
     copies = None
     try:
+        install_tls_opener(context)
+        performance.remote_samples(base_url, context)
         if _CONTROL and LANGUAGE_READERS:
             import cloud_runtime
             import model_status
             copies = model_status.cloud_copies.set(frozenset(cloud_runtime.verified_readers(base_url)))
-        yield
+        try:
+            yield
+        except (JobCancelled, SourceQualityError):
+            # A stop can bypass the normal post-ASR release. Only this scope
+            # has both the right endpoint and the original pinned transport.
+            if ASR_JOB.pending is None and not (_CONTROL and _CONTROL.unsafe.is_set()):
+                MODEL_JOB.asr_uncertain = True
+                try:
+                    release_cloud_gpu_memory(deadline=time.monotonic() + 20)
+                except Exception:
+                    MODEL_JOB.asr_uncertain = True
+            raise
     finally:
+        # A failed remote close disqualifies this lease. Never replay it
+        # through a restored local address or through a subsequent lease.
+        if ASR_JOB.pending is not None:
+            MODEL_JOB.asr_uncertain = True
+        ASR_JOB.pending, ASR_JOB.scope = local_pending, None
+        performance.remote_samples(None, None)
         if copies is not None:
             model_status.cloud_copies.reset(copies)
         TRANSLATE_URL, QWEN_ASR_URL = saved
@@ -1797,9 +1900,12 @@ def cloud_base_url():
 
 
 
-def get_speech_timestamps(audio, vad_options=None, sampling_rate=16000, **kwargs):
+def get_speech_timestamps(audio, vad_options=None, sampling_rate=16000, *, standalone=False, **kwargs):
     """Run VAD on the rented server for cloud jobs; never fall back locally."""
     require_active_model(model_id="silero-vad")
+    if standalone:
+        # OpenSubtitles runs independently of the current media job.
+        return local_speech_timestamps(audio, vad_options, sampling_rate=sampling_rate, **kwargs)
     from vad_router import cloud_speech_timestamps
     base = cloud_base_url()
     device = getattr(MODEL_JOB, 'device', None) or ''
@@ -1818,22 +1924,26 @@ def get_speech_timestamps(audio, vad_options=None, sampling_rate=16000, **kwargs
 QWEN_RESTART_WAIT_SECONDS = 90
 
 
-def wait_for_cloud_qwen(base, seconds=QWEN_RESTART_WAIT_SECONDS):
-    deadline = time.monotonic() + seconds
-    time.sleep(1.5)
-    while True:
+def wait_for_cloud_qwen(base, seconds=QWEN_RESTART_WAIT_SECONDS, *, deadline=None):
+    from translation_recovery import open_request
+    end = deadline if deadline is not None else time.monotonic() + seconds
+    time.sleep(min(1.5, max(0, end-time.monotonic())))
+    while time.monotonic() < end:
+        if _CONTROL and _CONTROL.unsafe.is_set():
+            return False
         try:
-            with urllib.request.urlopen(urllib.request.Request(f'{base}/qwen/health'), timeout=5) as response:
-                if json.load(response).get('status') == 'ready':
+            with open_request(urllib.request.Request(f'{base}/qwen/health'), timeout=5, deadline=deadline) as response:
+                health = json.load(response)
+                if (isinstance(health, dict) and health.get('status') == 'ready' and health.get('model_loaded') is False
+                        and health.get('pair_active', False) is False):
                     return True
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, ValueError, ssl.SSLError, OSError):
             pass
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(1)
+        time.sleep(min(1, max(0, end-time.monotonic())))
+    return False
 
 
-def release_cloud_gpu_memory():
+def release_cloud_gpu_memory(*, deadline=None):
     """Ask the rented server to hand back the memory Whisper and Qwen3-ASR hold (`/release`, ai/cloud_cpu_service.py) before the translation
     model loads: with them resident gemma3:27b got 16.7 GiB of a 24 GiB card, ran partly on the CPU and generated 4 tokens/s instead of 33. Returns the server's answer, or None when the job does not run on a rented server or the server cannot do it: it
     then runs as before and the job is never failed by this."""
@@ -1841,14 +1951,34 @@ def release_cloud_gpu_memory():
     if not base:
         return None
     try:
+        from translation_recovery import open_request
         request = urllib.request.Request(f'{base}/release', data=b'', method='POST')
-        with urllib.request.urlopen(request, timeout=90) as response:
+        with open_request(request, deadline=deadline, timeout=90) as response:
             answer = json.load(response)
-        print('Molnserverns minne frigjort.', flush=True)
-        if isinstance(answer, dict) and answer.get('qwen') and not wait_for_cloud_qwen(base):
-            print(f'VARNING: Qwen-tjänsten på molnservern svarar inte {QWEN_RESTART_WAIT_SECONDS} s efter omstarten.', flush=True)
+        if not isinstance(answer, dict):
+            raise ValueError('Ogiltigt avlastningssvar.')
+        restarted = answer.get('qwen')
+        scoped = getattr(ASR_JOB, 'scope', None) is not None
+        if scoped and answer.get('whisper_error'):
+            MODEL_JOB.asr_unload_failed = True
+        ready = not restarted or wait_for_cloud_qwen(base, deadline=deadline)
+        if (type(answer.get('whisper')) is bool and type(restarted) is bool
+                and not answer.get('whisper_error') and ready and not answer.get('pair_active')
+                and not (scoped and MODEL_JOB.asr_unload_failed)):
+            if scoped:
+                MODEL_JOB.asr_uncertain = False
+            print('Avlastning av Whisper och Qwen bekräftad.', flush=True)
+        else:
+            if getattr(ASR_JOB, 'scope', None) is not None:
+                MODEL_JOB.asr_uncertain = True
+            if not ready:
+                print('VARNING: Qwen svarar inte med bekräftad avlastning efter omstart.', flush=True)
+            else:
+                print('VARNING: Avlastning av Whisper eller Qwen är obekräftad.', flush=True)
         return answer
     except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, ValueError, ssl.SSLError, OSError) as error:
+        if getattr(ASR_JOB, 'scope', None) is not None:
+            MODEL_JOB.asr_uncertain = True
         print(f'VARNING: molnservern kunde inte frigöra Whisper/Qwen: {error!r}', flush=True)
         return None
 
@@ -1889,10 +2019,11 @@ def fetch_cloud_logs(base_url, limit=700):
     return ' || '.join(lines)[-limit:] or None
 
 
-def fetch_cloud_vram(base_url):
+def fetch_cloud_vram(base_url, *, deadline=None):
     """The rented GPU server's per-phase VRAM peaks (see VramMonitor), or None. Never raises."""
     try:
-        with urllib.request.urlopen(f'{base_url}/vram', timeout=20) as response:
+        from translation_recovery import open_request
+        with open_request(f'{base_url}/vram', deadline=deadline, timeout=20) as response:
             data = json.load(response)
     except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException,
             ValueError, ssl.SSLError, OSError):
@@ -1911,11 +2042,11 @@ def vram_summary(data):
             f'av {gib(data.get("total_mib"))}')
 
 
-def record_cloud_vram(job, base_url):
+def record_cloud_vram(job, base_url, *, deadline=None):
     """Save and print the VRAM peaks before the server is destroyed. Never raises or changes
     the job's own result; sampling is periodic, so the peaks are a lower bound."""
     try:
-        data = fetch_cloud_vram(base_url)
+        data = fetch_cloud_vram(base_url, deadline=deadline)
         if not data:
             return None
         summary = vram_summary(data)
@@ -1931,9 +2062,10 @@ def record_cloud_vram(job, base_url):
         return None
 
 
-def record_cloud_logs(job, base_url, failed=False, startup=False):
+def record_cloud_logs(job, base_url, failed=False, startup=False, *, deadline=None):
     try:
-        with urllib.request.urlopen(f'{base_url}/log', timeout=15) as response:
+        from translation_recovery import open_request
+        with open_request(f'{base_url}/log', timeout=15, deadline=deadline) as response:
             logs = json.load(response).get('logs') or {}
         folder = CONFIG / 'cloud-logs'
         folder.mkdir(parents=True, exist_ok=True)
@@ -1963,8 +2095,11 @@ def vram_recorder(job, base_url):
         failed = True
         raise
     finally:
-        record_cloud_vram(job, base_url)
-        record_cloud_logs(job, base_url, failed=failed)
+        deadline = time.monotonic() + 20
+        if not (_CONTROL and _CONTROL.unsafe.is_set()):
+            record_cloud_vram(job, base_url, deadline=deadline)
+        if time.monotonic() < deadline and not (_CONTROL and _CONTROL.unsafe.is_set()):
+            record_cloud_logs(job, base_url, failed=failed, deadline=deadline)
 
 
 def fetch_vast_container_log(api_key, instance_id, limit=700):
@@ -2457,13 +2592,15 @@ def cloud_wanted_gpu(provider, mode):
     return load_cloud_profile()['gpu'] if provider == 'vast' and mode == 'cuda' else ''
 
 
-def cloud_server_is_ready(base_url, context):
+def cloud_server_is_ready(base_url, context, *, returning=False):
     """True when a kept server still answers `ready` over its pinned certificate."""
     try:
         install_tls_opener(context)
         with urllib.request.urlopen(f'{base_url}/health', timeout=10) as response:
             health = json.load(response)
         ready = isinstance(health, dict) and health.get('status') == 'ready'
+        if ready and returning:
+            ready = health.get('asr_idle') is True
         if ready and _CONTROL:
             import model_revisions
             primary = health.get('language_reader') or {}
@@ -2524,10 +2661,10 @@ def acquire_cloud_chain(job, provider, mode):
     global _KEPT_CLOUD, _SESSION_IN_USE
     if _CONTROL:
         server = _CONTROL.server
+        job['_cloud_started'] = True
         if (not server or job.get('_cloud_generation')!=server['generation'] or provider!=server['provider']
                 or _CONTROL.unsafe.is_set() or time.time()+60>=server['expires']
                 or not cloud_server_is_ready(server['base_url'],server['tls_context'])):
-            cloud_lease.release(DATABASE,job['id'],False,used=False)
             raise RuntimeError('Molnserverns identitet eller hälsa kunde inte bekräftas.')
         MODEL_JOB.cloud_models=server['cloud_models']
         job['cloud_offer']=dict(server['offer'])
@@ -2618,20 +2755,21 @@ def record_cloud_cleanup(status, models=None):
 
 def finish_cloud_chain(job, provider, mode, instance_id, base_url, tls_context, reusable):
     global _KEPT_CLOUD, _SESSION_IN_USE
+    reusable = reusable and not getattr(MODEL_JOB, 'asr_uncertain', False)
     if _CONTROL:
         ok=False
         try:
             ok=(reusable and not _CONTROL.unsafe.is_set()
                 and unload_cloud_models(base_url,tls_context,getattr(MODEL_JOB,'cloud_models',None))
-                and cloud_server_is_ready(base_url,tls_context))
+                and cloud_server_is_ready(base_url,tls_context,returning=True))
         finally:
-            cloud_lease.release(DATABASE,job['id'],ok)
-            _CONTROL.wake.set()
+            _CONTROL.give_back(job['_cloud_generation'], job['id'], ok, used=True)
+            job['_cloud_handback'] = True
         return
     session, _SESSION_IN_USE = _SESSION_IN_USE, False
     if session:
         if (reusable and unload_cloud_models(base_url, tls_context, getattr(MODEL_JOB, 'cloud_models', None))
-                and (not STANDARD_PIPELINE or cloud_server_is_ready(base_url, tls_context))):
+                and cloud_server_is_ready(base_url, tls_context, returning=True)):
             _KEPT_CLOUD = {'provider': provider, 'mode': mode, 'gpu': cloud_wanted_gpu(provider, mode), 'instance_id': instance_id,
                            'base_url': base_url, 'tls_context': tls_context, 'cloud_models': getattr(MODEL_JOB, 'cloud_models', None),
                            'since': time.monotonic(), 'session': True}
@@ -2656,6 +2794,8 @@ def finish_cloud_chain(job, provider, mode, instance_id, base_url, tls_context, 
     if waiting and not unload_cloud_models(base_url, tls_context, getattr(MODEL_JOB, 'cloud_models', None)):
         print('Molnservern kunde inte frigöra GPU-minnet; den förstörs i stället för att behållas.', flush=True)
         waiting = False
+    if waiting:
+        waiting = cloud_server_is_ready(base_url, tls_context, returning=True)
     if waiting:
         _KEPT_CLOUD = {'provider': provider, 'mode': mode, 'gpu': cloud_wanted_gpu(provider, mode),
                        'instance_id': instance_id, 'base_url': base_url, 'tls_context': tls_context,
@@ -2815,7 +2955,7 @@ def speech_for_sync(media, audio_track=None):
         raw = subprocess.run(['ffmpeg', '-v', 'error', '-ss', f'{start:.2f}', '-t', f'{length:.2f}', '-i', str(media), '-map', f"0:{track['index']}",
                               *centre, '-ar', '16000', '-f', 's16le', '-'], capture_output=True, timeout=300, check=True).stdout
         audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        for span in get_speech_timestamps(audio, VadOptions(threshold=.5, min_speech_duration_ms=200, min_silence_duration_ms=150, speech_pad_ms=60)):
+        for span in get_speech_timestamps(audio, VadOptions(threshold=.5, min_speech_duration_ms=200, min_silence_duration_ms=150, speech_pad_ms=60), standalone=True):
             speech.append((start + span['start'] / 16000, start + span['end'] / 16000))
     return speech, windows
 
@@ -2841,6 +2981,7 @@ def opensubtitles_request_loop():
             name = Path(request['media_path']).name
             try:
                 result = opensubtitles.fetch(CONFIG, request['media_path'], 'SubSynq worker',
+                                             opener=urllib.request.build_opener().open,
                                              expected_video=request.get('video_id'),
                                              speech=lambda media: speech_for_sync(media, request.get('audio_track')))
                 opensubtitles.mark_in_library(DATABASE, request['media_path'])
@@ -2871,6 +3012,7 @@ def emergency_subtitle(job):
         try:
             track = (job.get('audio_choice') or {}).get('index', job.get('audio_stream', job.get('audio_track')))
             result = opensubtitles.fetch(CONFIG, job['media_path'], 'SubSynq worker',
+                                         opener=urllib.request.build_opener().open,
                                          expected_video=job.get('_publication_video'),
                                          speech=lambda media: speech_for_sync(media, track))
             opensubtitles.mark_in_library(DATABASE, job['media_path'])
@@ -3040,6 +3182,9 @@ def set_hardware(running, error=None, device='cpu', health=None, fallback_reason
     with HARDWARE_LOCK:
         try:
             data = json.loads(HARDWARE.read_text(encoding='utf-8-sig'))
+            if (not isinstance(data, dict) or not isinstance(data.get('available', []), list)
+                    or not all(isinstance(item, dict) for item in data.get('available', []))):
+                raise ValueError('Ogiltig statusfil')
         except (OSError, ValueError):
             data = {'available': [{'id': 'cpu', 'name': 'CPU', 'backend': 'CPU',
                                    'verified': True, 'available': True}], 'recommended': 'cpu'}
@@ -3086,9 +3231,7 @@ def set_hardware(running, error=None, device='cpu', health=None, fallback_reason
                                  if item.get('id') == 'cpu' else item for item in data.get('available', [])]
             backend = 'moln-GPU' if running and device.startswith('cloud-') else 'lokal NVIDIA CUDA' if running and device == native_whisper.DEVICE_ID else 'CPU'
             data['asr_model'] = f'Whisper large-v3 → språkspecialister · {backend}'
-        temporary = HARDWARE.with_suffix('.tmp')
-        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-        os.replace(temporary, HARDWARE)
+        write_hardware_display(data)
 
 
 def duration(media):
@@ -3351,6 +3494,8 @@ def transcribe(job, media, model, device='cpu', *, focus_intervals=None):
     prepare_asr_job()
     models = SequentialASRModels(model)
     ASR_JOB.pending = models
+    if getattr(ASR_JOB, 'eager', None) is model:
+        ASR_JOB.eager = None
     try:
         if models.active is not None:
             with performance.stage('load', 'large-v3', 'reloads'):
@@ -5247,6 +5392,8 @@ def log_model_timing(event, request, started, *, result=None):
     job_id = getattr(MODEL_JOB, 'job_id', None)
     if job_id is None:
         return
+    if event != 'model_start':
+        performance.text_sample(request, result, started, event == 'model_complete', LLM_PARALLEL > 1)
     tracker = getattr(MODEL_JOB, 'speed_tracker', None)
     if tracker and event == 'model_start':
         tracker.started(request)
@@ -5329,12 +5476,16 @@ def finish_model_job(job_id):
         _CALL_CACHE.pop(job_id, None)
     pipeline_token_count.clear(MODEL_JOB)
     MODEL_JOB.job_id = None  # A pending cancellation must not block cleanup.
-    performance.cleanup('unknown' if getattr(MODEL_JOB, 'used', False) else 'unused')
+    pressure = performance.pressure()
+    previous_release = pressure and pressure.metrics.get('p_action') in (2,7)
+    performance.cleanup('unknown' if getattr(MODEL_JOB, 'used', False) else
+                        'confirmed' if previous_release else 'unused')
     MODEL_JOB.phase = 'cleanup'
     try:
         if str(getattr(MODEL_JOB, 'device', None) or '').startswith('cloud-'):
             # The rented server's models are released there (unload_cloud_models) or go with the server. The home engine never had them:
-
+            # asking it would fail when it is down and leave a pending cleanup that stops the next job.
+            performance.draft_value('draft_cloud_cleanup', 1)
             outcome = getattr(MODEL_JOB, 'cloud_cleanup', None) or {}
             if getattr(MODEL_JOB, 'used', False) or outcome.get('models'):
                 status = outcome.get('status', 'unknown')
@@ -5352,6 +5503,8 @@ def finish_model_job(job_id):
                 MODEL_JOB.cleanup_pending = (
                     getattr(MODEL_JOB, 'active_model', None) or MODEL_NAME)
                 performance.cleanup('failed')
+                if getattr(MODEL_JOB, 'guard_local', False) is True:
+                    performance.draft_value('draft_local_held', 1)
                 # Never replace the original job result with a cleanup failure.
                 print(json.dumps({'event': 'model_cleanup', 'job_id': job_id,
                                   'status': 'error', 'error_type': type(error).__name__}), flush=True)
@@ -5561,7 +5714,7 @@ def call_ollama(request):
         MODEL_JOB.requested_ctx = (original.get('options') or {}).get('num_ctx')
         with (performance.service_call('llm', model=shown_model_name(request.get('model', MODEL_NAME)),
                                        remote=bool(cloud_base_url()))
-              if request.get('keep_alive') != 0 else contextlib.nullcontext()):
+              if request.get('keep_alive') != 0 else performance.auxiliary('unload')):
             # Count only dispatched variants. Prompt construction probes and cache hits do not count.
             if getattr(original, 'instruction_prefix', False) is True:
                 performance.add('trial_instructions')
@@ -5660,9 +5813,61 @@ def local_engine_step(action, *failures):
         raise ReviewEngineHeld('Granskningen uteblev. Den lokala motorns avlastning är inte bekräftad.') from error
 
 
+_UNSETTLED = {}                 # 586: owner of a job claim -> digests of the questions the engine may have received without a usable answer
+QUESTION_SECONDS = 900          # one question with all its attempts and pauses
+
+
+def unsettled_questions():
+    """The set for the claim this process works on, shared by its parallel parts. None without a claim. Hold _CALL_CACHE_LOCK."""
+    owner = _CLAIMS.get(claim_key(getattr(MODEL_JOB, 'job_id', None)))
+    if not owner:
+        return None
+    if owner not in _UNSETTLED:
+        _UNSETTLED.clear()              # owners are never reused, and this process holds one claim at a time
+    return _UNSETTLED.setdefault(owner, set())
+
+
+def question_digest(request):
+    # A new sample cannot establish whether the same input was delivered.
+    # Completed answers never enter the uncertain set and may be refined.
+    body = {key: value for key, value in request.items() if key not in ('keep_alive', 'options', 'stream')}
+    return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def resend_seconds(begun):
+    """What is left for one more attempt at the question: its own limit and, on a rented server, the rental's end."""
+    left = QUESTION_SECONDS - (time.monotonic() - begun)
+    server = getattr(_CONTROL, 'server', None) if str(getattr(MODEL_JOB, 'device', None) or '').startswith('cloud-') else None
+    if server and server.get('expires') is not None:
+        left = min(left, server['expires'] - time.time() - 60)
+    return left
+
+
+UNSETTLED_TEXT = ('Frågan kan ha tagits emot och skickas därför inte igen i detta försök. Sparade utkast kan prövas vid nästa jobb du startar, '
+                  'om sparandet är på och underlaget är oförändrat.')
+
+
+def record_engine_release(model, result):
+    """Stop comparing timings across a release, even if its receipt was lost."""
+    confirmed = (isinstance(result, dict) and result.get('done_reason') == 'unload'
+                 and not result.get('error') and result.get('done', True) is True)
+    monitor = performance.pressure()
+    if monitor:
+        with monitor.lock:
+            monitor.trend.reset()
+            monitor.managed = None
+    pipeline_text_speed.engine_released(MODEL_JOB, model, confirmed=confirmed)
+    tracker = getattr(MODEL_JOB, 'speed_tracker', None)
+    if tracker:
+        tracker.engine_released(model, confirmed=confirmed)
+    if confirmed:
+        performance.ollama(result, model)
+
+
 def _send_ollama(request):
     import comparison_budget
-
+    import translation_recovery as transport
+    # 581: a comparison gets exactly one attempt here. The comparer orders any new one, and every attempt is charged right before it is sent.
     comparing = getattr(MODEL_JOB, 'comparing', False) is True and request.get('keep_alive') != 0
     # A switch must also acknowledge unloading before the optional question.
     reviewing = getattr(MODEL_JOB, 'optional_review', False) is True
@@ -5698,18 +5903,19 @@ def _send_ollama(request):
             check_cancelled(MODEL_JOB.job_id)
         require_text_model(request.get('model'))
 
-    def still_owned():
+    def still_owned(timeout=1):
         still_allowed()
         job_id = getattr(MODEL_JOB, 'job_id', None)
         owner = _CLAIMS.get(claim_key(job_id))
         if owner:
-            with contextlib.closing(sqlite3.connect(DATABASE, timeout=1)) as db:
+            with contextlib.closing(sqlite3.connect(DATABASE, timeout=timeout)) as db:
                 if not job_attempts.owns(db, job_id, owner):
                     raise JobSuperseded('Jobbet har tagits över av ett senare försök')
     session = translation_session.specialist._draft.get()
     if session and session.active and request.get('keep_alive') != 0:
         if gated:
             request = {**request, 'options':{**request.get('options',{}), 'num_gpu':999}}
+        session.previous_model = getattr(MODEL_JOB,'active_model',None)
         replay = session.lookup(request, actual)
         if replay is not None:
             return replay
@@ -5722,9 +5928,14 @@ def _send_ollama(request):
         MODEL_JOB.active_model = requested
     local_guard = getattr(MODEL_JOB, 'guard_local', False) is True and not device.startswith('cloud-') and not cloud_base_url()
     if local_guard and request.get('keep_alive') == 0:
-        return local_engine_step(
-            lambda: local_engine_guard.release(DATABASE, TRANSLATE_URL, request['model'], time.monotonic()+30),
-            local_engine_guard.EngineHeld, OSError, http.client.HTTPException, ValueError)
+        reply = None
+        try:
+            reply = local_engine_step(
+                lambda: local_engine_guard.release(DATABASE, TRANSLATE_URL, request['model'], time.monotonic()+30),
+                local_engine_guard.EngineHeld, OSError, http.client.HTTPException, ValueError)
+            return reply
+        finally:
+            record_engine_release(request['model'], reply)
     if session and session.active and request.get('keep_alive') != 0:
         return session.send(request, actual)
     if local_guard:
@@ -5735,6 +5946,36 @@ def _send_ollama(request):
             local_engine_guard.EngineHeld)
     payload = json.dumps(request, ensure_ascii=False).encode()
     last_error = None
+    question = request.get('keep_alive') != 0       # an unload may be repeated, a question only by the rules in translation_recovery
+    digest = question_digest(request) if question else None
+    begun = time.monotonic()
+    asked = False
+
+    def settle(error, detail='', pause=0):
+        """Whether the same question may be sent again. One that may have been received is remembered for the rest of the claim."""
+        if not question:
+            return True
+        safe = transport.may_resend(transport.classify(error, detail), sent=sent)
+        if not safe and sent:
+            with _CALL_CACHE_LOCK:
+                known = unsettled_questions()
+                if known is not None:
+                    known.add(digest)
+        return safe and resend_seconds(begun) > pause
+
+    def review_failure(message, resend):
+        error = ReviewTransportError(message)
+        error.resend = resend
+        return error
+    if question:
+        with _CALL_CACHE_LOCK:
+            repeated = digest in (unsettled_questions() or ())
+        if repeated:
+            if reviewing:
+                raise review_failure('Granskningsfrågan har redan skickats utan säkert svar.', False)
+            if comparing:
+                raise comparison_budget.DeliveryUncertain('Jämförelsefrågan har redan skickats utan säkert svar.')
+            raise RuntimeError('Samma modellfråga har redan skickats utan säkert svar. ' + UNSETTLED_TEXT)
     for attempt in range(3):
         job_id = getattr(MODEL_JOB, 'job_id', None)
         if job_id is not None:
@@ -5744,9 +5985,9 @@ def _send_ollama(request):
         started = time.monotonic()
         outcome = 'model_error'
         result = None
-        sent = False
-        if request.get('keep_alive') != 0 and attempt:
-            require_text_model(request.get('model'))        # paused while the last attempt failed
+        sent = answering = False
+        if question and attempt:
+            still_owned(5)          # cancelled, paused or taken over while the last attempt failed
         try:
             if gated:
                 # Every attempt: a restarted engine makes the previous check worthless, and it may come back partly on the CPU.
@@ -5758,11 +5999,15 @@ def _send_ollama(request):
                 payload = json.dumps(require_cloud_gpu(TRANSLATE_URL, request, actual, still_allowed), ensure_ascii=False).encode()
                 still_allowed()
                 started = time.monotonic()
+            if question and attempt and resend_seconds(begun) <= 0:
+                raise RuntimeError('Tiden för ett nytt försök räcker inte. Modellfrågan skickas inte igen.') from last_error
             if spend:
                 still_allowed()
                 spend()
                 started = time.monotonic()
             sent = True
+            if not asked:
+                asked, begun = True, time.monotonic()       # the preload has its own limit
             if request.get('keep_alive') != 0:
                 if attempt == 0:
                     performance.context(getattr(MODEL_JOB, 'requested_ctx', None),
@@ -5774,8 +6019,15 @@ def _send_ollama(request):
             log_model_timing('model_start', request, started)
             http_request = urllib.request.Request(
                 TRANSLATE_URL, data=payload, headers={'Content-Type': 'application/json'})
-            with urllib.request.urlopen(http_request, timeout=900) as response:
-                result = strict_json.loads(response.read())
+            with transport.open_plain(http_request, timeout=max(1, resend_seconds(begun)) if question and attempt else 900) as response:
+                answering = True
+                body = response.read()
+            try:
+                result = strict_json.loads(body)
+            except ValueError:
+                if question and transport.cut_short(body):
+                    raise http.client.IncompleteRead(b'') from None
+                raise
             if not isinstance(result, dict):
                 result = None
                 raise ValueError('Modelltjänstens svar är inte ett JSON-objekt.')
@@ -5804,10 +6056,13 @@ def _send_ollama(request):
             except (ValueError, AttributeError):
                 detail = str(error.reason)
             except (OSError, http.client.HTTPException) as read_error:
-                if not reviewing:
+                if not reviewing and not question:
                     raise
                 if isinstance(read_error, TimeoutError) or isinstance(getattr(read_error, 'reason', None), TimeoutError):
                     performance.add('timeouts')
+                    settle(read_error)
+                    if not reviewing:
+                        raise RuntimeError('Översättningsmotorns tidsgräns överskreds. ' + UNSETTLED_TEXT) from read_error
                     raise ReviewTimeout('Granskningens tidsgräns överskreds.') from read_error
                 detail = str(error.reason)
             if (error.code == 400 and request.get('truncate') is False
@@ -5818,21 +6073,29 @@ def _send_ollama(request):
                     raise OutputTruncated('Granskningsfrågan ryms inte.') from error
                 if comparing:
                     raise comparison_budget.AnswerCutOff('Jämförelsens fråga ryms inte i modellens kontext.') from error
-            if reviewing and error.code in (500,502,503,504):
-                raise ReviewTransportError('Granskningsmotorn svarade inte.') from error
-            if comparing and error.code == 500 and RUNNER_CRASH.search(detail):
+            failed = error.code in (500, 502, 503, 504)
+            pause = 5 * (attempt + 1)
+            again = failed and settle(error, detail, pause)
+            if reviewing and failed:
+                raise review_failure('Granskningsmotorn svarade inte.', again) from error
+            crashed = error.code == 500 and (RUNNER_CRASH.search(detail) or transport.classify(error, detail) == 'runner')
+            if comparing and crashed:
+                if not again:
+                    raise comparison_budget.DeliveryUncertain('Modellmotorn bröt jämförelsen utan säkert besked.') from error
                 raise comparison_budget.RecoverableTransport(f'Modellkörningen kraschade under jämförelsen ({detail[:120]}).', pause=5) from error
-            if not reviewing and error.code == 500 and attempt < 2 and RUNNER_CRASH.search(detail):
-
-                pause = 5 * (attempt + 1)
+            if not reviewing and crashed and again and attempt < 2:
+                # The engine itself says that the model process ended, and starts it again on the next request. A bare "unexpected EOF" does not say so.
+                last_error = error
                 print(f'VARNING: modellkörningen kraschade ({detail[:120]}); försöker igen om {pause} s.', flush=True)
                 time.sleep(pause)
                 continue
             raise RuntimeError(
                 f'Översättningsmotorn svarade HTTP {error.code}: {detail}. '
-                'Tekniskt modellfel, inte underkänd undertext.') from error
+                'Tekniskt modellfel, inte underkänd undertext.'
+                + (' ' + UNSETTLED_TEXT if question and sent and failed and not again else '')) from error
         except TimeoutError as error:
             performance.add('timeouts')
+            settle(error)
             if job_id is not None:
                 check_cancelled(job_id)
             if reviewing:
@@ -5840,20 +6103,32 @@ def _send_ollama(request):
             raise RuntimeError(
                 'Översättningsmotorn svarade inte inom 15 minuter. '
                 'Begäran upprepas inte automatiskt.') from error
-        except (urllib.error.URLError, ConnectionError, http.client.HTTPException) as error:
+        except (OSError, http.client.HTTPException) as error:
+            if not (question and sent) and not isinstance(error, (urllib.error.URLError, ConnectionError, http.client.HTTPException)):
+                raise               # a local file or setting, not the engine
+            if answering:
+                error.transport_phase = 'sent'
             if job_id is not None:
                 check_cancelled(job_id)
+            again = settle(error, pause=2)
             if isinstance(getattr(error, 'reason', None), TimeoutError):
                 performance.add('timeouts')
                 if reviewing:
                     raise ReviewTimeout('Granskningens tidsgräns överskreds.') from error
                 raise RuntimeError('Översättningsmotorns tidsgräns överskreds; begäran upprepas inte.') from error
             if reviewing:
-                raise ReviewTransportError('Granskningsmotorns anslutning bröts.') from error
+                raise review_failure('Granskningsmotorns anslutning bröts.', again) from error
             if comparing:
-                if not comparison_budget.recoverable(error):
+                if not comparison_budget.connection_lost(error):
                     raise RuntimeError('Anslutningen till modelltjänsten kunde inte verifieras; jämförelsen upprepas inte.') from error
+                if not again:
+                    raise comparison_budget.DeliveryUncertain('Anslutningen bröts under jämförelsen utan säkert besked.') from error
                 raise comparison_budget.RecoverableTransport('Anslutningen bröts under jämförelsen.') from error
+            if not again:
+                if transport.classify(error) == 'tls':
+                    raise RuntimeError('Anslutningen till modelltjänsten kunde inte verifieras. Modellfrågan skickas inte igen.') from error
+                raise RuntimeError('Anslutningen till översättningsmotorn bröts. '
+                                   + (UNSETTLED_TEXT if sent else 'Modellfrågan skickas inte igen.')) from error
             last_error = error
             if attempt < 2:
                 time.sleep(2)
@@ -5865,13 +6140,7 @@ def _send_ollama(request):
                                 else 'llm_errors')
                 performance.request_time(started, time.monotonic())
             if request.get('keep_alive') == 0:
-                pipeline_text_speed.engine_released(MODEL_JOB, request.get('model'), confirmed=(
-                    isinstance(result, dict) and result.get('done_reason') == 'unload'))
-            if request.get('keep_alive') == 0 and isinstance(result,dict) and result.get('done_reason') == 'unload':
-                performance.ollama(result, request.get('model'))
-            if request.get('keep_alive') == 0 and getattr(MODEL_JOB, 'speed_tracker', None):
-                MODEL_JOB.speed_tracker.engine_released(request.get('model'), confirmed=(
-                    isinstance(result, dict) and result.get('done_reason') == 'unload'))
+                record_engine_release(request.get('model'), result)
             if sent:
                 log_model_timing(outcome, request, started, result=result)
     raise RuntimeError('Den lokala svenska översättaren kunde inte nås.') from last_error
@@ -6990,6 +7259,8 @@ def assess_translation_quality(rows, *, audit=None, target_key='sv', target_lang
                 if isinstance(error, ReviewTimeout):
                     recovery.transport_stopped.set()
                     recovery.unavailable(sample)
+                elif getattr(error, 'resend', True) is False:
+                    recovery.unavailable(sample)            # the engine may have received the question
                 else:
                     recovery.failed(sample, group, '', 'transport')
                 continue
@@ -7172,7 +7443,7 @@ def assess_translation_quality(rows, *, audit=None, target_key='sv', target_lang
                     raise
                 if isinstance(error, ReviewTimeout):
                     recovery.transport_stopped.set()
-                if recovery.transport_stopped.is_set() or group.get('retry'):
+                if recovery.transport_stopped.is_set() or group.get('retry') or getattr(error, 'resend', True) is False:
                     recovery.unavailable(sample)
                 else:
                     recovery.failed(sample,group,'','transport')
@@ -10790,6 +11061,7 @@ class SequentialASRModels:
         # fall back to weights on this machine.
         self.remote = model if isinstance(model, RemoteCloudWhisperModel) else None
         self.qwen_pending = False
+        self.qwen_owner = (QWEN_ASR_URL, getattr(ASR_JOB, 'scope', None))
         self.service_info = self.offered = None
 
     def confirm_specialist(self, job, reader, device):
@@ -10841,6 +11113,8 @@ class SequentialASRModels:
     def release_qwen(self):
         self.service_info = self.offered = None
         if self.qwen_pending:
+            if self.qwen_owner != (QWEN_ASR_URL, getattr(ASR_JOB, 'scope', None)):
+                raise RuntimeError('Qwen-avlastningen hör till en annan anslutning.')
             qwen_unload()
             self.qwen_pending = False
 
@@ -10969,10 +11243,28 @@ def preflight_job(job):
     publication.preflight(DATABASE, job, safe_media(job['media_path']))
 
 
+def own_eager(model):
+    # The factory already loaded the weights. Any later check can abort.
+    ASR_JOB.eager = model
+    return model
+
+
+def close_unclaimed_primary():
+    model = getattr(ASR_JOB, 'eager', None)
+    if model is not None:
+        models = SequentialASRModels(model)
+        ASR_JOB.pending, ASR_JOB.eager = models, None
+        models.close()
+        ASR_JOB.pending = None
+
+
 def prepare_asr_job():
     """Do not load a new job over weights whose previous cleanup failed."""
     pending = getattr(ASR_JOB, 'pending', None)
-    if pending is not None:
+    # Before cloud acquisition this slot still belongs to the local engine.
+    acquiring = (str(getattr(MODEL_JOB, 'device', '')).startswith('cloud-')
+                 and getattr(ASR_JOB, 'scope', None) is None)
+    if pending is not None and not acquiring:
         pending.close()
         ASR_JOB.pending = None
     release_language_model_before_asr()
@@ -11243,8 +11535,7 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
             for_target(job, 'en', [], unavailable='export_failed')
         if job.get('review_counts') or job.get('reading_shortages') or job.get('speech_coverage') or job.get('export_checks'):
             save_final_report(job, media, doubtful, no_speech, source_rows=translated, gap_words=gap_words)
-    update_job(job['id'], 'completed', 100, f'Klar · {len(rows)} repliker{note}',
-                output_path=str(output))
+    complete_job(job['id'], f'Klar · {len(rows)} repliker{note}', output_path=str(output))
     set_hardware(False, health=gpu_health())
 
 
@@ -11429,7 +11720,7 @@ def main():
     except ValueError:      # not the main thread (tests)
         pass
     health = gpu_health(timeout=8)
-    set_hardware(False, health=health)
+    quietly('hardware', set_hardware, False, health=health)
     pending_storage = recover_interrupted_jobs()
     retry_storage = time.monotonic() + 30
     if not _CONTROL:
@@ -11450,7 +11741,12 @@ def main():
     last_waiting_note = 0.0
     draft_sweep = 0
     while True:
-
+        if _CONTROL:
+            _CONTROL.flush_returns()
+        if _UNSAVED_ENDS and not save_pending_ends():
+            time.sleep(2)
+            continue
+        # Only between jobs. An outstanding journal must never trigger another ASR run.
         if pending_storage and time.monotonic() >= retry_storage:
             try:
                 pending_storage = recover_interrupted_jobs()
@@ -11463,9 +11759,6 @@ def main():
             if not _CONTROL:
                 expire_kept_cloud_server()
         waiting_for_models = not STANDARD_PIPELINE and local_jobs_must_wait(model_downloads)
-        if _UNSAVED_ENDS and not save_pending_ends():
-            time.sleep(2)
-            continue
         try:
             if STANDARD_PIPELINE:
                 if time.monotonic() >= draft_sweep:
@@ -11490,7 +11783,7 @@ def main():
                 last_waiting_note = time.monotonic()
             if time.monotonic() - last_probe >= 10:
                 health = gpu_health()
-                set_hardware(False, health=health)
+                quietly('hardware', set_hardware, False, health=health)
                 last_probe = time.monotonic()
             time.sleep(2)
             continue
@@ -11504,6 +11797,7 @@ def main():
         MODEL_JOB.phase = None
         MODEL_JOB.device = None
         MODEL_JOB.cloud_models = None
+        MODEL_JOB.asr_uncertain = False
         MODEL_JOB.best_prompt_speed = 0.0
         MODEL_JOB.engine_slow = False
         MODEL_JOB.speed_tracker = None
@@ -11599,7 +11893,7 @@ def main():
                     if cuda_model is None:
                         with performance.stage('load', 'large-v3', 'loads'):
                             import primary_handoff
-                            cuda_model = primary_handoff.setup(lambda: native_whisper.load_model('large-v3', 'cuda'),
+                            cuda_model = primary_handoff.setup(lambda: own_eager(native_whisper.load_model('large-v3', 'cuda')),
                                                                device, job['id'], getattr(MODEL_JOB, 'attempt', None))
                     model = cuda_model
                 else:
@@ -11613,9 +11907,9 @@ def main():
                     update_job(job['id'], 'transcribing', 1, 'Laddar Whisper large-v3 på CPU')
                     with performance.stage('load', 'large-v3', 'loads'):
                         import primary_handoff
-                        cpu_model = primary_handoff.setup(lambda: WhisperModel(
+                        cpu_model = primary_handoff.setup(lambda: own_eager(WhisperModel(
                             'large-v3', device='cpu', compute_type='int8', cpu_threads=cpu_budget(6),
-                            download_root='/models', local_files_only=True),
+                            download_root='/models', local_files_only=True)),
                             device, job['id'], getattr(MODEL_JOB, 'attempt', None))
                 model = cpu_model
             MODEL_JOB.device = device
@@ -11641,9 +11935,9 @@ def main():
                         update_job(job['id'], 'transcribing', 1,
                                    'Källan underkändes med large-v3 - provar reservmodellen '
                                    f'Whisper large-v2 ({str(error)[:200]})')
-                        cpu_fallback_model = WhisperModel(
+                        cpu_fallback_model = own_eager(WhisperModel(
                             'large-v2', device='cpu', compute_type='int8', cpu_threads=cpu_budget(6),
-                            download_root='/models', local_files_only=True)
+                            download_root='/models', local_files_only=True))
                     work(job, cpu_fallback_model, device, health,
                          asr_label='Whisper large-v2 (reservmodell efter underkänd large-v3)')
                 except JobCancelled as retry_error:
@@ -11667,8 +11961,9 @@ def main():
             if _CONTROL:
                 _CONTROL.busy=False
                 if job.get('_cloud_generation'):
-                    release_lease(job['id'])
+                    release_lease(job)
             quietly('performance', performance.change, 'cleanup')
+            quietly('primary', close_unclaimed_primary)
             quietly('models', finish_model_job, job['id'])
             quietly('performance', performance.finish, DATABASE)
             if STANDARD_PIPELINE:

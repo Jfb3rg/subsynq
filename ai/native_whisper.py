@@ -27,3 +27,13 @@ def load_model(name, device='cpu'):
     return WhisperModel(name, device=device,
                         compute_type='int8' if device == 'cpu' else 'float16',
                         cpu_threads=cpu_budget(6) if device == 'cpu' else 6, download_root='/models', local_files_only=True)
+
+
+def with_memory(health):
+    """Read the active device or a single unambiguous idle card. No model load."""
+    from parakeet_process import whisper_cuda_memory, idle_cuda_memory
+    memory = whisper_cuda_memory() or idle_cuda_memory()
+    free, total = memory.get('device_free_bytes'), memory.get('device_total_bytes')
+    if type(free) is int and type(total) is int and 0 <= free <= total and total > 0:
+        return dict(health, vram_free_bytes=free, vram_total_bytes=total)
+    return health

@@ -1,0 +1,40 @@
+# Optional. Memory measurements from inside the translation engine's own container.
+#   docker compose -f compose.yaml -f compose.pressure.yaml ...
+# Leave this file out and everything is as before. The optional service uses a pinned image. See docs/engine-pressure.md.
+services:
+  translate-engine:
+    image: ollama/ollama@sha256:910d0d8107b538fb0894e63163eb195de0cc7aefcbc666dc62d3b18f71124592
+    # Replacing the entrypoint also drops the image's own command, so both are given.
+    entrypoint: [/bin/sh, /engine-pressure/start.sh, /usr/bin/ollama]
+    command: [serve]
+    environment:
+      SUBSYNQ_PRESSURE_DIR: /run/subsynq-pressure
+    volumes:
+      - type: bind
+        source: ./tools/engine-pressure
+        target: /engine-pressure
+        read_only: true
+        bind: {create_host_path: false}
+      - type: volume
+        source: engine-pressure
+        target: /run/subsynq-pressure
+        volume: {nocopy: true}
+
+  worker:
+    environment:
+      SUBSYNQ_PRESSURE_FILE: /run/subsynq-pressure/pressure.json
+    volumes:
+      - type: volume
+        source: engine-pressure
+        target: /run/subsynq-pressure
+        read_only: true
+        volume: {nocopy: true}
+
+volumes:
+  # In RAM only. Owner is the engine's user, group is the worker's group: 0:1000 by default.
+  engine-pressure:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64k,mode=2750,uid=0,gid=${SUBSYNQ_GID:-1000},nosuid,nodev,noexec"

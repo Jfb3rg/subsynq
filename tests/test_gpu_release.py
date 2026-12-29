@@ -56,6 +56,7 @@ class GatewayReleaseTests(unittest.TestCase):
     """The rented RTX 3090 kept Whisper (3.4 GiB) and Qwen3-ASR (3.6 GiB) in the card through the translation, so gemma3:27b ran partly on the CPU."""
 
     def setUp(self):
+        self.enterContext(patch.dict(gateway.whisper_state))
         self.qwen = serve(QwenBackend)
         self.qwen.seen, self.qwen.reply = [], {'status': 'ready', 'model_loaded': False, 'restarting': True}
         self.fake = FakeWhisper()
@@ -83,6 +84,7 @@ class GatewayReleaseTests(unittest.TestCase):
         self.fake.model.unload_model = Mock(side_effect=RuntimeError('cuda busy'))
         report = gateway.release_gpu_memory()
         self.assertTrue(report['whisper'])
+        self.assertTrue(report['whisper_error'])
         self.assertIsNone(gateway.whisper)
 
     def test_qwen_that_only_released_its_model_is_not_reported_as_restarting(self):
@@ -210,7 +212,7 @@ class WorkerReleaseTests(unittest.TestCase):
                 patch.object(worker.urllib.request, 'urlopen', side_effect=lambda request, timeout: seen.append((request.full_url, request.get_method())) or Reply()):
             self.assertEqual(worker.release_cloud_gpu_memory(), {'whisper': 'released', 'qwen': 'restarting'})
         self.assertEqual(seen, [('https://203.0.113.5:8443/tok/release', 'POST')])
-        waited.assert_called_once_with('https://203.0.113.5:8443/tok')
+        waited.assert_called_once_with('https://203.0.113.5:8443/tok', deadline=None)
 
     def test_a_server_that_cannot_release_never_fails_the_job(self):
         with patch.object(worker, 'TRANSLATE_URL', 'https://203.0.113.5:8443/tok/ollama/api/generate'), \

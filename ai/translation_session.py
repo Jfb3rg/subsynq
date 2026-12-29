@@ -13,6 +13,7 @@ from pathlib import Path
 import cpu_performance as performance
 import file_generation
 import job_attempts
+import pressure_policy
 import specialist_translation as specialist
 import translation_identity
 import translation_lease
@@ -74,6 +75,10 @@ def maintain(worker):
             db.execute("""DELETE FROM metadata WHERE key GLOB ? AND NOT EXISTS (
                            SELECT 1 FROM subtitle_jobs WHERE ? || id=metadata.key)""",
                        (prefix + '[0-9]*', prefix))
+        db.execute("""DELETE FROM metadata WHERE key GLOB 'pressure_spent_[0-9]*'
+                      AND NOT EXISTS (SELECT 1 FROM subtitle_jobs j
+                          WHERE 'pressure_spent_' || j.id=metadata.key
+                          AND j.status NOT IN ('completed','cancelled','failed','deleted','quality_failed'))""")
         db.execute("DELETE FROM metadata WHERE key GLOB 'translation_partial_en.[0-9]*'")
         db.execute("""DELETE FROM metadata WHERE key GLOB 'translation_wait_ms.[0-9]*'
                       AND NOT EXISTS (SELECT 1 FROM subtitle_jobs j
@@ -154,16 +159,22 @@ def base(worker, job, target):
         raise
     finally:
         specialist._draft.reset(token)
+        session.add("base_ms", elapsed(session.started))
 
 
 class Session:
     def __init__(self, worker, job, target):
+        self.started = time.monotonic()
+        self.stage = 'generation'
+        self.attempt_number = 0
         self.w, self.job, self.target = worker, job, target
         self.prefix = 'draft_' + target + '_'
         self.row_hits = self.hits = self.saved = self.ready = 0
         self.hit = self.replayed = self.stable = self.recover = False
         self.handle = self.active = self.first = self.pending = self.block = None
         self.identities = {}
+        self.previous_model = None
+        self.safe_boundary = self.unsaved = self.first_query = False
         self.buffer = []
         self.restart = None
         self.skip_until = -1
@@ -216,10 +227,12 @@ class Session:
             try:
                 self.checkpoint = (self.index, len(result), passage[:] if passage is not None else None)
                 process(rows[self.index])
+                self.safe_boundary = bool(self.saved and not self.block and not self.unsaved)
                 if self.index + 1 == len(rows):
                     self.check_block()
                 self.index += 1
             except RecomputeBlock:
+                self.safe_boundary = False
                 self.skip_until = self.last_provisional
                 self.index, size, prior = self.restart
                 for item in result[size:]:
@@ -278,6 +291,7 @@ class Session:
                     raise RuntimeError('Utkasten har spärrats.')
 
     def query(self, ask, request, row, meta, source, kind):
+        self.first_query, self.safe_boundary = self.safe_boundary, False
         if self.block and (kind == 'pair' or self.block[0] != request['model'] or self.block[2] >= BLOCK):
             self.check_block()
         self.check(request['model'])
@@ -293,8 +307,12 @@ class Session:
             self.binding = digest([kind, row['id'], self.target, source, meta, window])
         try:
             answer = ask(request)
-            if answer is not None and self.pending:
-                self.save(answer)
+            if answer is not None and not self.replayed:
+                before = self.saved
+                if self.pending:
+                    self.save(answer)
+                if self.saved == before:
+                    self.unsaved = True
             return answer
         finally:
             self.active = self.pending = None
@@ -304,6 +322,7 @@ class Session:
         try:
             return translation_identity.profile(self.w.TRANSLATE_URL, name, self.device, loaded=loaded, timeout=min(timeout,5))
         finally:
+            self.add('verify_count')
             self.add('verify_ms',elapsed(start))
 
     def check_block(self):
@@ -327,6 +346,13 @@ class Session:
             self.restart = None
 
     def lookup(self, request, actual):
+        start = time.monotonic()
+        try:
+            return self._lookup(request, actual)
+        finally:
+            self.add('lookup_ms', elapsed(start))
+
+    def _lookup(self, request, actual):
         """Called only after all request rewrites, before preload and dispatch."""
         options = request.get('options', {})
         if (self.binding is None or options.get('temperature') != 0 or type(options.get('seed')) is not int
@@ -413,12 +439,30 @@ class Session:
 
     def fault(self, reason, status=None):
         code = settings.FAULTS.index(reason)
+        stage = settings.STAGES.index(self.stage)
+        at = elapsed(self.started)
+        status = status if type(status) is int and 300 <= status <= 599 else 0
         if self.first is None:
             self.first = reason
             performance.draft_value(self.prefix+'first', code)
+            performance.draft_value(self.prefix+'first_stage', stage)
+            performance.draft_value(self.prefix+'first_ms', at)
+            performance.draft_value(self.prefix+'first_status', status)
+            performance.draft_value(self.prefix+'first_try', self.attempt_number)
         performance.draft_value(self.prefix+'last', code)
-        if type(status) is int and 400 <= status <= 599:
-            performance.draft_value(self.prefix+'status', status)
+        performance.draft_value(self.prefix+'last_stage', stage)
+        performance.draft_value(self.prefix+'last_ms', at)
+        performance.draft_value(self.prefix+'last_try', self.attempt_number)
+        performance.draft_value(self.prefix+'status', status)
+        self.decision('stopped')
+
+    def decision(self, result):
+        performance.draft_value(self.prefix+'decision', settings.DECISIONS.index(result))
+
+    def probe(self, category, status):
+        self.add('probes')
+        if category:
+            self.fault(category, status)
 
     def reserve(self, refund=0):
         """Reserve up front. A dead worker cannot spend the same window twice."""
@@ -440,6 +484,8 @@ class Session:
         model = request['model']
         w = self.w
         self.check(model)
+        pressure_policy.guard(self, performance.pressure(), request, actual)
+        self.safe_boundary = False
         self.add('queries')
         reserved = 0
         start = time.monotonic()
@@ -450,6 +496,8 @@ class Session:
                 if self.cloud and w._CONTROL:
                     deadline = min(deadline,time.monotonic()+w._CONTROL.server['expires']-time.time()-60)
                 try:
+                    self.stage = 'generation'
+                    self.attempt_number = index + 1
                     result = self.attempt(request, actual, index, deadline)
                 except (OSError, http.client.HTTPException) as exc:
                     detail = ''
@@ -459,7 +507,7 @@ class Session:
                     reason = transport.classify(exc, detail)
                     if reason == 'timeout':
                         performance.add('timeouts')
-                    self.fault(reason, getattr(exc,'code',None))
+                    self.fault(transport.diagnostic(reason, detail), getattr(exc,'code',None))
                     if not self.recover or index == 2 or reason not in transport.RETRYABLE:
                         raise self.failure(reason) from None
                     if not reserved:
@@ -467,20 +515,28 @@ class Session:
                         reserved = self.reserve()
                         deadline = min(deadline, retry_start + reserved/1000)
                     self.progress(f' · Väntar på motorn · försök {index+2} av 3')
+                    self.stage = 'probe'
                     waiting = time.monotonic()
                     try:
-                        if not transport.wait_ready(w.TRANSLATE_URL, deadline, lambda: self.check(model, deadline),
-                                                    on_error=self.fault):
-                            raise self.failure(reason) from None
+                        with performance.auxiliary('probe'):
+                            if not transport.wait_ready(w.TRANSLATE_URL, deadline, lambda: self.check(model, deadline),
+                                                        on_probe=self.probe):
+                                raise self.failure(reason) from None
                     finally:
                         self.add('wait_ms',elapsed(waiting))
+                    self.stage = 'verification'
                     if self.pending and self.profile(actual, timeout=max(.001,deadline-time.monotonic())) != self.pending[1]:
                         self.fault('model')
                         raise self.failure('model') from None
                 else:
                     if index:
                         self.add('recovered')
+                        self.decision('resumed')
                     return result
+        except w.JobCancelled:
+            if self.first is not None:
+                self.decision('cancelled')
+            raise
         finally:
             self.add('fresh_ms',elapsed(start))
             if reserved:
@@ -505,12 +561,29 @@ class Session:
             if w.MODEL_JOB.cloud_loaded is None:
                 w.MODEL_JOB.cloud_loaded = set()
             w.MODEL_JOB.cloud_loaded.add(actual)
+            def open_gpu(message, **kwargs):
+                if isinstance(message, str):
+                    self.stage = 'placement'
+                elif json.loads(message.data).get('keep_alive') == 0:
+                    with performance.auxiliary('unload'):
+                        return transport.open_request(message, **kwargs)  # cleanup after failed placement
+                else:
+                    self.stage = 'preload'
+                self.add(self.stage + '_count')
+                with performance.auxiliary(self.stage):
+                    return transport.open_request(message, **kwargs)
+
+            started = time.monotonic()
             try:
                 request = require_cloud_gpu(w.TRANSLATE_URL, request, actual, lambda: self.check(model, deadline),
-                                            deadline=deadline, opener=transport.open_request)
+                                            deadline=deadline, opener=open_gpu)
             except PlacementError:
+                self.stage = 'placement'
                 self.fault('gpu')
                 raise
+            finally:
+                self.add('gpu_ms', elapsed(started))
+            self.stage = 'generation'
             self.check(model, deadline)
         if time.monotonic() >= deadline:
             raise TimeoutError()

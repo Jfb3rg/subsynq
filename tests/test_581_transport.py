@@ -1,6 +1,7 @@
-import http.client
+"""581 P7-P8: every comparison attempt is charged once, pairs are complete, ambiguous answers are refused. No models or network."""
 import io
 import json
+import socket
 import sqlite3
 import ssl
 import tempfile
@@ -19,6 +20,7 @@ import worker
 from repair_comparison import _fits, _validate, select_repairs
 from test_578_review import answer, row
 
+REFUSED = urllib.error.URLError(ConnectionRefusedError('refused'))        # 586: only a question that never left is asked again
 RESET = ConnectionResetError('reset')
 CRASH = object()
 
@@ -181,7 +183,7 @@ class Transport(Base):
                 self.assertEqual(self.calls()['sv', 1], len(self.sent), 'charged before the network boundary')
             item = next(replies)
             if item is CRASH:
-                raise urllib.error.HTTPError('u', 500, 'x', {}, io.BytesIO(b'{"error":"unexpected EOF"}'))
+                raise urllib.error.HTTPError('u', 500, 'x', {}, io.BytesIO(b'{"error":"llama runner process has terminated: exit status 2"}'))
             if isinstance(item, BaseException):
                 raise item
             return io.BytesIO(item if isinstance(item, bytes) else http_reply(item))
@@ -204,13 +206,13 @@ class Transport(Base):
         self.assertEqual(self.calls(), {('sv', 1): 2}, 'a reused answer is free')
 
     def test_two_failures_before_each_answer_stop_at_the_fourth_attempt(self):
-        self.assertEqual(self.run_pair([RESET, urllib.error.URLError(RESET), answer([1], 'b'), RESET]), self.before)
+        self.assertEqual(self.run_pair([REFUSED, urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, 'dns')), answer([1], 'b'), REFUSED]), self.before)
         self.assertEqual((len(self.sent), self.calls(), self.reserved()), (4, {('sv', 1): 4, ('*', -1): 2}, 0))
         self.assertEqual(self.outcome(), ('transport', dict(questions=2, dispatches=4, errors=3, answers=1)))
         self.assertEqual(self.records[-1]['outcomes'], {1: 'kept_transport_error'})
 
     def test_a_restarted_connection_or_runner_can_still_complete_the_pair(self):
-        for failure, pause in ((http.client.RemoteDisconnected('gone'), 2), (CRASH, 5)):
+        for failure, pause in ((REFUSED, 2), (CRASH, 5)):
             with self.subTest(pause=pause):
                 self.db.unlink(missing_ok=True)
                 self.sent.clear()
@@ -294,7 +296,7 @@ class Transport(Base):
         self.assertEqual(send.call_count, 1)
 
     def test_other_model_roles_keep_their_own_retries(self):
-        replies = [RESET, RESET, io.BytesIO(http_reply({'done_reason': 'stop', 'response': 'ok'}))]
+        replies = [REFUSED, REFUSED, io.BytesIO(http_reply({'done_reason': 'stop', 'response': 'ok'}))]
         with patch.object(worker.urllib.request, 'urlopen', side_effect=replies) as send:
             self.assertEqual(worker._send_ollama({'model': 'review', 'prompt': 'x'})['response'], 'ok')
         self.assertEqual(send.call_count, 3)

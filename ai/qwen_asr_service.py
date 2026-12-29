@@ -371,9 +371,16 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def do_POST(self):
-        if pair_ready():
-            return pairs.post(self, globals())
-        return self.ordinary_post()
+        # Every body is received whole and within bounds before any model lock is taken (service_pair.Upload). On a rental the
+        # gateway has already done that; the start script has no room for it and may run before service_pair is installed.
+        try:
+            from service_pair import upload
+        except ImportError:
+            return self.ordinary_post()
+        with upload(self, CHILD_TIMEOUT_SECONDS):
+            if pair_ready():
+                return pairs.post(self, globals())
+            return self.ordinary_post()
 
     def ordinary_post(self):
         global last_used
@@ -383,8 +390,9 @@ class Handler(BaseHTTPRequestHandler):
                 length = int(self.headers.get('Content-Length', '0'))
                 if not 0 < length <= 64 * 1024 * 1024:
                     raise ValueError('Ogiltigt VAD-underlag.')
+                payload = self.rfile.read(length)
                 with model_lock:
-                    answer = gpu_vad(self.rfile.read(length))
+                    answer = gpu_vad(payload)
                 self.send_json(200, answer)
             except Exception as error:
                 self.send_json(500, {'error': str(error)[:500]})

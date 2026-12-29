@@ -272,7 +272,7 @@ class Client:
             headers['Authorization'] = f'Bearer {self.token}'
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with self.open(request, 30) as response:
+            with self.open(request, timeout=30) as response:
                 return json.loads(response.read().decode('utf-8') or '{}')
         except urllib.error.HTTPError as error:
             if error.code == 401 and retry and self.settings.get('username'):
@@ -315,7 +315,7 @@ class Client:
             raise OpenSubtitlesError('OpenSubtitles gav ingen nedladdningslänk.')
         request = urllib.request.Request(link, headers={'User-Agent': self.user_agent})
         try:
-            with self.open(request, 60) as response:
+            with self.open(request, timeout=60) as response:
                 content = response.read(5 * 1024 * 1024 + 1)
         except (urllib.error.URLError, OSError) as error:
             raise OpenSubtitlesError('Undertexten från OpenSubtitles kunde inte hämtas.') from error

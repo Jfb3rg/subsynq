@@ -16,7 +16,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, ANY
 
 sys.path.insert(0, '/ai')
 import cloud_cpu_service as gateway
@@ -1782,7 +1782,7 @@ class WorkerVramTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 with worker.vram_recorder({'id': 3}, 'https://x/tok'):
                     raise RuntimeError('job failed')
-        record.assert_called_once_with({'id': 3}, 'https://x/tok')
+        record.assert_called_once_with({'id': 3}, 'https://x/tok', deadline=ANY)
         source = Path(worker.__file__).read_text(encoding='utf-8')
         self.assertIn('cloud_chain_endpoints(base_url, tls_context), vram_recorder(job, base_url)', source)
 

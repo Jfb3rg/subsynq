@@ -140,7 +140,8 @@ class Review(unittest.TestCase):
                     patch.object(w.urllib.request,'urlopen',side_effect=error) as send:
                 self.pub.reset_mock()
                 w.review_light(job,rows,'once')
-                self.assertEqual(send.call_count,1 if timeout else 2)
+                # 586: a lost question is never repeated. The unload before a switch may be: the question had not left.
+                self.assertEqual(send.call_count,2 if switch and not timeout else 1)
                 if switch:
                     self.assertTrue(all(json.loads(call.args[0].data)['keep_alive']==0 for call in send.call_args_list))
                     self.assertEqual(state.active_model,'old-model')

@@ -271,7 +271,22 @@ def _keep_unread(previous_items, directory, recursive=True):
             if path.startswith(prefix) and (recursive or "/" not in path[len(prefix):])]
 
 
-def scan_library(roots, probe=None, kind_overrides=None, progress=None, previous=None, directories=None, state=None, recursive=True, reread=()):
+def scan_library(roots, probe=None, kind_overrides=None, progress=None, previous=None, directories=None, state=None, recursive=True, reread=(), *, only=None):
+    """Every video file under `roots`, in folder order.
+
+    `previous` (the items of the last scan) lets an unchanged file keep its earlier track inspection: the file itself is not opened again.
+    `directories` (the folder record of the last scan, see `state`) makes the scan quick: a folder whose modification time is unchanged was
+    not given, removed or renamed a file, so it is not even listed; its files keep their earlier items. Only folders where something
+    changed are read, and only new or changed files are inspected.
+
+    `state` (a dict) receives 'directories' (the folder record to keep for the next quick scan) and counts: 'listed', 'skipped', 'probed',
+    'reused'. 'unread' lists the folders that could not be read: what was known there is kept and marked `unavailable`, while every
+    other folder is updated. A video is only dropped when the folder that held it was read completely.
+
+    `reread` names videos whose stored fingerprint is in doubt. They are opened again even when nothing visible changed.
+    `only` limits a one-folder refresh to selected videos while still detecting ambiguous names."""
+    if only is not None and (recursive or directories is not None or state is not None):
+        raise ValueError("A partial folder cannot populate the scan cache.")
     previous_items = {str(item.get("path")): item for item in (previous or ())}
     old_directories = directories or {}
     new_directories = {}
@@ -356,6 +371,8 @@ def scan_library(roots, probe=None, kind_overrides=None, progress=None, previous
             complete = True
             for filename in files:
                 media = Path(directory, filename)
+                if only is not None and str(media) not in only:
+                    continue
                 if media.suffix.lower() not in VIDEO_EXTENSIONS or media.is_symlink():
                     continue
                 earlier = previous_items.get(str(media))

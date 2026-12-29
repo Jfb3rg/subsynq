@@ -50,6 +50,7 @@ jobs:
             -v "$PWD/app:/app:ro" -v "$PWD/ai:/ai:ro" \
             -v "$PWD/app:/project/app:ro" -v "$PWD/ai:/project/ai:ro" \
             -v "$PWD/tools:/project/tools:ro" -v "$PWD/tests:/project/tests:ro" \
+            -v "$PWD/compose.yaml:/project/compose.yaml:ro" -v "$PWD/compose.pressure.yaml:/project/compose.pressure.yaml:ro" \
             -w /project subsynq-ai:ci -ec '
               python tests/synthetic_catalogue.py /tmp/test-models
               cp /tmp/test-models/*.json /config/

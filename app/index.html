@@ -639,6 +639,10 @@ a.status-chip:hover { border-color: var(--ac); color: var(--tx); }
   .model-library .models-heading, .model-library .model-storage { justify-content:center; width:100%; }
   .model-library .model-storage-note, .model-library > .model-about, .model-library .mgroup > h3 { text-align:center; }
 }
+.file-alert { position:sticky; top:54px; z-index:5; display:flex; gap:12px; align-items:center;
+  background:var(--sur); border:1px solid var(--bd); border-inline-start:4px solid var(--ac);
+  border-radius:12px; padding:12px 14px; margin-bottom:16px; }
+.file-alert button { flex:none; margin-inline-start:auto; min-width:40px; min-height:40px; }
 {{interface_style}}
 {{extra_style}}
 </style>
@@ -657,6 +661,23 @@ a.status-chip:hover { border-color: var(--ac); color: var(--tx); }
 </main>
 </div>
 <script>
+// Returning to the selected file restores scroll even on mobile. Keep a file warning in sight.
+const fileAlert=document.querySelector('.content > .card[role="alert"]');
+if(fileAlert){
+  fileAlert.classList.add('file-alert');
+  const close=document.createElement('button');
+  close.type='button';
+  close.className='secondary-button';
+  close.textContent='×';
+  close.setAttribute('aria-label',document.documentElement.lang==='sv'?'Stäng':'Close');
+  close.addEventListener('click',()=>{
+    fileAlert.remove();
+    const url=new URL(location.href);
+    url.searchParams.delete('job');
+    history.replaceState(null,'',url.pathname+url.search+url.hash);
+  });
+  fileAlert.append(close);
+}
 const autoRefreshKey='subsynq-auto-refresh';
 const openSeasonsKey='subsynq-open-seasons';
 const openSeriesKey='subsynq-open-series';
@@ -946,6 +967,17 @@ if(enginePanel)setInterval(async()=>{
     if(!response.ok)return;
     const status=await response.json();
     const resources=(status.hardware||{}).resources;
+    if(status.hardware?.resources_stale){
+      for(const name of ['cpu','ram','gpu']){
+        const bar=enginePanel.querySelector('[data-'+name+'-fill]');
+        const label=enginePanel.querySelector('[data-'+name+'-status]');
+        if(bar)bar.style.width='0%';
+        if(label)label.textContent='—';
+      }
+      const state=enginePanel.querySelector('[data-gpu-state]');
+      if(state)state.remove();
+      return;
+    }
     if(resources){
       const cpuFill=enginePanel.querySelector('[data-cpu-fill]');
       const cpuStatus=enginePanel.querySelector('[data-cpu-status]');
@@ -969,7 +1001,7 @@ if(enginePanel)setInterval(async()=>{
       if(gpuStatus){
         // Without a measured figure the status text IS the working/idle/paused state;
         // keep it as the small line under the bar when the figure replaces it.
-        if(gpuFill&&!enginePanel.querySelector('[data-gpu-state]')&&!/GB/.test(gpuStatus.textContent)){
+        if(gpuFill&&!enginePanel.querySelector('[data-gpu-state]')&&!/GB|—/.test(gpuStatus.textContent)){
           const stateLine=document.createElement('div');
           stateLine.className='meter-state';
           stateLine.setAttribute('data-gpu-state','');

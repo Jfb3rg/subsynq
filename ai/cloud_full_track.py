@@ -1,4 +1,5 @@
 import base64
+import contextvars
 import gc
 import hashlib
 import io
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import wave
 from full_track_whisper import FULL_TRACK_OPTIONS
 from resident_asr import ResidentASRProcess, serve_requests
@@ -21,6 +23,11 @@ CLIP_MODELS = ('large-v3', 'large-v2', 'KBLab/kb-whisper-large', 'NbAiLab/nb-whi
 LANGUAGE_BATCH_MAX = 16
 LANGUAGE_CLIP_MAX_BYTES = 1024*1024
 OPERATIONS_LOCK = threading.Lock()
+UPLOAD_LOCK = threading.Lock()
+UPLOADS = {}                    # model file -> the partial file of its latest transfer
+UPLOAD_STALL_SECONDS = 120      # without a single byte the client is gone
+TEXT_IDENTITY_SECONDS = 5       # the longest a translation session waits for the answer
+GPU_DEADLINE = contextvars.ContextVar('gpu_deadline', default=None)     # time.monotonic() of the caller's limit
 
 
 def language_batch(handler, gateway):
@@ -202,19 +209,52 @@ def model_file(reader, name):
     return ROOT/reader/name, records[reader]['files'][name]
 
 
-def ready(reader):
-    record = manifest().get(reader)
-    if not record:
-        return False
-    for name, spec in record['files'].items():
+def verified_files(reader):
+    """{name: SHA256} for the reader's files that arrived whole and match this runtime's manifest."""
+    found = {}
+    for name, spec in manifest().get(reader, {}).get('files', {}).items():
         target = ROOT/reader/name
         proof = target.with_name(target.name+'.sha256')
-        if not target.is_file() or target.stat().st_size != spec['bytes'] or not proof.is_file() or proof.read_text() != spec['sha256']:
-            return False
-    return True
+        if target.is_file() and target.stat().st_size == spec['bytes'] and proof.is_file() and proof.read_text() == spec['sha256']:
+            found[name] = spec['sha256']
+    return found
 
 
-def receive(handler, destination, limit, expected_size=None, expected_sha=None):
+def ready(reader):
+    record = manifest().get(reader)
+    return bool(record) and len(verified_files(reader)) == len(record['files'])
+
+
+def receive_model(handler, target, spec):
+    """Store one model file. It gets its name only when it is whole and verified. A new transfer of the same file replaces an older
+    one, whose client has given up, and removes what that one or a stopped process left behind."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f'{target.name}.{uuid.uuid4().hex}.partial')
+    def latest():
+        if UPLOADS.get(target) != partial:
+            raise ValueError('Överföringen har ersatts av ett nytt försök.')
+    with UPLOAD_LOCK:
+        UPLOADS[target] = partial
+        for left in target.parent.iterdir():
+            if left.name.startswith(target.name+'.') and left.name.endswith('.partial'):
+                left.unlink(missing_ok=True)
+    connection = getattr(handler, 'connection', None)
+    try:
+        if connection is not None:
+            connection.settimeout(UPLOAD_STALL_SECONDS)
+        receive(handler, partial, MAX_TRACK_BYTES, spec['bytes'], spec['sha256'], proceed=latest)
+        with UPLOAD_LOCK:
+            latest()
+            os.replace(partial, target)
+            target.with_name(target.name+'.sha256').write_text(spec['sha256'])
+    finally:
+        partial.unlink(missing_ok=True)
+        with UPLOAD_LOCK:
+            if UPLOADS.get(target) == partial:
+                del UPLOADS[target]
+
+
+def receive(handler, destination, limit, expected_size=None, expected_sha=None, *, proceed=None):
     size = int(handler.headers.get('Content-Length', '0'))
     if not 0 < size <= limit or (expected_size is not None and size != expected_size):
         raise ValueError('Ogiltig storlek på överföringen.')
@@ -222,6 +262,8 @@ def receive(handler, destination, limit, expected_size=None, expected_sha=None):
     remaining = size
     with open(destination, 'wb') as saved:
         while remaining:
+            if proceed is not None:
+                proceed()
             chunk = handler.rfile.read(min(1024*1024, remaining))
             if not chunk:
                 raise ValueError('Överföringen avbröts innan hela filen kom fram.')
@@ -376,12 +418,28 @@ def text_entries(status, model):
     return found
 
 
+def gpu_profile_before(deadline):
+    """gpu_profile() where both commands share the caller's absolute limit. A late answer is None."""
+    if time.monotonic() >= deadline:
+        return None
+    previous = GPU_DEADLINE.set(deadline)
+    try:
+        card = gpu_profile()
+    finally:
+        GPU_DEADLINE.reset(previous)
+    return card if time.monotonic() < deadline else None
+
+
 def gpu_profile():
     """The one NVIDIA card and its driver. None when a value is missing or several cards make the placement ambiguous."""
     import re
     import subprocess
+    deadline = GPU_DEADLINE.get()
     def ask(*arguments):
-        return subprocess.run(['nvidia-smi', *arguments], capture_output=True, text=True, timeout=10, check=True).stdout
+        left = 10 if deadline is None else min(10, deadline-time.monotonic())
+        if left <= 0:
+            raise subprocess.TimeoutExpired('nvidia-smi', 0)
+        return subprocess.run(['nvidia-smi', *arguments], capture_output=True, text=True, timeout=left, check=True).stdout
     try:
         rows = ask('--query-gpu=name,memory.total,driver_version', '--format=csv,noheader,nounits').strip().splitlines()
         name, memory, driver = [part.strip() for part in rows[0].rsplit(',', 2)]
@@ -418,14 +476,19 @@ def text_identity(handler, gateway):
         handler.respond(409, {'status':'error', 'kind':'text_model_alias' if model in aliases else 'text_model_unplanned',
                               'error':'Modellen ingår inte under detta namn i den aktiva planen.'})
         return
-    ask = lambda path: gateway['local_json'](gateway['OLLAMA_PORT'], path)
+    # One absolute limit for every step. A fact that is late is unknown, and unknown facts are never reused.
+    deadline = time.monotonic()+TEXT_IDENTITY_SECONDS
+    def ask(path):
+        left = deadline-time.monotonic()
+        answer = gateway['local_json'](gateway['OLLAMA_PORT'], path, timeout=left) if left > 0 else None
+        return answer if time.monotonic() < deadline else None
     version = ask('/api/version')
     installed = text_entries(ask('/api/tags'), model)
     handler.respond(200, {'status':'ok', 'model':model, 'device':'cuda',
                           'runtime_sha256':os.environ.get('SUBSYNQ_CLOUD_RUNTIME_SHA256'),
                           'engine_version':version.get('version') if isinstance(version, dict) else None,
                           'installed':installed, 'resident':text_entries(ask('/api/ps'), model),
-                          'gpu':gpu_profile(), 'parallel':text_parallel()})
+                          'gpu':gpu_profile_before(deadline), 'parallel':text_parallel()})
 
 
 def handle(handler, path, gateway):
@@ -449,21 +512,15 @@ def handle(handler, path, gateway):
             return
         if path == '/full/models':
             handler.read_body(1)
-            handler.respond(200, {'status':'ok', 'readers':{reader:ready(reader) for reader in manifest()}})
+            handler.respond(200, {'status':'ok', 'readers':{reader:ready(reader) for reader in manifest()},
+                                  'files':{reader:verified_files(reader) for reader in manifest()}})
             return
         if path.startswith('/full/model/'):
             parts = path.split('/')
             if len(parts) != 5:
                 raise ValueError('Ogiltig modellfil.')
             target, spec = model_file(parts[3], parts[4])
-            target.parent.mkdir(parents=True, exist_ok=True)
-            partial = target.with_name(target.name+'.partial')
-            try:
-                receive(handler, partial, MAX_TRACK_BYTES, spec['bytes'], spec['sha256'])
-                os.replace(partial, target)
-                target.with_name(target.name+'.sha256').write_text(spec['sha256'])
-            finally:
-                partial.unlink(missing_ok=True)
+            receive_model(handler, target, spec)
             handler.respond(200, {'status':'ok', 'sha256':spec['sha256']})
             return
         if path == '/full/music':

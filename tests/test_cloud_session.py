@@ -227,7 +227,7 @@ class WorkerTests(unittest.TestCase):
         self.addCleanup(setattr, worker, '_KEPT_CLOUD', None)
         self.addCleanup(setattr, worker, '_SESSION_IN_USE', False)
         for target, value in (('DATABASE', self.database), ('cloud_wanted_gpu', lambda provider, mode: 'RTX 4090'),
-                              ('cloud_server_is_ready', lambda url, context: True)):
+                              ('cloud_server_is_ready', lambda url, context, **kw: True)):
             patcher = patch.object(worker, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -371,14 +371,14 @@ class WorkerTests(unittest.TestCase):
         self.assertIsNone(worker._KEPT_CLOUD)
         self.assertEqual(cloud_session.load(self.database)['state'], 'off')
 
-    def test_standard_unhealthy_or_unreleasable_server_still_closes(self):
-        for released,healthy in [(False,True),(True,False)]:
-            with self.subTest(released=released,healthy=healthy):
+    def test_unhealthy_or_unreleasable_server_still_closes(self):
+        for pipeline, released, healthy in [(True, False, True), (True, True, False), (False, True, False)]:
+            with self.subTest(pipeline=pipeline, released=released, healthy=healthy):
                 self.destroy.reset_mock()
                 worker._KEPT_CLOUD = None
                 worker._SESSION_IN_USE = True
                 cloud_session.save(self.database,{'state':'ready'})
-                with patch.object(worker,'STANDARD_PIPELINE',True), \
+                with patch.object(worker,'STANDARD_PIPELINE',pipeline), \
                         patch.object(worker,'unload_cloud_models',return_value=released), \
                         patch.object(worker,'cloud_server_is_ready',return_value=healthy):
                     worker.finish_cloud_chain({'id':1},'vast','cuda',555,'u','c',True)

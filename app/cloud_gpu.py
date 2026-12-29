@@ -544,6 +544,7 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
             raise ValueError('Molntjänstens verifierade startpunkt saknas.')
         gateway_source = gateway_source.replace(marker, '\n'+runtime['gateway_hook']+
                            '\ninstall_runtime_gateway(globals())\n'+marker, 1)
+        gateway_source = cloud_runtime.split_gateway(gateway_source)[0]
     gpu = device == "cuda"
     if gpu:
         # The shared pin file names the CPU-only torch wheel; the CUDA wheel is
@@ -553,13 +554,14 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
         qwen_constraints = qwen_constraints.replace("torch==2.9.1+cpu", "torch==2.9.1+cu128")
     pulls = "\n".join(f"ollama pull {name}" for name in models)
     files = {
+        # First: the key material compresses worst behind text it cannot reuse.
+        "/root/server.pem": tls_cert + tls_key,
         "/root/cloud_cpu_service.py": compact_python(gateway_source, rename_locals=True),
         "/root/qwen_asr_service.py": compact_python(qwen_source, rename_locals=True),
         "/root/constraints-qwen.txt": compact_shell(qwen_constraints),
         # Compression runs only in the home worker, never on the rental.
         "/root/constraints-worker.txt": compact_shell('\n'.join(
             line for line in whisper_constraints.splitlines() if not line.startswith('zopfli=='))),
-        "/root/server.pem": tls_cert + tls_key,
     }
     torch_index = "cu128" if gpu else "cpu"
     # SEQUENTIAL=0 keeps the models loaded between requests on the rented server (plenty of
@@ -675,6 +677,8 @@ def build_chain_onstart_script(token, ollama_models, *, device, tls_cert, tls_ke
         candidates.extend((lzma.compress(raw, preset=9 | lzma.PRESET_EXTREME),
                            lzma.compress(raw, filters=[{'id': lzma.FILTER_LZMA2, 'preset': 9 | lzma.PRESET_EXTREME,
                                                         'lc': 3, 'lp': 0, 'pb': 0}]),
+                           lzma.compress(raw, filters=[{'id': lzma.FILTER_LZMA2, 'preset': 9 | lzma.PRESET_EXTREME,
+                                                        'lc': 3, 'lp': 0, 'pb': 0, 'nice_len': 128}]),
                            lzma.compress(raw, filters=[{'id': lzma.FILTER_LZMA2, 'preset': 9 | lzma.PRESET_EXTREME,
                                                         'lc': 2, 'lp': 0, 'pb': 0}])))
     packed = min(candidates, key=len)

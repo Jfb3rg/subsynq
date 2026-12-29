@@ -1,6 +1,7 @@
 """Validated, user-visible hardware state shared by the launcher and web UI."""
 import json
 import re
+import time
 from html import escape
 
 from i18n import t
@@ -33,6 +34,7 @@ def load_hardware(config):
         return dict(DEFAULT)
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        stale = not 0 <= time.time() - path.stat().st_mtime <= 30
         devices = []
         for item in raw.get("available", [])[:16]:
             device_id = str(item.get("id", ""))
@@ -84,8 +86,9 @@ def load_hardware(config):
             "fallback_reason": str(raw.get("fallback_reason"))[:240] if raw.get("fallback_reason") else None,
             "worker_error": str(raw.get("worker_error"))[:240] if raw.get("worker_error") else None,
             "asr_model": str(raw.get("asr_model", "Inte startad"))[:120],
-            "resources": resources,
-            "gpu_resources": gpu_resources,
+            "resources_stale": stale,
+            "resources": None if stale else resources,
+            "gpu_resources": None if stale else gpu_resources,
         }
     except (OSError, ValueError, TypeError, AttributeError):
         result = dict(DEFAULT)

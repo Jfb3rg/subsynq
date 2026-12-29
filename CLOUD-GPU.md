@@ -32,6 +32,11 @@ Hyrtiden fortsätter under väntan. Sparade översättningsutkast ligger på
 hemservern. De kan återanvändas först när den nya körningen har verifierat
 att modell, körsätt och underlag matchar.
 
+Ett nytt jobb får bara använda en ledig server med bekräftad hälsa och
+godkänt pris från de senaste 90 sekunderna. Andra körbara lokala jobb kan
+gå före medan molnjobbet väntar. Om modellavlastningen misslyckas begär
+SubSynq att servern stängs.
+
 Flera jobb kan använda samma server och modeller. Välj **Stoppa molnsession**
 när du är klar. Ett pågående jobb får avslutas först. Efter en timme utan
 jobb begär programmet också att servern ska stängas.
@@ -65,7 +70,7 @@ Valt moln-GPU-läge gäller även KB-Whisper för svenska, NB-Whisper för norsk
 - Se [README](README.md#modeller-och-körsätt) för produktionsmodeller.
   Större molnmodeller kan väljas separat; automatvalet beror på GPU-minnet.
   Modellernas egna licenser gäller även på hyrda servrar.
-- Lämna `SUBSYNQ_CLOUD_IMAGE` tom. I 0.8.585 spärras starten av en ny
+- Lämna `SUBSYNQ_CLOUD_IMAGE` tom. I 0.8.589 spärras starten av en ny
   molnsession om en egen avbild har valts. Ta bort valet och återskapa
   worker-containern när alla jobb och hyror har avslutats. Kontrollera sedan
   kostnadsplanen på nytt.

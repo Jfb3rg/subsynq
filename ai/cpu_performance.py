@@ -1,10 +1,14 @@
 from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
-from functools import wraps
+from functools import partial, wraps
+import hashlib
+from itertools import count
 import json
 import load_policy
 import os
 from pathlib import Path
+import performance_writer
+import pressure_monitor
 import re
 import sqlite3
 import tempfile
@@ -12,8 +16,14 @@ import threading
 import time
 
 _active = None
+_unsettled = {}      # (database, job id) -> (report, start, claim) of an ended attempt whose report lacks its outcome
+_restarts = {}       # facts of a restart that the storage could not take yet
+UNSETTLED, RESTARTS = 256, 8
 LIMIT = 256 * 1024
 TERMINAL = ('completed', 'failed', 'quality_failed', 'cancelled')
+_writer = performance_writer.Writer()
+_positions = performance_writer.Positions()
+_generations = count(1)     # one per measured attempt in this process
 
 
 def utc():
@@ -37,6 +47,10 @@ def memory(root=Path('/sys/fs/cgroup'), host=Path('/proc/meminfo')):
                     result[key] = int(value)
     with suppress(OSError, ValueError, IndexError):
         for line in host.read_text().splitlines():
+            if line.startswith('MemTotal:'):
+                result['total'] = int(line.split()[1]) * 1024
+            if line.startswith('SwapFree:'):
+                result['swap_free'] = int(line.split()[1]) * 1024
             if line.startswith('MemAvailable:'):
                 result['available'] = int(line.split()[1]) * 1024
     return result
@@ -54,7 +68,7 @@ def read(path, job_id, instance):
 def write(path, data):
     raw = json.dumps(data, separators=(',', ':'), allow_nan=False).encode()
     if len(raw) > LIMIT or path.parent.is_symlink() or path.is_symlink():
-        return
+        return False
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         try:
             f.write(raw)
@@ -62,6 +76,124 @@ def write(path, data):
             os.replace(f.name, path)
         finally:
             Path(f.name).unlink(missing_ok=True)
+    return True
+
+
+def snapshot(data):
+    """A consistent copy, taken under the measurement lock. Encoding and storage happen later."""
+    return dict(data, attempts=[{key: dict(value) if isinstance(value, dict) else list(value) if isinstance(value, list) else value
+                                 for key, value in attempt.items()} for attempt in data['attempts']])
+
+
+def notice(status, job_id, reason):
+    """Lost reports are also visible in the worker's log. Codes and numbers only."""
+    with suppress(Exception):
+        print(json.dumps({'event': 'performance_report', 'status': status, 'job_id': job_id, 'reason': reason}), flush=True)
+
+
+def fingerprint(owner):
+    """The claim that measured an attempt, as a number the report can hold. None without a known owner."""
+    return int(hashlib.sha256(owner.encode()).hexdigest()[:15], 16) if isinstance(owner, str) and owner else None
+
+
+def current_claim(db, job_id):
+    """The claim that has the job now, 0 when nobody has it, None when the database does not know."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subtitle_attempts'").fetchone():
+        return None
+    row = db.execute('SELECT owner FROM subtitle_attempts WHERE job_id=?', (job_id,)).fetchone()
+    return (fingerprint(row[0]) or 0) if row else None
+
+
+def owned(claim, current):
+    """Whether the job is still in the claim that measured the attempt. None when either side is unknown."""
+    return None if not claim or current is None else claim == current
+
+
+def reading(database, timeout=1):
+    """Never creates a missing database."""
+    return closing(sqlite3.connect(Path(database).absolute().as_uri() + '?mode=ro', timeout=timeout, uri=True))
+
+
+def job_state(database, data, claim):
+    """'gone' only when the database says that this installation no longer has the job, 'busy' when it gives no answer.
+    Otherwise 'own' or 'other' for the claim, or 'unknown' when there is no claim to compare."""
+    try:
+        with reading(database, 0.2) as db:
+            if (identity(db) != data['instance']
+                    or db.execute('SELECT 1 FROM subtitle_jobs WHERE id=?', (data['job_id'],)).fetchone() is None):
+                return 'gone'
+            return {True: 'own', False: 'other', None: 'unknown'}[owned(claim, current_claim(db, data['job_id']))]
+    except Exception:
+        return 'busy'
+
+
+def moment(attempt):
+    return datetime.fromisoformat(attempt['started_at'])
+
+
+def prior_attempt(saved):
+    """The first attempt of the job, as the second one keeps it. It ended without an outcome unless it has a stored one."""
+    prior = saved['attempts'][0]
+    if prior['number'] == 1:
+        return prior if prior['outcome'] in TERMINAL else dict(prior, outcome='interrupted')
+
+
+def store(path, data, generation, sequence, database=None, claim=None):
+    """Writer thread only: check the report on disk again, then replace it. True when it was replaced, False when the
+    report belongs to something else. An error means that the storage could not take it."""
+    last = data['attempts'][-1]
+    final = last['outcome'] != 'running'
+    if _positions.stale(path, generation, sequence, final):
+        return False
+    with performance_writer.exclusive(path.parent):
+        state = job_state(database, data, claim) if database else 'unknown'
+        if state == 'gone':
+            return False
+        saved = None
+        with suppress(ValueError, KeyError, TypeError, AttributeError):
+            saved = read(path, data['job_id'], data['instance'])
+        current = saved['attempts'][-1] if saved else {}
+        if (current.get('number'), current.get('started_at')) == (last['number'], last['started_at']):
+            # The report is still this attempt's own, whoever has the job by now.
+            if current['outcome'] != 'running' and last['outcome'] not in TERMINAL:
+                return False
+        elif not _positions.first(path, generation) or state == 'other':
+            # Only the attempt that wrote the report may go on writing it. A removed report stays removed.
+            return False
+        elif state == 'busy':
+            raise performance_writer.Busy('the owner of the job is not known')
+        elif state == 'unknown' and (not saved and os.path.lexists(path)
+                                     or saved and moment(last) <= moment(current) <= utc()):
+            # Without a claim to compare, a report from a later attempt stays. A start in the future proves nothing.
+            return False
+        if last['number'] == 2:
+            # The end of the first attempt may have reached the disk after the second one had started.
+            with suppress(Exception):
+                prior = prior_attempt(saved)
+                known = data['attempts'][0]
+                if prior and (known is last and moment(prior) <= moment(last) or known['started_at'] == prior['started_at']
+                              and known['updated_at'] < prior['updated_at']):
+                    data = dict(data, attempts=[prior, last])
+        if not write(path, data):
+            raise OSError('the report cannot be stored')
+    _positions.store(path, generation, sequence, final)
+    return True
+
+
+def close(path, job_id, instance, started, decide):
+    """Give the last attempt the outcome that `decide` finds, if the report still ends with the attempt that began at `started`."""
+    with performance_writer.exclusive(path.parent):
+        data = read(path, job_id, instance)
+        last = data['attempts'][-1] if data else {}
+        outcome = decide(last) if data and last['started_at'] == started else None
+        if not outcome or outcome == last['outcome']:
+            return False
+        if last['outcome'] == 'running' and outcome in TERMINAL and len(last['metrics']) < 512:
+            last['metrics']['report_final_lost'] = 1        # the outcome is known, the last measurements are not
+        last['outcome'] = outcome
+        if not write(path, data):
+            raise OSError('the report cannot be stored')
+        return True
 
 
 # Snapshot the effective trial variants once per attempt. Numeric, bounded
@@ -112,8 +244,13 @@ def sample_trials(metrics, mem, interval):
 
 
 class Meter:
-    def __init__(self, path, instance, job, number, version, device='cpu'):
+    def __init__(self, path, instance, job, number, version, device='cpu', database=None):
         self.path = path
+        self.database = database
+        self.claim = fingerprint(job.get('_owner'))
+        self.missed = 0         # snapshots the storage never took
+        self.generation = next(_generations)
+        self.sequence = 0
         self.lock = threading.RLock()
         self.local = threading.local()
         self.owner = threading.get_ident()
@@ -146,17 +283,21 @@ class Meter:
         self.data = dict(schema=2, job_id=job['id'], instance=instance, version=version, attempts=[])
         if number == 2:
             with suppress(Exception):
-                prior = read(path, job['id'], instance)['attempts'][0]
-                if prior['number'] == 1:
-                    prior['outcome'] = 'interrupted'
+                prior = prior_attempt(read(path, job['id'], instance))
+                if prior:
                     self.data['attempts'].append(prior)
         self.data['attempts'].append(self.a)
 
         # Older reports lack the marker; the view shows their totals as combined.
         self.a['metrics']['op_split'] = OPERATIONS_VERSION
         self.a['metrics'].update(trial_settings(os.environ))
+        if self.claim:
+            self.a['metrics']['draft_claim'] = self.claim       # binds the report to the claim, not shown in the view
         if setup is not None:
             self.add('dispatch_ms', setup)
+        self.pressure = pressure_monitor.Monitor(self)
+        if self.pressure.mode == 'off':
+            self.pressure = None
         self.initial = memory()
         self.tick('setup', True)
 
@@ -199,6 +340,7 @@ class Meter:
                                kind=kind, model=model, ms=ms))
 
     def tick(self, phase=None, save=False, release=None):
+        data = None
         with self.lock:
             if self.stop.is_set() and threading.get_ident() != self.owner:
                 return
@@ -223,16 +365,42 @@ class Meter:
                 if release == 'before_release':
                     state['after_release'] = None
             if 'available' in mem:
-                self.min_available = min(mem['available'], self.min_available or mem['available'])
+                self.min_available = min(mem['available'], self.min_available if self.min_available is not None else mem['available'])
                 a['metrics']['host_min_available_bytes'] = self.min_available
             if 'current' in mem:
                 state['observed'] = max(state.get('observed', 0), mem['current'])
                 a['peaks'][old] = max(a['peaks'].get(old, 0), mem['current'])
+            if self.pressure:
+                with suppress(Exception):
+                    self.pressure.tick(elapsed, mem)
             if phase:
                 a['phase'] = phase
             if save:
                 self.saved = time.monotonic_ns()
-                write(self.path, self.data)
+                self.sequence += 1
+                if self.missed:
+                    a['metrics']['report_missed'] = self.missed
+                data, sequence = snapshot(self.data), self.sequence
+                if self.pressure:
+                    with suppress(Exception):
+                        self.pressure.export(data['attempts'][-1]['metrics'])
+        if data:
+            self.submit(data, sequence)
+
+    def submit(self, data, sequence):
+        """Outside the lock. Only the job's own thread waits, and only for a limited time."""
+        path, generation, database, claim = self.path, self.generation, self.database, self.claim
+        final = data['attempts'][-1]['outcome'] != 'running'
+
+        def lost(reason):
+            self.missed += 1
+            if final:
+                notice('outcome_lost', data['job_id'], reason)
+                remember(database, data['job_id'], path, data['attempts'][-1]['started_at'], claim)
+        task = _writer.submit(('report', path, generation), lambda: store(path, data, generation, sequence, database, claim),
+                              sequence=sequence, keep=final, lost=lost)
+        if threading.get_ident() == self.owner:
+            _writer.wait(task, performance_writer.FINAL_WAIT if final else performance_writer.PHASE_WAIT, always=final)
 
 
 def safe(fn):
@@ -269,36 +437,180 @@ def begin(config, database, job, number, version, device='cpu'):
     with closing(sqlite3.connect(database, timeout=1)) as db:
         instance = identity(db)
     path = folder(config) / f"job-{job['id']}.json"
-    _active = Meter(path, instance, job, number, version, device)
+    _unsettled.pop((str(database), job['id']), None)
+    _active = Meter(path, instance, job, number, version, device, database)
     threading.Thread(target=_active.sample, daemon=True).start()
+    if _active.pressure:
+        _active.pressure.start()
+
+
+def remember(database, job_id, path, started, claim):
+    """The report of an ended attempt lacks its outcome. The job in the database has it, or will have it."""
+    if not database:
+        return
+    key = str(database), job_id
+    known = _unsettled.get(key)
+    if not known or known[1] <= started:
+        _unsettled.pop(key, None)
+        _unsettled[key] = path, started, claim
+    while len(_unsettled) > UNSETTLED:
+        with suppress(StopIteration, KeyError, RuntimeError):
+            old = next(iter(_unsettled))
+            del _unsettled[old]
+            notice('outcome_unsettled', old[1], 'full')
+    _writer.later(recover)
+
+
+def recover():
+    """Writer thread only: settle what was lost earlier. True while something remains."""
+    for waiting, action in ((_restarts, lambda key: _restarts[key]()), (_unsettled, lambda key: _settle(*key))):
+        for key in list(waiting):
+            try:
+                action(key)
+            except (OSError, sqlite3.Error) as error:
+                saved = waiting.pop(key, None)
+                if saved:
+                    waiting[key] = saved        # another report goes first next time
+                if isinstance(error, (performance_writer.Busy, sqlite3.Error)):
+                    return True                 # each further try would only wait again
+            except Exception:
+                waiting.pop(key, None)          # cannot be settled by trying again
+            else:
+                if waiting is _restarts:
+                    waiting.pop(key, None)
+    return bool(_restarts or _unsettled)
 
 
 @safe
-def reconcile(config, database, interrupted=()):
+def settle(database, job_id):
+    """The queue could not take the outcome when the attempt ended. Now it has one: give the same attempt that outcome."""
+    if (str(database), job_id) in _unsettled:
+        task = _writer.submit(('settle', str(database), job_id), lambda: _settle(database, job_id), keep=True,
+                              lost=lambda reason: _writer.later(recover))
+        _writer.wait(task, performance_writer.FINAL_WAIT)
+
+
+def _settle(database, job_id):
+    key = str(database), job_id
+    saved = _unsettled.get(key)
+    if not saved:
+        return
+    path, started, claim = saved
+    with reading(database) as db:
+        instance = identity(db)
+        row = db.execute('SELECT status FROM subtitle_jobs WHERE id=?', (job_id,)).fetchone()
+        own = owned(claim, current_claim(db, job_id))
+    if row and own is not False and row[0] not in TERMINAL:
+        return
+
+    def decide(last):
+        if own is False or claim and own is None:
+            # The status belongs to another claim, or nobody knows to which one.
+            return 'interrupted' if own is False and last['outcome'] == 'running' else None
+        return row[0] if last['outcome'] in ('running', 'interrupted', 'unknown') else None
+    if row and close(path, job_id, instance, started, decide):
+        notice('outcome_settled', job_id, 'database')
+    if _unsettled.get(key) == saved:
+        _unsettled.pop(key, None)
+    return True
+
+
+@safe
+def reconcile(config, database, interrupted=(), numbers=None):
+    """`numbers` is given after a restart: the attempt each interrupted job was in, None when that is not certain."""
     if not enabled():
         return
-    base = folder(config)
+    interrupted, numbers = frozenset(interrupted), None if numbers is None else dict(numbers)
+    # A restart carries facts of its own and is kept. Plain pruning may be replaced or dropped.
+    key = ('reconcile', str(config), str(database), interrupted, None if numbers is None else frozenset(numbers.items()))
+    run, lost = partial(_reconcile, config, database, interrupted, numbers, utc()), None
+    if numbers is not None:
+        def lost(reason):
+            notice('restart_lost', None, reason)
+            _restarts[key] = run
+            while len(_restarts) > RESTARTS:
+                _restarts.pop(next(iter(_restarts)), None)
+            _writer.later(recover)
+    task = _writer.submit(key, run, keep=numbers is not None, lost=lost)
+    _writer.wait(task, performance_writer.FINAL_WAIT)
+
+
+def restart_outcome(last, status, own, interrupted, number, since):
+    """What a restart proves about the last measured attempt. None leaves the report as it is.
+
+    `own` tells whether the job is still in the claim that measured it. Only then is the job's status its outcome."""
+    running = last['outcome'] == 'running'
+    if last['outcome'] in TERMINAL:
+        return None
+    if own is False:
+        return 'interrupted' if running else None       # the restart or a later claim took the job from it
+    if own:
+        return status if status in TERMINAL else None   # an unfinished job in this very claim is alive
+    if moment(last) >= since:
+        return None                                     # began after the restart
+    if last['metrics'].get('draft_claim'):
+        return 'unknown' if running else None           # measured by a claim the database has no trace of
+    # Reports from before 0.8.588 name no claim.
+    if not interrupted:
+        return status if running and status in TERMINAL else None
+    # Only a verified publication or a cancellation is an outcome of the attempt itself.
+    outcome = status if status in ('completed', 'cancelled') else 'interrupted'
+    if last['number'] == number:
+        return outcome if running or outcome != 'interrupted' else None
+    if not running:
+        return None
+    # An uncertain attempt may be an earlier one. A later attempt than the reported one leaves the reported one interrupted.
+    return outcome if outcome == 'interrupted' else 'unknown' if number is None else 'interrupted'
+
+
+def _reconcile(config, database, interrupted, numbers, since):
+    if numbers is None and (_unsettled or _restarts):
+        recover()
+    base, failed = folder(config), None
     with closing(sqlite3.connect(database, timeout=1)) as db:
         instance = identity(db)
         finished = []
         for path in base.glob('job-*.json'):
-            with suppress(Exception):
+            try:
                 number = int(re.fullmatch(r'job-([1-9][0-9]{0,18})\.json', path.name)[1])
                 status, updated = db.execute('SELECT status,updated_at FROM subtitle_jobs WHERE id=?', (number,)).fetchone()
-                if number in interrupted:
-                    data = read(path, number, instance)
-                    if data and data['attempts'][-1]['outcome'] == 'running':
-                        data['attempts'][-1]['outcome'] = 'cancelled' if status == 'cancelled' else 'interrupted'
-                        write(path, data)
                 if status in TERMINAL:
                     finished.append((updated, number, path))
+                data = read(path, number, instance) if numbers is not None else None
+                if data:
+                    current = current_claim(db, number)
+
+                    def decide(last):
+                        return restart_outcome(last, status, owned(last['metrics'].get('draft_claim'), current),
+                                               number in interrupted, numbers.get(number), since)
+                    last = data['attempts'][-1]
+                    if decide(last) not in (None, last['outcome']):
+                        close(path, number, instance, last['started_at'], decide)
+            except (performance_writer.Busy, sqlite3.Error):
+                raise
+            except OSError as error:
+                failed = error
+            except Exception:
+                continue            # not a report this version can judge
         for _, number, path in sorted(finished, reverse=True)[100:]:
-            with suppress(Exception):
-                report = read(path, number, instance)
-                if report:
-                    from job_performance import validate
-                    validate(report)
-                    path.unlink()
+            try:
+                # The same lock as every write: nothing can change between the check and the removal.
+                with performance_writer.exclusive(base):
+                    report = read(path, number, instance)
+                    if report:
+                        from job_performance import validate
+                        validate(report)
+                        # The job may have been started again while earlier reports were handled.
+                        status = db.execute('SELECT status FROM subtitle_jobs WHERE id=?', (number,)).fetchone()
+                        if status and status[0] in TERMINAL and identity(db) == instance:
+                            path.unlink(missing_ok=True)
+            except performance_writer.Busy:
+                raise
+            except Exception:
+                continue
+    if failed:
+        raise failed
+    return True
 
 
 @safe
@@ -308,17 +620,26 @@ def finish(database):
     if not meter:
         return
     meter.stop.set()
+    if meter.pressure:
+        meter.pressure.stopped.set()
+    outcome, own = 'unknown', None
+    with suppress(Exception), closing(sqlite3.connect(database, timeout=1)) as db:
+        status = db.execute('SELECT status FROM subtitle_jobs WHERE id=?', (meter.data['job_id'],)).fetchone()[0]
+        current = current_claim(db, meter.data['job_id'])
+        if identity(db) == meter.data['instance'] and not (meter.claim and current is None):
+            own = owned(meter.claim, current)
+            # The status of a later claim is not the outcome of this attempt.
+            outcome = status if status in TERMINAL and own is not False else 'interrupted'
     with meter.lock:
-        meter.a['outcome'] = 'unknown'
-        with suppress(Exception), closing(sqlite3.connect(database, timeout=1)) as db:
-            status = db.execute('SELECT status FROM subtitle_jobs WHERE id=?', (meter.data['job_id'],)).fetchone()[0]
-            meter.a['outcome'] = status if status in TERMINAL else 'interrupted'
+        meter.a['outcome'] = outcome
         total = meter.a['phases'].get('load',0) + sum(meter.a['metrics'].get(k, 0) for k in
                 ('svc_qwen_load_ms', 'svc_parakeet_load_ms', 'load_ms'))
         if (meter.serial and not meter.unknown_load and total <= milliseconds(meter.start)
                 and not meter.a['metrics'].get('metrics_dropped')):
             meter.a['metrics']['load_serial'] = 1
-        meter.tick(save=True)
+    if outcome not in TERMINAL and own is not False:
+        remember(database, meter.data['job_id'], meter.path, meter.a['started_at'], meter.claim)
+    meter.tick(save=True)
     reconcile(meter.path.parent.parent, database)
 
 @safe
@@ -771,6 +1092,9 @@ def _frame(location, route=None, *, default=None, model=None, audio=None, phase=
                      observed=False, service_ms=0, loads=0, load_ms=0, reuses=0, unknown=False,
                      started=time.monotonic_ns())
         local.frame = frame
+        if meter.pressure:
+            frame['maintenance'] = _route_operation(route) is False
+            meter.pressure.opened(frame)
     error = None
     try:
         yield
@@ -782,12 +1106,26 @@ def _frame(location, route=None, *, default=None, model=None, audio=None, phase=
             with suppress(Exception):
                 local.frame = None
             with suppress(Exception):
+                if meter.pressure:
+                    meter.pressure.closed(frame, error is not None and type(error).__name__ not in CANCELLED,
+                                          cancelled=type(error).__name__ in CANCELLED)
+            with suppress(Exception):
                 _record(meter, frame, error)
 
 
 @contextmanager
 def service_call(route=None, *, model=None, operation=None, remote=None):
     meter = _active
+    if meter and _route_operation(route) is False:
+        # Keep maintenance outside any enclosing decode frame.
+        previous = getattr(meter.local, 'frame', None)
+        meter.local.frame = None
+        try:
+            with _frame(location='service', route=route, model=model):
+                yield
+        finally:
+            meter.local.frame = previous
+        return
     if remote is None:
         remote = False
         with suppress(Exception):
@@ -812,6 +1150,8 @@ def service_attempt():
         meter.attempt_hook = True
     if frame is not None:
         frame['requests'] = (frame['requests'] or 0) + 1
+        if meter.pressure:
+            meter.pressure.sent(frame)
 
 
 @safe
@@ -1328,3 +1668,61 @@ def targets(role, rows, language=''):
                 meter.add('text_'+role+'_targets')
             else:
                 meter.add('work_partial')
+
+def pressure():
+    return getattr(_active, 'pressure', None)
+
+
+@safe
+def remote_samples(base, context):
+    monitor = pressure()
+    if monitor and monitor.remote:
+        monitor.attach(pressure_monitor.gateway(base, context) if base else None)
+
+
+@safe
+def gpu_begin():
+    monitor = pressure()
+    if monitor and not monitor.remote and monitor.device != 'cpu':
+        with monitor.lock:
+            return monitor, monitor.generation, pressure_monitor.clock(), monitor.context()
+
+
+@safe
+def gpu_sample(values, observation=None):
+    monitor = pressure()
+    if monitor and observation:
+        owner, generation, started, context = observation
+        with monitor.lock:
+            if owner is monitor and generation == monitor.generation:
+                monitor.local_gpu(values, started, context)
+
+
+@safe
+def text_sample(request, result, started, ok, parallel):
+    monitor = pressure()
+    if monitor:
+        frame = getattr(monitor.meter.local, 'frame', None) or {}
+        monitor.text(request, result, round((time.monotonic() - started) * 1000), ok, parallel,
+                     (frame.get('requests') or 0) > 1)
+
+@contextmanager
+def auxiliary(operation):
+    """Mark housekeeping separately from physical model questions."""
+    monitor = pressure()
+    token = None
+    if monitor:
+        with suppress(Exception), monitor.lock:
+            frame = getattr(monitor.meter.local, 'frame', None) or {}
+            monitor.end_attempt(frame, False)
+            monitor.logical += 1
+            token = monitor.logical
+            phase = pressure_monitor.code(pressure_monitor.PHASES, monitor.meter.a['phase'])
+            op = pressure_monitor.code(pressure_monitor.OPS, operation)
+            monitor.busy[token] = (phase, op, 0, pressure_monitor.clock())
+    try:
+        yield
+    finally:
+        if token is not None:
+            with suppress(Exception), monitor.lock:
+                monitor.busy.pop(token, None)

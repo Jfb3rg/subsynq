@@ -252,9 +252,9 @@ class DraftTests(unittest.TestCase):
         self.job['_cloud_generation'] = 13
         w._CONTROL = SimpleNamespace(unsafe=threading.Event(), server=server)
         with self.db as db:
-            db.execute("CREATE TABLE cloud_leases(generation,phase,stop,health_error,job,plan)")
-            db.execute("INSERT INTO cloud_leases VALUES (13,'leased',0,NULL,1,?)",
-                       (json.dumps(dict(limit='0.5',provider='vast')),))
+            db.execute("CREATE TABLE cloud_leases(generation,phase,stop,health_error,job,plan,last_checked)")
+            db.execute("INSERT INTO cloud_leases VALUES (13,'leased',0,NULL,1,?,?)",
+                       (json.dumps(dict(limit='0.5',provider='vast')), time.time()))
             w.cloud_lease.put(db,'cloud_heartbeat',str(time.time()))
             w.cloud_lease.put(db,w.cloud_lease.KEY,json.dumps(dict(price=.4,quoted_price=.4)))
         with patch('gpu_policy.require_cloud_gpu',side_effect=lambda u,r,*a,**kw:r):

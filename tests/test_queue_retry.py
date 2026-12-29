@@ -151,9 +151,10 @@ class QueueRetryTests(unittest.TestCase):
             self.assertIn(f'{n}.mp4', page.split('Senaste händelser')[0])
 
     def test_post_requires_token_and_returns_to_queue(self):
+        self.enterContext(patch.object(server.publication, 'disk_view', return_value='shown'))
         for token, expected in (('wrong', 403), ('safe', 303)):
             handler = object.__new__(server.Handler)
-            body = urlencode({'token': token, 'media_path': self.item['path'],
+            body = urlencode({'token': token, 'view_version': 'shown', 'media_path': self.item['path'],
                               'job_id': self.job_id}).encode()
             handler.path = '/jobs/retry'
             handler.headers = {'Content-Length': str(len(body))}

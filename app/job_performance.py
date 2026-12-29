@@ -495,7 +495,7 @@ def _summary(metrics, lang):
 
 
 def _handled(key):
-    if key.startswith('draft_'):
+    if key.startswith(('draft_', 'p_')):
         return True
     return (key in SPECIAL or bool(ML.fullmatch(key)) or key == "op_split" or bool(OP_KEY.fullmatch(key))
             or key.startswith(("trial_", "risk_")))
@@ -818,7 +818,8 @@ def _final_wait(attempt, lang):
 
 
 def _drafts(metrics, lang):
-    from translation_settings import FAULTS
+    from translation_settings import FAULTS, STAGES, DECISIONS
+    labels = {'first': FAULTS, 'last': FAULTS, 'first_stage': STAGES, 'last_stage': STAGES, 'decision': DECISIONS}
     sections = []
     for target in ('sv', 'en'):
         prefix = 'draft_' + target + '_'
@@ -829,14 +830,17 @@ def _drafts(metrics, lang):
             field = key[len(prefix):]
             if 'draft_' + field not in STRINGS:
                 continue
-            if field in ('first','last'):
-                value = t('draft_' + FAULTS[value if 0 <= value < len(FAULTS) else 0], lang)
+            if field in ('first_status', 'status') and not value:
+                continue
+            if field in labels:
+                codes = labels[field]
+                value = t('draft_' + codes[value if 0 <= value < len(codes) else 0], lang)
             parts.append(escape(f"{t('draft_' + field,lang)} {value}"))
         if parts:
             sections.append(f"<p><strong>{target.upper()}</strong> " + ' · '.join(parts) + '</p>')
     if not sections:
         return ''
-    return f"<h2>{escape(t('draft_title', lang))}</h2>" + ''.join(sections) + escape(t('draft_memory', lang))
+    return f"<h2>{escape(t('draft_title', lang))}</h2>" + ''.join(sections) + escape(t('draft_memory', lang) + ' ' + t('draft_baseline', lang))
 
 
 def _models(attempt, lang):
@@ -880,9 +884,113 @@ def _event_totals(attempt, lang):
     return f"<details><summary>{title}</summary><ul>{''.join(rows)}</ul></details>"
 
 
+def _pressure(attempt, lang):
+    """Integer codes only. No raw fields or external requests in this view."""
+    m = attempt["metrics"]
+    if not m.get('p_mode'):
+        return ''
+    sv = lang == 'sv'
+
+    def label(a, b):
+        return a if sv else b
+
+    def phase(value):
+        # The producer places the unknown enum at zero.
+        codes = ('other',) + tuple(p for p in PHASES if p != 'other')
+        return _label('perf_phase_', codes[value] if value < len(codes) else 'other', lang)
+
+    unknown = t('perf_unknown', lang)
+    remote = attempt['device'].startswith('cloud')
+    title = label('Minnestryck och svarstid', 'Memory pressure and response time')
+    rows = []
+    for key, name in (
+            ('host', label('Minst ledigt på hemmavärden', 'Least available on local host')),
+            ('worker', label('Worker som mest', 'Worker peak')),
+            ('remote', label('Minst ledigt på fjärrvärden', 'Least available on remote host')),
+            ('engine', label('Delad molngrupp', 'Shared cloud group') if remote else label('Modellmotor', 'Model engine')),
+            ('gpu', label('Minst ledigt VRAM', 'Least free VRAM'))):
+        if (key == 'remote' and not remote) or (key == 'gpu' and attempt['device'] in ('cpu', 'cloud_cpu')):
+            continue
+        prefix = 'p_' + key
+        value = m.get(prefix + '_bytes')
+        row = name + ' · ' + (_bytes(value) if value is not None else unknown)
+        if prefix + '_at_ms' in m:
+            row += ' · +' + _trial_ms(m[prefix + '_at_ms']) + ' · ' + phase(m.get(prefix + '_phase', 0))
+            if m.get(prefix + '_seq'):
+                row += ' · #' + str(m[prefix + '_seq'])
+        op = m.get(prefix + '_op', 0)
+        operations = (('Okänt', 'Text', 'Taligenkänning', 'Språk', 'Tidsättning', 'Granskning',
+                       'Blandat', 'Avlastning', 'Förladdning', 'GPU-kontroll', 'Hälsokontroll') if sv else
+                      ('Unknown', 'Text', 'Speech recognition', 'Language', 'Alignment', 'Review',
+                       'Mixed', 'Unload', 'Preload', 'Placement', 'Health check'))
+        if 0 < op < len(operations):
+            row += ' · ' + operations[op]
+        rows.append(row)
+    for key, name in (
+            ('p_engine_limit_bytes', label('Gruppens minnestak', 'Group memory limit')),
+            ('p_engine_anon_bytes', label('Anonymt vid toppen', 'Anonymous at peak')),
+            ('p_engine_file_bytes', label('Filcache vid toppen', 'File cache at peak')),
+            ('p_before_error_bytes', label('Gruppens senaste prov före första felet', 'Last group sample before first error')),
+            ('p_after_error_bytes', label('Gruppens första prov efter felet', 'First group sample after error')),
+            ('p_release_ms', label('Förebyggande avlastning', 'Preventive release')),
+            ('p_reload_ms', label('Nästa laddning', 'Next load')),
+            ('p_proposals', label('Föreslagna avlastningar', 'Proposed releases')),
+            ('p_delta_max', label('Träffar i taket', 'Limit hits')),
+            ('p_delta_oom', label('Minnesbrist i gruppen', 'Group OOM events')),
+            ('p_delta_oom_kill', label('Processer dödade vid minnesbrist i gruppen', 'Group OOM kills')),
+            ('p_unavailable', label('Missade mätningar', 'Samples unavailable')),
+            ('p_gpu_missing', label('GPU-prov utan minnesuppgift', 'GPU samples without memory data')),
+            ('p_maintenance', label('Underhållsanrop', 'Maintenance calls')),
+            ('p_maintenance_failed', label('Misslyckade underhållsanrop', 'Failed maintenance calls')),
+            ('p_stale', label('För gamla mätningar', 'Stale samples')),
+            ('p_unmatched', label('Svar utan säker jämförelse', 'Unmatched responses'))):
+        if key in m:
+            rows.append(name + ' · ' + (_trial_ms(m[key]) if key.endswith('_ms') else _metric_value(key, m[key])))
+    if 'p_gap_ms' in m:
+        rows.append(label('Längsta mätlucka', 'Longest sampling gap') + ' · ' + _trial_ms(m['p_gap_ms'])
+                    + ' · +' + _trial_ms(m.get('p_gap_start_ms', 0)) + ' · ' + phase(m.get('p_gap_from', 0))
+                    + ' → ' + phase(m.get('p_gap_to', 0)))
+    if 'p_long_ms' in m:
+        rows.append(label('Längsta anrop', 'Longest call') + ' · #' + str(m.get('p_long_seq', 0))
+                    + ' · ' + _trial_ms(m['p_long_ms']))
+    if 'p_first_err_seq' in m:
+        rows.append(label('Första och sista fel', 'First and last errors') + ' · #'
+                    + str(m['p_first_err_seq']) + ' → #' + str(m.get('p_last_err_seq', m['p_first_err_seq'])))
+        if 'p_first_err_ms' in m:
+            rows.append(label('Första fel', 'First error') + ' · +' + _trial_ms(m['p_first_err_ms']))
+            age = _trial_ms(m['p_error_age_ms']) if 'p_error_age_ms' in m else unknown
+            rows.append(label('Föreprovets ålder', 'Pre-error sample age') + ' · ' + age)
+    if 'p_baseline_ms' in m and 'p_window_ms' in m:
+        kind = label('Taligenkänning', 'Speech recognition') if m.get('p_window_kind') else label('Text', 'Text')
+        rows.append(kind + ' · ' + label('Median per grupp', 'Median per group') + ' · '
+                    + _trial_ms(m['p_baseline_ms']) + ' → ' + _trial_ms(m['p_window_ms']))
+        if m.get('p_provisional'):
+            rows.append(label('Preliminär tid utan säker identitet eller arbetsmängd.', 'Provisional timing without verified identity or workload.'))
+        if m.get('p_warning'):
+            rows.append(label('Upprepad försämring av hastighet eller svarstid.', 'Repeated speed or latency degradation.'))
+    verdicts = [
+        label('Inget nytt ingrepp', 'No new intervention'),
+        label('Mätläge, avlastning föreslagen', 'Report mode, release suggested'),
+        label('Avlastning bekräftad', 'Release acknowledged'),
+        label('Kapaciteten räcker inte för nästa laddning', 'Insufficient capacity for next load'),
+        label('Avlastning ej bekräftad', 'Release unconfirmed'),
+        label('Otillräckligt underlag för styrning', 'Insufficient evidence for action'),
+        label('Säker gräns eller sparat svar saknas', 'Missing safe boundary or stored answer'),
+        label('Omladdning saknar bekräftad marginal', 'Reload margin unconfirmed')]
+    decision = m.get('p_action', 0)
+    rows.append(verdicts[decision] if decision < len(verdicts) else unknown)
+    rows.append(label('En minnesdipp visar inte vilken process som orsakade ett motorfel.',
+                      'A memory dip does not identify the process responsible for an engine failure.'))
+    return f'<h2>{escape(title)}</h2><p>{_lines(rows)}</p>'
+
+
+
 def _cleanup(attempt, lang):
-    return (_event_totals(attempt, lang) + f"<h2>{escape(t('perf_cleanup_heading', lang))}</h2>"
-            f"<p>{escape(_label('perf_cleanup_', attempt['cleanup'], lang))}</p>")
+    metrics = attempt['metrics']
+    note = t('draft_held', lang) if metrics.get('draft_local_held') else ''
+    heading = 'draft_remote_cleanup' if metrics.get('draft_cloud_cleanup') else 'perf_cleanup_heading'
+    return (_event_totals(attempt, lang) + f"<h2>{escape(t(heading, lang))}</h2>"
+            f"<p>{escape(_label('perf_cleanup_', attempt['cleanup'], lang))} {escape(note)}</p>")
 
 
 def render(report, job=None, lang="sv", now=None):
@@ -895,11 +1003,11 @@ def render(report, job=None, lang="sv", now=None):
             + _db_status(job, lang)
             + f"<p>{escape(t('perf_snapshot', lang).format(outcome=_label('perf_outcome_', last['outcome'], lang), phase=_label('perf_phase_', last['phase'], lang), updated=_moment_text(last['updated_at'])))}</p>"
             + _freshness(last, job, now, lang))
-    body = (_timing(attempts, lang) + _final_wait(last, lang) + _memory(last, lang) + _attempts(attempts, lang)
+    body = (_timing(attempts, lang) + _final_wait(last, lang) + _pressure(last, lang) + _memory(last, lang) + _attempts(attempts, lang)
             + _risks(attempts, lang) + _trials(attempts, lang) + _model_loads(last, lang) + _operations(last, lang) + _models(last, lang) + _cleanup(last, lang))
     if len(attempts) == 2:
         body += (f"<details><summary>{escape(t('perf_previous', lang))}</summary>"
-                 + _timing(attempts[:1], lang) + _final_wait(attempts[0], lang) + _memory(attempts[0], lang)
+                 + _timing(attempts[:1], lang) + _final_wait(attempts[0], lang) + _pressure(attempts[0], lang) + _memory(attempts[0], lang)
                  + _model_loads(attempts[0], lang) + _operations(attempts[0], lang) + _models(attempts[0], lang)
                  + _cleanup(attempts[0], lang) + "</details>")
     return _card(head + body + f"<p class='muted'>{escape(t('perf_offload_note', lang))}</p>", lang)

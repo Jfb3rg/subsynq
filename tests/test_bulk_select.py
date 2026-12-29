@@ -91,7 +91,8 @@ class BulkRouteTests(unittest.TestCase):
         raise AssertionError("expected a redirect or error")
 
     def test_start_queues_only_eligible_files(self):
-        status, location = self.post({"token": server.SCAN_TOKEN, "action": "start", "return_kind": "movie",
+        self.enterContext(mock.patch.object(server.publication, 'disk_view', return_value='shown'))
+        status, location = self.post({"token": server.SCAN_TOKEN, "action": "start", "return_kind": "movie", "view_version": ["shown"],
                                       "media_path": [MISSING["path"], EMBEDDED["path"], HAS_AI["path"],
                                                      "/movies/finns-inte.mkv", MISSING["path"]]})
         self.assertEqual(status, 303)

@@ -288,6 +288,7 @@ class FilterPageTests(unittest.TestCase):
 
 class FilterRedirectTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.object(server.publication, 'disk_view', return_value='shown'))
         self.folder = tempfile.TemporaryDirectory()
         database = Path(self.folder.name) / "subsynq.db"
         initialize_jobs(database)
@@ -307,7 +308,7 @@ class FilterRedirectTests(unittest.TestCase):
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args, **kwargs):
                 return None
-        body = urllib.parse.urlencode({"token": server.SCAN_TOKEN, **fields}, doseq=True).encode()
+        body = urllib.parse.urlencode({"token": server.SCAN_TOKEN, "view_version": "shown", **fields}, doseq=True).encode()
         try:
             urllib.request.build_opener(NoRedirect).open(
                 urllib.request.Request(f"http://127.0.0.1:{self.httpd.server_port}{path}", body), timeout=10)

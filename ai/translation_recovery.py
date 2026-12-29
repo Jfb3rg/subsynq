@@ -1,4 +1,4 @@
-"""Transport for the first translation: how far a failed request came, what may be asked again, and one hard time limit.
+"""Transport for model questions: how far a failed request came, what may be asked again, and one hard time limit.
 
 No retries, budgets or database here; the caller decides. Nothing in this module logs an address, a question or an answer.
 """
@@ -62,6 +62,34 @@ def classify(error, detail=''):
     return 'unknown'
 
 
+def diagnostic(reason, detail):
+    """Report only explicit engine evidence. Never grant a retry from a diagnostic."""
+    if reason == 'http' and isinstance(detail, str):
+        if re.search(r'out of memory|not enough memory|insufficient memory|requires more .*memory|\boom\b|cannot allocate memory', detail, re.I):
+            return 'memory_reported'
+        if re.search(r'\bkilled\b', detail, re.I):
+            return 'killed'
+        if re.search(r'\bunexpected eof\b', detail, re.I):
+            return 'broken'
+    return reason
+
+
+def may_resend(category, *, sent=True):
+    """586: one rule for every model question. `sent` is False only while no byte of the question can have left (a failed preload)."""
+    return category in RETRYABLE or not sent and category != 'tls'
+
+
+def cut_short(body):
+    """True when an answer is not a whole JSON document: the connection ended early. A whole but unacceptable answer is another matter."""
+    try:
+        json.loads(body)
+    except RecursionError:
+        return False
+    except ValueError:
+        return True
+    return False
+
+
 def _before_sending(cause):
     if isinstance(cause, socket.gaierror):
         return 'dns' if cause.errno in _DNS else None
@@ -93,11 +121,7 @@ def open_request(request, *, deadline=None, timeout=900):
     or of a raised HTTPError. It then raises TimeoutError, bare or as the reason of a URLError. The active opener's certificate check applies, and
     redirects are refused. Errors carry `transport_phase`: 'connect' (the question was not sent), 'sent' (it may have been), or no such attribute."""
     if deadline is None:
-        try:
-            return urllib.request.urlopen(request, timeout=timeout)
-        except Exception as error:
-            _mark(error, 'sent' if getattr(request, 'redirect_dict', None) else 'connect' if _failed_connecting(error) else None)
-            raise
+        return open_plain(request, timeout=timeout)
     end = deadline if timeout is None else min(deadline, time.monotonic() + timeout)
     if not math.isfinite(end):
         raise ValueError('Tidsgränsen måste vara ett ändligt tal.')
@@ -107,6 +131,17 @@ def open_request(request, *, deadline=None, timeout=900):
         return _limited_opener(limit).open(request, timeout=None)
     except Exception as error:
         _mark(error, 'sent' if limit.sent else 'connect')
+        raise
+
+
+def open_plain(request, *, timeout=900):
+    """urlopen itself, with `timeout` per socket operation. Its errors carry `transport_phase` when that is known."""
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
+    except Exception as error:
+        # urllib wraps every failure up to and including the sending in URLError. A bare TLS error comes from waiting for the answer.
+        _mark(error, 'sent' if getattr(request, 'redirect_dict', None) or isinstance(error, ssl.SSLError)
+              else 'connect' if _failed_connecting(error) else None)
         raise
 
 
@@ -300,7 +335,7 @@ def _addresses(host, port, limit):
 
 # --- Waiting for the engine
 
-def wait_ready(url, deadline, check, *, on_error=None):
+def wait_ready(url, deadline, check, *, on_error=None, on_probe=None):
     """True once the engine behind the generate address `url` answers, False when `deadline` has passed. Sends no text and loads no model.
 
     False comes at once when waiting cannot help: a certificate that does not match, or an address or permission that is refused (HTTP 3xx, 400-404).
@@ -315,7 +350,9 @@ def wait_ready(url, deadline, check, *, on_error=None):
         check()
         if time.monotonic() >= deadline:
             return False
-        category, permanent = _probe(probe, kind, deadline)
+        category, permanent, status = _probe(probe, kind, deadline)
+        if on_probe is not None:
+            on_probe(category, status)
         if category is None:
             check()
             return time.monotonic() < deadline
@@ -331,16 +368,16 @@ def wait_ready(url, deadline, check, *, on_error=None):
 
 
 def _probe(address, kind, deadline):
-    """(None, False) for a real answer, otherwise (category, whether waiting is pointless)."""
+    """Return category, whether to stop waiting, and HTTP error status for this probe only."""
     try:
         with open_request(address, deadline=deadline, timeout=PROBE_SECONDS) as response:
             answer = json.loads(response.read(PROBE_BYTES))
     except urllib.error.HTTPError as error:
         with error:
-            return classify(error), 300 <= error.code <= 404
+            return classify(error), 300 <= error.code <= 404, error.code
     except (OSError, http.client.HTTPException, ValueError) as error:
         category = classify(error)
-        return category, category == 'tls'
+        return category, category == 'tls', None
     value = answer.get('models' if kind == 'ps' else 'version') if isinstance(answer, dict) else None
     ready = isinstance(value, list) if kind == 'ps' else isinstance(value, str) and bool(value)
-    return (None, False) if ready else ('unknown', False)
+    return (None, False, None) if ready else ('unknown', False, None)

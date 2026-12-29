@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch
 from types import SimpleNamespace
 from contextlib import ExitStack, redirect_stdout
@@ -135,7 +136,7 @@ class ContextTests(unittest.TestCase):
 
     def test_retry_counts_context_once(self):
         with patch.object(w.urllib.request,'urlopen',side_effect=[
-                ConnectionError('retry'),io.BytesIO(b'{"done":true,"model":"gemma4:12b","done_reason":"stop","response":"ok"}')]),patch.object(w.time,'sleep'):
+                urllib.error.URLError(ConnectionRefusedError('retry')),io.BytesIO(b'{"done":true,"model":"gemma4:12b","done_reason":"stop","response":"ok"}')]),patch.object(w.time,'sleep'):
             w.call_ollama(question(2048))
         metrics=self.m.a['metrics']
         self.assertEqual([metrics[k] for k in ('http','retries','ctx_raised','llm_errors','llm_stops')],[2,1,1,1,1])

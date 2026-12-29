@@ -12,6 +12,7 @@ import cloud_market
 
 IDLE = 3600
 STALE = 30
+CHECK_MAX_AGE = 90  # Three supervisor probe intervals, independent of its heartbeat.
 CLOSED = ('closed', 'rejected', 'unsent')
 WAITING = ('sent', 'unknown')
 KEY = 'cloud_session'
@@ -241,6 +242,30 @@ def request(db, action, config, token=None):
     put(db, REQUEST, 'start')
 
 
+def fresh_check(lease):
+    """last_checked only certifies health and price together when health_error is clear."""
+    checked = lease.get('last_checked')
+    return (lease['health_error'] is None and type(checked) in (float, int)
+            and 0 < checked and 0 <= time.time() - checked <= CHECK_MAX_AGE)
+
+
+def price_allowed(db, lease):
+    try:
+        cap = amount(json.loads(lease['plan'])['limit'])
+        quote = json.loads(get(db, KEY))
+        return amount(quote['price']) <= cap and amount(quote['quoted_price']) <= cap
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def available(db, generation):
+    lease = current(db)
+    return bool(lease and lease['generation'] == generation and lease['phase'] == 'ready'
+                and lease['job'] is None and not lease['stop'] and not stale(db)
+                and fresh_check(lease) and price_allowed(db, lease)
+                and not get(db, 'cloud_disabled') and not get(db, 'cloud_key_change'))
+
+
 def status(db, state):
     lease = current(db)
     heartbeat = float(get(db, 'cloud_heartbeat', '0'))
@@ -257,7 +282,7 @@ def status(db, state):
         phase = 'ready'
     if lease['stop'] and not lease['job'] and phase not in ('unknown', 'blocked'):
         phase = 'closing'
-    if expired or lease['health_error'] is not None:
+    if expired or not fresh_check(lease) or not price_allowed(db, lease):
         if phase == 'ready':
             phase = 'blocked'
     pending = db.execute(
@@ -438,22 +463,30 @@ def ready(database, gen, label, offer):
 
 def claim(db, job_id):
     l = current(db)
-    if not l or l['stop'] or l['phase'] != 'ready' or l['health_error'] or stale(db):
+    if not l or not available(db, l['generation']):
         return False
     db.execute("UPDATE cloud_leases SET phase='leased',job=? WHERE generation=?", (job_id, l['generation']))
     return True
 
 
-def release(database, job_id, reusable, *, used=True):
+def release(database, job_id, reusable, *, used=True, generation=None, finished=None, recheck=False):
+    """End the loan; the server becomes ready or closes. True when the decision is made.
+
+    With `recheck` a failed supervisor check that has not been answered yet keeps the loan and returns False: the caller makes a new,
+    time-limited check first. It never applies to a requested stop or a server that is not reusable."""
     with write(database) as db:
         l = current(db)
-        if l and l['job'] == job_id:
+        if (l and l['job'] == job_id and l['phase'] == 'leased'
+                and (generation is None or l['generation'] == generation)):
+            if recheck and reusable and not l['stop'] and l['health_error']:
+                return False
             db.execute(
                 """UPDATE cloud_leases SET phase='ready',job=NULL,activity=? WHERE generation=?""",
-                (time.time() if used else l['activity'], l['generation']),
+                ((time.time() if finished is None else finished) if used else l['activity'], l['generation']),
             )
             if not reusable or l['stop'] or l['health_error']:
                 close(db, l['generation'])
+    return True
 
 
 def close(db, gen, note=None):
@@ -765,7 +798,9 @@ def reconcile(database, config, table, row):
         )
         if not changed.rowcount:
             return
-        db.execute('UPDATE cloud_leases SET last_checked=? WHERE generation=?', (now, l['generation']))
+        # A cleanup attempt is not evidence that a running server is healthy.
+        if l['phase'] not in ('ready', 'leased'):
+            db.execute('UPDATE cloud_leases SET last_checked=? WHERE generation=?', (now, l['generation']))
         if table == 'cloud_orders':
             if found:
                 for raw in set(found):

@@ -170,13 +170,13 @@ class CloudVadTests(unittest.TestCase):
 
     def test_the_release_waits_for_the_restarted_qwen_service_before_anything_else_is_asked(self):
         down = urllib.error.URLError(ConnectionRefusedError(111, 'refused'))
-        calls, urlopen = self.release_with({'whisper': True, 'qwen': True}, [down, urllib.error.HTTPError('u', 502, 'bad', {}, None), {'status': 'ready'}])
+        calls, urlopen = self.release_with({'whisper': True, 'qwen': True}, [down, urllib.error.HTTPError('u', 502, 'bad', {}, None), {'status':'ready','model_loaded':True}, {'status': 'ready','model_loaded':False}])
         with patch.object(worker, 'cloud_base_url', return_value='https://cloud:1/t'), patch('urllib.request.urlopen', side_effect=urlopen), \
                 patch.object(worker.time, 'sleep') as sleep:
             answer = worker.release_cloud_gpu_memory()
         self.assertEqual(answer, {'whisper': True, 'qwen': True})
-        self.assertEqual(calls, ['release', 'health', 'health', 'health'])
-        self.assertGreaterEqual(sleep.call_count, 3)
+        self.assertEqual(calls, ['release', 'health', 'health', 'health', 'health'])
+        self.assertGreaterEqual(sleep.call_count, 3)            # a first pause (the old process still answers for a moment), then one second between looks
 
     def test_the_release_does_not_wait_when_qwen_is_not_restarting(self):
         for answer in ({'whisper': False, 'qwen': False}, {'whisper': True, 'qwen': None}):
