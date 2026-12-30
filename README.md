@@ -10,15 +10,13 @@ granskar resultatet och sparar en SRT-fil bredvid videon.
 > har passerat; kontrollera undertexten mot ljudet innan du betraktar den som
 > godkänd.
 
-## Nytt i 0.8.589
+## Nytt i 0.8.590
 
-Äldre biblioteksrader kompletteras vid webbstart. Det kan ge extra diskläsning
-första gången. Om en fil har bytts ut behöver du kontrollera den uppdaterade
-raden innan du försöker igen. En avvisad åtgärd upprepas aldrig automatiskt.
+Kön, biblioteket och jobbrapporten visar resultat för varje målspråk. En tidigare godkänd undertext skyddas om en ny körning ger ett osäkrare resultat. Rapporten visar bland annat ord som inte kunde tidsättas och vilka delar av ljudet som kontrollerades. Språkstödet varierar och även granskade texter kan innehålla fel.
 
-I jobbrapporten syns nu minnestryck och saknade mätningar. För att även mäta
-översättningsmotorns egen container finns ett [valfritt tillägg](docs/engine-pressure.md).
-Som standard används rapportläge. Se [ändringarna sedan 0.8.585](CHANGELOG.md).
+Skanna om biblioteket om äldre poster med flera ljudspår saknar uppgifter om original och dubbning. Ett manuellt valt spår har företräde. Kontrollera valet om jobbet stoppas för att spåret inte kan verifieras.
+
+Korta repliker från samma talare kan visas tillsammans när det ger bättre lästid. I Compose kan du stänga av detta med `SUBSYNQ_SAFE_JOIN=0`. De tre försöken `SUBSYNQ_READER_GROUPS`, `SUBSYNQ_LABEL_GROUPS` och `SUBSYNQ_REPAIR_BATCH` är avstängda från början. Se [ändringarna](CHANGELOG.md) och [valfri minnesmätning](docs/engine-pressure.md).
 
 ## Återuppta översättning
 

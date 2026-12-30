@@ -460,6 +460,8 @@ class Transfer(unittest.TestCase):
         """A check that raises once `reached()` is true, asked at every block instead of once a second."""
         ticks = iter(range(10**9))
         self.enterContext(patch.object(cloud_operation, '_clock', side_effect=lambda: next(ticks)))
+
+        self.enterContext(patch.object(cloud_operation, 'transfer_seconds', return_value=10**9))
         self.checks = 0
 
         def check():

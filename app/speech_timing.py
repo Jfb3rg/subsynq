@@ -6,7 +6,7 @@ import os
 import re
 
 from speech_intervals import speaker, speaker_relation, speaker_support
-from subtitle_layout import (protected_cut, validate_cues, MAX_LINE, MAX_LINES, MAXIMUM_JOIN_GAP, _HOLDS_NEXT, _split_points, format_srt, has_content, is_wide,
+from subtitle_layout import (protected_cut, validate_cues, MAX_LINE, MAX_LINES, MAXIMUM_JOIN_GAP, _HOLDS_NEXT, _split_points, ends_sentence, format_srt, has_content, is_wide,
                              layout_cues, parse_srt, readable_pair, units, width, wrap_lines)
 
 
@@ -26,6 +26,48 @@ UNCERTAIN_SOURCE_KEYS = ('source_unclear', 'source_cut_off', 'source_retry_fragm
 _CUT_OFF_KEYS = ('source_cut_off', 'source_retry_fragment')
 
 BREAK_KEY = 'break_before_578'
+
+FREE_HOLD_SECONDS = 2.0
+
+
+def _words(text):
+    return frozenset(text.split())
+
+
+GRAMMAR = {
+    'sv': (_words('och men eller att som när om så än för utan en ett mr mrs ms dr'),
+           _words('den det de dem i på av till från med under över vid mot hos min mitt mina din ditt dina sin sitt sina hans hennes '
+                  'vår vårt våra er ert era deras herr fru')),
+    'en': (_words('the a an and but or mr mrs ms dr'), _words('of to in on at for')),
+    'no': (_words('og men eller at som når om så enn for en ei et hr dr'),
+           _words('den det de dem i på av til fra med under over ved mot hos uten min mitt mine din ditt dine sin sitt sine hans hennes '
+                  'vår vårt våre deres fru')),
+    'da': (_words('og men eller at som når om så end for en et hr dr'),
+           _words('den det de dem i på af til fra med under over ved mod hos uden min mit mine din dit dine sin sit sine hans hendes '
+                  'vores deres fru')),
+    'de': (_words('und aber oder dass weil wenn als ob ein eine einen einem einer eines hr fr dr'),
+           _words('der die das den dem des in an auf aus bei mit von zu vor für um über unter nach durch ohne gegen mein meine dein '
+                  'deine sein seine ihr ihre unser unsere herr frau')),
+    'fr': (_words('et mais ou que qui si parce le la les un une des du de mon ma mes ton ta tes son sa ses mr mme dr'),
+           _words('à en dans sur sous avec sans pour par chez vers contre')),
+    'it': (_words('e ed o ma che se perché il lo la i gli le un uno una di del dello della dei degli delle dr sig'),
+           _words('a in con su per tra fra da')),
+    'es': (_words('y e o u pero que si porque el la los las un una unos unas mi tu su mis tus sus de del al dr sr sra'),
+           _words('a en con por para sin sobre entre hasta desde')),
+    'ru': (_words('и а но или что если когда чтобы в на с к у о из за по до от для без над под при'), frozenset()),
+}
+
+_PRONOUNS = _words('den det de dem hans hennes hendes deras deres')
+GRAMMAR['nn'] = (GRAMMAR['no'][0] | _words('og når ikkje ein eit'), GRAMMAR['no'][1] | _words('dei frå dykk'))
+
+
+def base_language(code):
+    return str(code or '').replace('_', '-').split('-')[0].casefold()
+
+
+def holds_next(word, language):
+    binding, open_words = GRAMMAR.get(base_language(language), (_HOLDS_NEXT, frozenset()))
+    return str(word).casefold() in binding | open_words
 
 
 def target_text(row, target_key='sv'):
@@ -59,7 +101,7 @@ def _merged_spans(spans, duration):
     return merged
 
 
-def _pad_readable(result, spans, duration, target_key, maximum_hold, maximum_duration, gap):
+def _pad_readable(result, spans, duration, target_key, maximum_hold, maximum_duration, gap, free_hold=None):
     settings = (duration, maximum_hold, maximum_duration, gap)
     if not all(_finite_number(value) for value in settings) or duration <= 0 or min(maximum_hold, maximum_duration, gap) < 0:
         raise ValueError('Ogiltiga gränser för undertextens lästid.')
@@ -68,6 +110,9 @@ def _pad_readable(result, spans, duration, target_key, maximum_hold, maximum_dur
     merged = _merged_spans(spans or [], duration)
     voice_starts = [_ms(start) for start, _ in merged]
     hold, longest, pause, media_end = _ms(maximum_hold), _ms(maximum_duration), _ms(gap), _ms(duration)
+    if free_hold is not None and (not _finite_number(free_hold) or free_hold < 0):
+        raise ValueError('Ogiltiga gränser för undertextens lästid.')
+    longer = hold if free_hold is None else max(hold, _ms(free_hold))
     planned = []
     for row in result:
         start, end = float(row['start']), float(row['end'])
@@ -99,6 +144,9 @@ def _pad_readable(result, spans, duration, target_key, maximum_hold, maximum_dur
             if index + 1 < len(result):
                 bounds['next_cue'] = planned[index + 1][0] - pause
             voice = bisect.bisect_left(voice_starts, source_end)
+
+            if longer > hold and merged and (not voice or _ms(merged[voice - 1][1]) <= source_end + hold):
+                bounds['hold_cap'] = source_end + longer
             if voice < len(voice_starts):
                 bounds['next_voice'] = voice_starts[voice] - pause
             cap = min(bounds.values())
@@ -122,10 +170,10 @@ def _pad_readable(result, spans, duration, target_key, maximum_hold, maximum_dur
 
 
 def pad_reading_time(rows, spans, duration, *, target_key='sv', characters_per_second=20,
-                     maximum_hold=1.0, maximum_duration=7.0, gap=.08, readable=False):
+                     maximum_hold=1.0, maximum_duration=7.0, gap=.08, readable=False, free_hold=None):
     result = [dict(row) for row in rows]
     if readable:
-        return _pad_readable(result, spans, duration, target_key, maximum_hold, maximum_duration, gap)
+        return _pad_readable(result, spans, duration, target_key, maximum_hold, maximum_duration, gap, free_hold)
     if not spans or not result:
         return result, []
     settings = (duration, characters_per_second, maximum_hold, maximum_duration, gap)
@@ -351,6 +399,105 @@ def _readable_layout(cues, rows, word_bounds, starts, ends, source_ends, join_sh
     return output
 
 
+def _join_barrier(r, s, x, y, key):
+    who = speaker(r)
+    if (not (known_label(who) or type(who) is int and who >= 0) or speaker_relation(r, s)[0] != 'same'
+            or any(r.get(k) != s.get(k) for k in _SPEAKER_KEYS)):
+        return 'speaker_change' if speaker_relation(r, s)[0] == 'different' else 'speaker_unknown'
+    if (not known_label(r.get('source_language')) or boundary_between(r, s)
+            or any(r.get(k) != s.get(k) for k in _LANGUAGE_KEYS)):
+        return 'language_change'
+    if any(r.get(k) != s.get(k) for k in ('track', 'track_id', 'channel', 'source_reader')):
+        return 'scope_differs'
+    if any(row.get(k) for row in (r, s) for k in
+           (*_REDIVIDE_PROTECTED, key+'_protected', 'source_unclear', 'source_cut_off',
+            'redivided', 'seam_unmatched', 'boundary_findings', 'timing_disputed')):
+        return 'protected'
+    if r.get('reading_time_limit') in ('next_voice', 'no_speech_evidence'):
+        return r['reading_time_limit']
+    if any(t.lstrip().startswith(('-', '–', '—', '♪')) or _FORMATTING.search(t) or '?' in t for t in (x, y)):
+        return 'dialogue_or_format'
+    return None
+
+
+def safe_join_enabled():
+    return os.getenv('SUBSYNQ_SAFE_JOIN', '1') != '0'
+
+
+SAFE_JOIN_VERSION = 'safe-join-0.8.590.1'
+SAFE_JOIN_LEAD_MS = 500
+
+
+def _safe_joins(cues, rows, word_bounds, starts, ends, source_ends, key, notes=None):
+    whole = {bounds: i for i, bounds in enumerate(word_bounds)}
+    mapping, position = [], 0
+    for _, _, text in cues:
+        high = position + len(units(text))
+        mapping.append(whole.get((position, high)))
+        position = high
+    candidates = []
+    for n, (left, right) in enumerate(zip(cues, cues[1:])):
+        i, j = mapping[n:n+2]
+        if i is None or j != i + 1:
+            continue
+        (a, b, x), (c, d, y) = left, right
+        if [_ms(v) for v in (a, b, c, d)] != [starts[i], ends[i], starts[j], ends[j]]:
+            continue
+        missing = _deficit(starts[i], ends[i], x), _deficit(starts[j], ends[j], y)
+        if not any(missing) or starts[j] - source_ends[i] > _ms(MAXIMUM_JOIN_GAP):
+            continue
+        r, s = rows[i], rows[j]
+        joined, reason = None, None
+        if min(ends[i]-starts[i], ends[j]-starts[j]) < 200:
+            reason = 'extreme'
+        elif s.get(BREAK_KEY):
+            reason = 'utterance_boundary'
+        elif any(row.get(k) for row in (r, s) for k in UNCERTAIN_SOURCE_KEYS):
+            reason = 'protected'
+        elif ends[i] > starts[j] or (i and ends[i-1] > starts[i]) or (j+1 < len(rows) and ends[j] > starts[j+1]):
+            reason = 'overlap'
+        else:
+            reason = _join_barrier(r, s, x, y, key)
+        if reason is None:
+            last = x.split()[-1]
+            if is_wide(x + y):
+                reason = 'wide_script'
+            elif _SENTENCE_END.search(x.strip()) or ends_sentence(last) or last[-1] in '؟۔':
+                reason = 'sentence_end'
+            elif not (last.endswith((',', ';', ':')) or next((c for c in y if c.isalpha()), '').islower()
+                      or holds_next(last, key) and not (base_language(key) in ('sv', 'no', 'nn', 'da') and last.casefold() in _PRONOUNS)):
+                reason = 'no_continuation'
+            elif _safe_words(r) is None or _safe_words(s) is None:
+                reason = 'no_word_times'
+            elif starts[j] - starts[i] > SAFE_JOIN_LEAD_MS:
+                reason = 'too_early'
+            elif ends[j] - starts[i] > 7000:
+                reason = 'max_duration'
+            else:
+                joined = wrap_lines(x + ' ' + y)
+                if not joined:
+                    reason = 'no_layout'
+                elif _deficit(starts[i], ends[j], joined) > min(missing):
+                    reason = 'no_better_reading_time'
+        if notes is not None:
+            notes.append(dict(ids=[r.get('id'), s.get('id')], cue=n+1, missing_ms=sum(missing), outcome='kept', reason=reason,
+                              version=SAFE_JOIN_VERSION))
+        if reason is None:
+            candidates.append((_deficit(starts[i], ends[j], joined) - sum(missing), n, (a, d, joined),
+                               None if notes is None else notes[-1]))
+    chosen, used = {}, set()
+    for gain, n, cue, note in sorted(candidates, key=lambda item: item[:2]):
+        if used.intersection((n, n+1)):
+            if note:
+                note['reason'] = 'neighbour_joined'
+            continue
+        chosen[n] = cue
+        used.update((n, n+1))
+        if note:
+            note.update(outcome='joined', gained_ms=-gain)
+    return [chosen.get(n, cue) for n, cue in enumerate(cues) if n-1 not in chosen]
+
+
 def _extreme_pairs(cues, rows, word_bounds, starts, ends, source_ends, key):
     boundaries = {bounds: i for i, bounds in enumerate(word_bounds)}
     mapping, candidates, pos = [], [], 0
@@ -376,18 +523,7 @@ def _extreme_pairs(cues, rows, word_bounds, starts, ends, source_ends, key):
             continue
         if any(ms < 200 and not _supported_short(row) for row,ms in zip((r,s), lengths)):
             continue
-        who = speaker(r)
-        if (not (known_label(who) or type(who) is int and who >= 0)
-                or not known_label(r.get('source_language')) or boundary_between(r, s)
-                or speaker_relation(r, s)[0] != 'same'
-                or any(r.get(k) != s.get(k) for k in (*_SPEAKER_KEYS, *_LANGUAGE_KEYS,
-                                                       'track', 'track_id', 'channel', 'source_reader'))
-                or any(row.get(k) for row in (r,s) for k in
-                       (*_REDIVIDE_PROTECTED, key+'_protected', 'source_unclear','source_cut_off',
-                        'redivided','seam_unmatched','boundary_findings','timing_disputed'))
-                or r.get('reading_time_limit') in ('next_voice','no_speech_evidence')
-                or any(t.lstrip().startswith(('-', '–', '—', '♪')) or _FORMATTING.search(t)
-                       or '?' in t for t in (x,y))):
+        if _join_barrier(r, s, x, y, key):
             continue
 
         # honour the same anticipation limit.
@@ -507,7 +643,7 @@ def export_check(text, rows, key, owners, duration, *, cues=None, limits=()):
 
 
 def checked_layout(rows, target_key='sv', duration=None, *, gap=.08, join_short=False, ownership=None, rescue=False,
-                   same_id=None, notes=None, balance=None):
+                   same_id=None, notes=None, balance=None, safe_join=None, joins=None):
     if duration is not None and (not _finite_number(duration) or duration <= 0):
         raise ValueError('Ogiltig medielängd för undertextkontrollen.')
     duration_ms = None if duration is None else _ms(duration)
@@ -541,6 +677,8 @@ def checked_layout(rows, target_key='sv', duration=None, *, gap=.08, join_short=
     if rescue and (same_id if same_id is not None else same_id_enabled()):
         cues = _same_id_division(cues, rows, word_bounds, target_key, notes,
                                  balance=balance_enabled() if balance is None else bool(balance))
+    if rescue and (safe_join if safe_join is not None else safe_join_enabled()):
+        cues = _safe_joins(cues, rows, word_bounds, starts, ends, source_ends, target_key, joins)
     written = parse_srt(format_srt(cues)) if cues else []
     if written is None or len(written) != len(cues):
         raise ValueError('Den genererade SRT-texten går inte att läsa tillbaka.')
@@ -641,15 +779,14 @@ def _safe_words(row):
     words = row.get('words') or row.get('asr_words')
     if not isinstance(words, list) or not words:
         return None
-    start, end, previous = float(row['start']), float(row['end']), None
+    from word_validity import reason
+    if reason(row, words) is not None:
+        return None
     for word in words:
-        if not isinstance(word, dict) or not all(_finite_number(word.get(key)) for key in ('start', 'end')):
-            return None
         if 'probability' in word and not (_finite_number(word['probability']) and word['probability'] >= .35):
             return None
-        if not start <= word['start'] < word['end'] <= end or previous is not None and word['start'] < previous:
+        if not word['start'] < word['end']:
             return None
-        previous = word['end']
     return words
 
 
@@ -694,7 +831,7 @@ def _clause_split(words, split, target_key='sv'):
     return left.endswith((',', ';', ':')) or words[split].lower().strip(',;:') in _clause_words(target_key)
 
 
-def redivide_with_reasons(rows, spans, duration, target_key='sv', *, gap=.08):
+def redivide_with_reasons(rows, spans, duration, target_key='sv', *, gap=.08, needed=None):
     original = [dict(row) for row in rows or []]
     notes = []
     try:
@@ -716,6 +853,8 @@ def redivide_with_reasons(rows, spans, duration, target_key='sv', *, gap=.08):
         a_start, a_end, b_start, b_end = (_ms(first['start']), _ms(first['end']), _ms(second['start']), _ms(second['end']))
         before = (_deficit(a_start, a_end, first.get(target_key)), _deficit(b_start, b_end, second.get(target_key)))
         if not isinstance(first.get(target_key), str) or not isinstance(second.get(target_key), str) or max(before) == 0:
+            continue
+        if needed is not None and not needed.intersection((first.get('id'), second.get('id'))):
             continue
         ids = [first.get('id'), second.get('id')]
         reason = _pair_reason(first, second, target_key, merged, gap)
@@ -743,6 +882,12 @@ def redivide_with_reasons(rows, spans, duration, target_key='sv', *, gap=.08):
                     continue
                 left_text, right_text = ' '.join(target_words[:split]), ' '.join(target_words[split:])
                 after = (_deficit(a_start, new_a_end, left_text), _deficit(new_b_start, b_end, right_text))
+
+                lengths = (new_a_end - a_start, b_end - new_b_start)
+                counts = [tuple(sum(n < floor for n in pair) for floor in (200, 1000, 1200))
+                          for pair in (lengths, (a_end - a_start, b_end - b_start))]
+                if counts[0] > counts[1]:
+                    continue
                 if max(after) < max(before) and all(a <= b for a,b in zip(after,before)):
                     key = (max(after), sum(after), abs(split - len(left_words)))
                     if best is None or key < best[0]:
@@ -764,6 +909,36 @@ def redivide_with_reasons(rows, spans, duration, target_key='sv', *, gap=.08):
         touched.update((index, index + 1))
         notes.append({'ids': ids, 'outcome': 'redivided', 'reason': None, 'moved_words': split - len(left_words)})
     return result, notes
+
+
+def readable_times(rows, spans, duration, target_key='sv', *, guards=(), redivision=False):
+    def shown(items):
+        return pad_reading_time(items, [*spans, *guards], duration, target_key=target_key, readable=True, free_hold=FREE_HOLD_SECONDS)
+    padded, changes = shown(rows)
+    if not redivision:
+        return padded, changes, []
+    needed = {r.get('id') for r in padded if _deficit(_ms(r['start']), _ms(r['end']), target_text(r, target_key))}
+    if not needed:
+        return padded, changes, []
+    divided, notes = redivide_with_reasons(rows, spans, duration, target_key=target_key, needed=needed)
+    if not any(n['outcome'] == 'redivided' for n in notes):
+        return padded, changes, notes
+    trial, _ = shown(divided)
+    position = {tuple(sorted((r.get('id'), s.get('id')), key=str)): n for n, (r, s) in enumerate(zip(rows, rows[1:]))}
+
+    def rank(items, n):
+        return screen_rank([(_ms(r['start']), _ms(r['end']), target_text(r, target_key)) for r in items[n:n+2]])
+    final = list(divided)
+    for note in notes:
+        if note['outcome'] != 'redivided':
+            continue
+        n = position[tuple(sorted(note['ids'], key=str))]
+        if not _better(rank(trial, n), rank(padded, n)):
+            final[n:n+2] = [dict(r) for r in rows[n:n+2]]
+            note.update(outcome='kept', reason='no_better_division')
+            note.pop('moved_words', None)
+    padded, changes = shown(final)
+    return padded, changes, notes
 
 
 def redivide(rows, spans, duration, target_key='sv'):
@@ -840,7 +1015,6 @@ def written_evidence(text, rows, target_key, findings):
     return shortages
 
 
-
 # must have validated word times, no inner pause longer than MAXIMUM_JOIN_GAP and no sign of a speaker change. Only allowed word
 # and clause boundaries are tried, in the order of subtitle_layout._split_points; every screen keeps at most MAX_LINES lines of
 # MAX_LINE and the logical (reading) order of the words. The outer start and end of the row never move, so neighbours keep their
@@ -859,8 +1033,6 @@ def same_id_enabled():
 def _division_score(parts):
     deficits = [_deficit(a, b, text) for a, b, text in parts]
     return (sum(b - a < 200 for a, b, _ in parts), max(deficits), sum(deficits))
-
-
 
 
 # is published only when its rank is lower and none of the five values grows. The balance moves only FREE time: an inner boundary
@@ -933,15 +1105,15 @@ def _same_id_reason(row, target_key):
     return None
 
 
-def _allowed_cut(words, cut):
+def _allowed_cut(words, cut, target_key='sv'):
     last, following = words[cut - 1], words[cut]
     return (not protected_cut(words, cut) and has_content(' '.join(words[:cut])) and has_content(' '.join(words[cut:]))
-            and last.casefold() not in _HOLDS_NEXT and not re.fullmatch(r'\d+\.', last)
+            and not holds_next(last, target_key) and not re.fullmatch(r'\d+\.', last)
             and not (last[-1].isdigit() and following[0].isdigit()))
 
 
-def _best_division(words, count, start_ms, end_ms, latest_ms=None, balance=False):
-    order = [cut for cut in _split_points(words) if _allowed_cut(words, cut)]
+def _best_division(words, count, start_ms, end_ms, latest_ms=None, balance=False, target_key='sv'):
+    order = [cut for cut in _split_points(words) if _allowed_cut(words, cut, target_key)]
     rank = {cut: n for n, cut in enumerate(order)}
     if len(order) < count - 1:
         return 'no_boundary'
@@ -1003,7 +1175,7 @@ def _same_id_division(cues, rows, word_bounds, target_key, notes=None, balance=F
         if note['reason'] is None:
             words = ' '.join(str(target_text(row, target_key)).split()).split()
             latest = _ms(float(row.get('reading_time_source_end', row['end'])))
-            found = _best_division(words, len(members), original[0][0], original[-1][1], latest, balance)
+            found = _best_division(words, len(members), original[0][0], original[-1][1], latest, balance, target_key)
             options = [] if isinstance(found, str) else [(found[0], 1, found[1], found[2])]
             if balance:
                 # The ordinary division with only its free time balanced keeps every screen text (the layout's own, best read
@@ -1034,7 +1206,6 @@ def _same_id_division(cues, rows, word_bounds, target_key, notes=None, balance=F
     for n, cue in enumerate(cues):
         result.extend(replaced.get(n, [cue]))
     return result
-
 
 
 # affects publication. At most EARLIER_START_MS earlier, never more than the cue's own deficit, only in verified free space: at

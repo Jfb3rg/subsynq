@@ -210,10 +210,18 @@ def read_inventory(worker, job, media, models, device, inventory, folder):
                 recovery = None
                 if not region.get('generalist') and sum('language_recheck' in item for item in plan['readings']) < 2:
                     recovery = recheck_timing_language(worker,job,media,models,device,audio,region,clip,record,rows,progress)
-                if recovery is None:
-                    reject(region, record, 'timing_rejected', error)
-                    return
-                plan['windows'][index], decoded = recovery
+                if recovery is not None:
+                    plan['windows'][index], decoded = recovery
+                else:
+
+                    from reader_timing import isolate_untimed
+                    kept = (None if region.get('alternative_only')
+                            else isolate_untimed(job, region, record['reading'], getattr(error, 'partial', None)))
+                    if kept is None:
+                        reject(region, record, 'timing_rejected', error)
+                        return
+                    reading = record['timed_reading'] = kept
+                    decoded = timed_rows(kept, region)
             if not decoded:
                 empty(record,'empty_transcript')
             record.update(status='timed', rows=decoded)
@@ -295,7 +303,7 @@ def read_inventory(worker, job, media, models, device, inventory, folder):
                         from speech_coverage import internal_speech
                         routing['units'].extend(list(internal_speech(routing, regions)))
                         routing['units'].sort(key=lambda r:r['start'])
-                    for key in ('music_evidence', 'word_evidence', 'gap_check', 'generalist'):
+                    for key in ('music_evidence', 'word_evidence', 'gap_check', 'generalist', 'inside_check', 'empty_intervals'):
                         if key in recovery:
                             routing[key] = recovery[key]
                 stages['unmapped_language_recovery'] = monotonic()-started
@@ -327,6 +335,9 @@ def read_inventory(worker, job, media, models, device, inventory, folder):
     from region_routing import join_seams, reconcile_seam_times
     plan['first_readings'] = first_readings(primary_readings.values(), job, inventory)
     plan['seam_joins'] = join_seams([primary_readings[i] for i in sorted(primary_readings)], rows)
+    if any(s.get('reread') for s in plan['seam_joins']):
+        import seam_reread
+        seam_reread.settle(worker, job, media, models, device, audio, primary_readings.values(), rows, plan, folder, total)
     plan['boundary_forbidden'] = [(s['start'],s['end']) for s in plan['seam_joins']
                                   if s['status'] in ('seam_conflict','seam_unmatched')]
     if timing_inputs:
@@ -462,7 +473,7 @@ def independent_support(worker, job, models, device, audio, folder, total):
         from residual_speech import memory_ready
         if not memory_ready(device, models):
             return 'memory_margin'
-        if not reserve_window(job, total):
+        if not reserve_window(job, total, at=row['start']):
             return 'window_budget_reached'
         models.release_whisper(); models.release_qwen(); worker.release_cloud_gpu_memory()
         clip = Path(folder)/'independent-support.wav'
@@ -562,7 +573,7 @@ def check_pause_words(worker, job, media, models, device, audio, records, routin
                     before = early['source'] + ' ' + later['source']
                     entry.update(alternatives=[before, phrase['source']],
                                  meaning=meaning_change(before, phrase['source'], record.get('language')))
-                    if total is None or not reserve_window(job, total):
+                    if total is None or not reserve_window(job, total, at=phrase['start']):
                         reason = 'window_budget_reached'
                     else:
                         models.release_whisper(); models.release_qwen(); worker.release_cloud_gpu_memory()

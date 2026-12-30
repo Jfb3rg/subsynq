@@ -713,7 +713,12 @@ def _find_cues(text, language):
     out = {}
     for dim in DIMENSIONS:
         taken, found = [], []
-        matches = [(m.span(), value) for value, regex in _COMPILED[dim].get(language, ()) for m in regex.finditer(low)]
+
+
+        evidence = low
+        if dim == 'direction' and language == 'en':
+            evidence = re.sub(r',\s*right\s*\?+[”"’]*\s*$', '', low)
+        matches = [(m.span(), value) for value, regex in _COMPILED[dim].get(language, ()) for m in regex.finditer(evidence)]
         for (start, end), value in sorted(matches, key=lambda item: (item[0][0] - item[0][1], item[0][0])):
             if any(start < b and a < end for a, b in taken):
                 continue

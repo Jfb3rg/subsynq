@@ -44,7 +44,7 @@ def _table(db):
         job_id INTEGER PRIMARY KEY, schema INTEGER NOT NULL, video TEXT, data TEXT NOT NULL)""")
 
 
-def _load(db, job_id):
+def _load(db, job_id, *, strict=False):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_choices'").fetchone():
         return {}
     row = db.execute('SELECT schema,data FROM audio_choices WHERE job_id=?', (job_id,)).fetchone()
@@ -52,6 +52,11 @@ def _load(db, job_id):
         data = json.loads(row[1]) if row and row[0] == SCHEMA else {}
     except (TypeError, ValueError):
         data = {}
+    if strict and row and (not isinstance(data, dict) or not data or
+                           ('wanted' in data and data['wanted'] is not None and
+                            (not isinstance(data['wanted'], dict) or not data['wanted'].get('role')
+                             or not data['wanted'].get('language')))):
+        raise ValueError('Det sparade ljudspårsvalet kan inte läsas.')
     return data if isinstance(data, dict) else {}
 
 
@@ -87,11 +92,8 @@ def request(db, job_id, wanted, video=None):
 
 
 def requested(database, job_id):
-    try:
-        with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=5)) as db:
-            return _load(db, job_id).get('wanted')
-    except (sqlite3.Error, OSError, TypeError):
-        return None
+    with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=5)) as db:
+        return _load(db, job_id, strict=True).get('wanted')
 
 
 def record(database, job_id, choice, video):

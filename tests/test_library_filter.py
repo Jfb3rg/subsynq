@@ -329,8 +329,10 @@ class FilterRedirectTests(unittest.TestCase):
                                                     "media_path": [MISSING["path"]]})
         self.assertEqual(status, 303)
         self.assertTrue(location.startswith("/library?kind=movie&job=bulk&show=missing&bulk_action=start"), location)
-        status, location = self.post("/jobs/delete", {"media_path": HAS_AI["path"], "return_show": "missing"})
-        self.assertEqual((status, location), (303, "/library?kind=movie&job=deleted&show=missing"))
+        for removed, event in ((7, "deleted"), (None, "gone")):
+            with mock.patch.object(server, "delete_subtitle_now", return_value=removed):
+                status, location = self.post("/jobs/delete", {"media_path": HAS_AI["path"], "return_show": "missing"})
+            self.assertEqual((status, location), (303, f"/library?kind=movie&job={event}&show=missing"))
 
     def test_an_unknown_filter_value_is_ignored(self):
         _, location = self.post("/jobs/start", {"media_path": MISSING["path"], "return_show": "<script>"})

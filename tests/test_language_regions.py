@@ -139,7 +139,7 @@ class ThirdCheckTests(TestCase):
 
     def test_three_models_naming_the_same_language_confirm_a_unit_below_the_whisper_bar(self):
         unit=self.unresolved();self.assertEqual(unit['status'],'unresolved')
-        result=routing.decide_third(unit,{'language':'en','probability':.46})
+        result=routing.decide_third(unit,{'language':'en','probability':.5})
         self.assertEqual((result['status'],result['language'],result['basis']),('candidate','en','three_independent_language_agreement'))
         self.assertEqual(result['third']['language'],'en');self.assertFalse(result['confirmed_source_words'])
 
@@ -193,9 +193,10 @@ class ThirdCheckTests(TestCase):
         faint={'native_observations':[{'start':45.7,'end':46.9,'language':'fr','language_probability':.5}]}
         self.assertEqual(routing.decide_third(self.unresolved(**faint),{'language':'br','probability':.06})['status'],'candidate')
 
-    def test_a_third_answer_naming_the_same_language_is_still_a_confirmation_not_an_abstention(self):
+    def test_a_weak_third_answer_naming_the_same_language_abstains_like_any_other_weak_answer(self):
+
         result=routing.decide_third(self.unresolved(),{'language':'en','probability':.2})
-        self.assertEqual(result['basis'],'three_independent_language_agreement')
+        self.assertEqual((result['status'],result['basis']),('candidate','two_agree_third_abstains'))
 
     def test_every_model_must_name_the_language_so_silent_or_disagreeing_qwen_or_whisper_blocks_it(self):
         self.assertEqual(routing.decide_third(self.unresolved(qwen=None),{'language':'en'})['status'],'unresolved')
@@ -206,7 +207,8 @@ class ThirdCheckTests(TestCase):
         contradicting={'native_observations':[{'start':45.7,'end':46.9,'language':'fr','language_probability':.9}]}
         self.assertEqual(routing.decide_third(self.unresolved(**contradicting),{'language':'en'})['status'],'unresolved')
         faint={'native_observations':[{'start':45.7,'end':46.9,'language':'fr','language_probability':.5}]}
-        self.assertEqual(routing.decide_third(self.unresolved(**faint),{'language':'en'})['status'],'candidate')
+        self.assertEqual(routing.decide_third(self.unresolved(**faint),{'language':'en','probability':.5})['status'],'candidate')
+        self.assertEqual(routing.decide_third(self.unresolved(**faint),{'language':'en'})['status'],'unresolved')
 
     def test_units_that_are_already_decided_are_never_touched(self):
         decided=self.unresolved(probability=.95);self.assertEqual(decided['status'],'candidate')
@@ -307,7 +309,7 @@ class ThirdCheckRoutingTests(TestCase):
 
     def test_three_models_naming_one_language_let_a_job_past_a_weak_clip(self):
         with tempfile.TemporaryDirectory() as folder:
-            regions,job,counts=self.run_route(folder=folder)
+            regions,job,counts=self.run_route(folder=folder,third_probability=.5)
             self.assertEqual([r['language'] for r in regions],['en'])
             unit=job['language_routing']['units'][0]
             self.assertEqual((unit['status'],unit['basis']),('candidate','three_independent_language_agreement'))

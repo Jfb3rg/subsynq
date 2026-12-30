@@ -7,11 +7,56 @@ from full_track_whisper import capture_segment_languages
 from language_evidence import NO_SPEECH_LIMIT, usable
 from language_map import number
 from language_registry import canonical, raw_evidence, same_language
-from subtitle_layout import is_wide
+from subtitle_layout import has_content, is_wide
 
 CONTEXT_SECONDS = 8.
 FAILED_LOGPROB = -1.0       # faster-whisper's own limit for a failed decoding
 FOREIGN_MINIMUM = .8        # a language the file has no decided clip in is accepted only when the segment was decoded in it with at least this certainty
+
+
+ONE_LETTER_WORDS = {
+    'en': 'aio', 'sv': 'iåö', 'no': 'iå', 'nn': 'iå', 'nb': 'iå', 'da': 'iåø', 'is': 'áíó', 'fr': 'ayàô', 'es': 'aeouy', 'pt': 'aeoàéó',
+    'gl': 'aeou', 'ca': 'aeiou', 'it': 'aeioè', 'ro': 'ao', 'nl': 'u', 'hu': 'aeősó', 'tr': 'o', 'pl': 'aiouwz', 'cs': 'aikosuvz', 'sk': 'aikosuvz',
+    'sl': 'aosvzk', 'hr': 'aiouks', 'bs': 'aiouks', 'sr': 'aiouksаиоукс', 'ru': 'аивкосуя', 'uk': 'аівзйоуєя', 'be': 'аіузёя', 'bg': 'авеиосуя',
+    'mk': 'аеиово', 'el': 'οηήωώ', 'hi': 'नवएओ'}
+WORD_MINIMUM = .5
+
+
+def written_word(char, language):
+    import unicodedata
+    if unicodedata.category(char) == 'Nd':
+        return True
+    name = unicodedata.name(char, '')
+    if name.startswith('CJK UNIFIED IDEOGRAPH'):
+        return language in ('zh', 'yue', 'ja')
+    if name.startswith(('HIRAGANA LETTER', 'KATAKANA LETTER')):
+        return language == 'ja' and ' SMALL ' not in name
+    if name.startswith('HANGUL SYLLABLE'):
+        return language == 'ko'
+    return char.casefold() in ONE_LETTER_WORDS.get(language, '')
+
+
+def single_character(job, region, items, proof):
+    import unicodedata
+    letters = [(item, seen, char) for item, seen in zip(items, proof) for char in unicodedata.normalize('NFC', item['text'])
+               if unicodedata.category(char)[0] in 'LN']
+    if len(letters) != 1:
+        return None
+    item, seen, char = letters[0]
+    a, b = region['start'] + item['start'], region['start'] + item['end']
+    routing = job.get('language_routing') or {}
+    known = [routing[key] for key in ('strict_speech', 'speech') if isinstance(routing.get(key), list)]
+    probability = number(seen['probability'])
+    reason = ('not_a_word_in_the_script' if not written_word(char, item['language'])
+              else 'word_fragment' if seen['fragment']
+              else 'no_measured_length' if not b > a
+              else 'estimate_missing' if number(seen['no_speech']) is None or number(seen['logprob']) is None
+              else 'uncertain_word' if probability is None or probability < WORD_MINIMUM
+              else 'speech_support_unknown' if not known
+              else 'no_speech_support' if not any(max(a, s['start']) < min(b, s['end']) for spans in known for s in spans)
+              else None)
+    return {'decision': 'rejected' if reason else 'kept', **({'reason': reason} if reason else {}), 'text': item['text'], 'start': a, 'end': b,
+            'language': item['language'], 'probability': probability}
 
 
 def cut_window(worker, job, media, region, target, pcm_source):
@@ -46,9 +91,13 @@ def read(worker, job, media, models, device, region, clip, pcm_source=None):
     window = Path(clip).with_name(Path(clip).stem + '-context.wav')
     first = cut_window(worker, job, media, region, window, pcm_source)
     local = device in ('cpu', worker.native_whisper.DEVICE_ID)
+    import reader_groups
+    grouped = reader_groups.reuse(worker, job, models, device, region) if local else False
     active = (models.create_whisper(reader['name'], device='cpu' if device == 'cpu' else 'cuda', compute_type='int8' if device == 'cpu' else 'float16',
-                                    cpu_threads=6, download_root='/models', local_files_only=True)
+                                    cpu_threads=6, download_root='/models', local_files_only=True, **({'reuse': True} if grouped else {}))
               if local else models.create_whisper(reader['name']))
+    if local:
+        reader_groups.loaded(models)
     worker.require_active_model(model_id='silero-vad')
     def decode(language):
         options = {'language': None, 'multilingual': True} if language is None else {'language': language}
@@ -57,12 +106,14 @@ def read(worker, job, media, models, device, region, clip, pcm_source=None):
             return list(segments)
 
     known = region.get('missing_specialist') or region.get('missing_pack')
-    rejected = []                         # every dropped segment: raw language, time, text and reason, before any filter
-    raw_words, conflicts = [], []         # E3/A08: the decoder's word times before any pruning, and time conflicts
+    rejected = []
+    proof = []
+    raw_words, conflicts = [], []
 
     def keep(segments, forced=None):
         items, refused = [], 0
         raw_words[:] = []
+        proof[:] = []
         conflicts[:] = []
         for segment in segments:
             told = getattr(segment, 'language', None)
@@ -99,15 +150,22 @@ def read(worker, job, media, models, device, region, clip, pcm_source=None):
                 reject('unconfirmed_foreign_language')
                 continue            # Whisper's guess of a language nothing else in the file is in (Russian, Turkish on noise) is a made-up reading
             joined = False
+            outside = None
             for word in getattr(segment, 'words', None) or []:
                 raw = str(word.word)
                 continues = bool(items) and joined and not raw.startswith(' ')      # "C" + "'est": Whisper's tokens of one written word have no space between them
                 joined = True
                 a, b = first + word_seconds(word.start), first + word_seconds(word.end)
+
+                cut = lambda text, gap: has_content(text) and not raw.startswith(' ') and (not is_wide(text[:1]) or gap <= 0)
                 if not start <= (a + b) / 2 < end:
                     if continues:
                         joined = False
+                        if cut(raw.strip(), a - (start + items[-1]['end'])):
+                            proof[-1]['fragment'] = True
+                    outside = b
                     continue
+                broken, outside = outside is not None and cut(raw.strip(), a - outside), None
                 a, b = max(0., a - start), min(duration, b - start)
                 text = raw.strip()
                 # Preserve a measured instant. timed_rows validates the duration of the entire row.
@@ -117,6 +175,7 @@ def read(worker, job, media, models, device, region, clip, pcm_source=None):
                 continues = continues and not attached
                 join = {'attached': True} if attached else {}
                 raw_words.append({'text': text, 'start': a, 'end': b, 'language': language})
+                known_items = len(items)
                 if continues and a >= items[-1]['end'] - .00001:
                     items[-1]['text'] += text
                     items[-1]['end'] = b
@@ -137,6 +196,9 @@ def read(worker, job, media, models, device, region, clip, pcm_source=None):
                     else:
                         items.append({'text': text, 'start': bound, 'end': max(bound, b), 'language': language,
                                       'time_conflict': {'raw_start': a, 'raw_end': b}, **join})
+                if len(items) > known_items:
+                    proof.append({'probability': getattr(word, 'probability', None), 'no_speech': estimate, 'logprob': logprob,
+                                  'fragment': broken})
         return items, refused
 
     # A missing specialist leaves a confirmed language. Tell the fallback that
@@ -154,7 +216,10 @@ def read(worker, job, media, models, device, region, clip, pcm_source=None):
                 **({'decoding_language': decoding} if decoding else {}),
                 **({'rejected_segments': rejected} if rejected else {}),
                 **({'timing_conflicts': [dict(item) for item in conflicts], 'retime_required': True} if conflicts else {})}
-    if not usable(text, 2):
+    single = None if usable(text, 2) else single_character(job, region, items, proof)
+    if single:
+        evidence['single_character'] = single
+    if not usable(text, 2) and not (single and single['decision'] == 'kept' and usable(text, 1)):
         return {'text': '', 'items': [], 'generalist_language_items': True, **evidence}
     return {'text': text, 'items': items, 'generalist_language_items': True, **evidence}
 

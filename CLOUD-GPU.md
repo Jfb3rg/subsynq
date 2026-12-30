@@ -70,10 +70,11 @@ Valt moln-GPU-läge gäller även KB-Whisper för svenska, NB-Whisper för norsk
 - Se [README](README.md#modeller-och-körsätt) för produktionsmodeller.
   Större molnmodeller kan väljas separat; automatvalet beror på GPU-minnet.
   Modellernas egna licenser gäller även på hyrda servrar.
-- Lämna `SUBSYNQ_CLOUD_IMAGE` tom. I 0.8.589 spärras starten av en ny
+- Lämna `SUBSYNQ_CLOUD_IMAGE` tom. I 0.8.590 spärras starten av en ny
   molnsession om en egen avbild har valts. Ta bort valet och återskapa
   worker-containern när alla jobb och hyror har avslutats. Kontrollera sedan
   kostnadsplanen på nytt.
+- Avsluta pågående hyror innan du byter version. Molntjänstens paket måste stämma med workern. Överföringens totala tidsgräns beror på filstorleken och är högst två timmar. Kontrollera att hyran verkligen har avslutats även om ett jobb avbrutits.
 - Kontrollera hårdvaruval, API-nyckel, saldo, tillgängliga erbjudanden,
   nätverk och det konkreta felmeddelandet innan ett nytt försök.
 - Vid minnesbrist: kontrollera vilka modeller och steg som faktiskt var

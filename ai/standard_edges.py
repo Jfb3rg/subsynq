@@ -672,10 +672,16 @@ def classify_gap(entry, rows, blocked=(), total=None):
 GAP_WITHHELD = ('unresolved', 'unconfirmed_gap', 'generalist')
 
 
-def reserve_window(job, total_seconds):
+def reserve_window(job, total_seconds, *, at=None):
     used, limit = job.get('_edge_windows_used', 0), budget(total_seconds)
     if used >= limit:
         return False
+    if at is not None and limit > 2:
+        parts = job.setdefault('_edge_windows_parts', [0, 0, 0])
+        part = min(2, max(0, int(3 * at / total_seconds)))
+        if parts[part] >= math.ceil(limit / 3):
+            return False
+        parts[part] += 1
     job['_edge_windows_used'] = used + 1
     return True
 

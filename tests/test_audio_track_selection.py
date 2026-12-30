@@ -1,5 +1,6 @@
 from pipeline_profiles import classic_pipeline
 import subprocess
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -72,6 +73,13 @@ class ReadTrackLanguageTests(unittest.TestCase):
 
 
 class SelectAudioTrackTests(unittest.TestCase):
+    def setUp(self):
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = folder / 'empty.db'
+        database.touch()
+        self.enterContext(patch.object(worker, 'DATABASE', database))
+
     def select(self, tracks, job, readings=None):
         listened = []
 

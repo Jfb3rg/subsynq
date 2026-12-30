@@ -7,13 +7,16 @@ QWEN_LANGUAGES = frozenset(QWEN_TO_WHISPER.values())
 UNVERIFIED_DIALOGUE = 'no_verified_dialogue_language'
 
 
+AUDIO_GRID = 16000
 CONFLICT_MINIMUM_SECONDS = .18     # the same audio limit the switch routing uses (language_switch_report.MIN_LOCAL_SPEECH_SECONDS)
 
 
 def language_conflict(unit, language, start=None, end=None):
+    from speech_intervals import speaker, union
     language = _ALIASES.get(language, language)
     start = unit.get('start') if start is None else start
     end = unit.get('end') if end is None else end
+    stretches = {}
     for o in unit.get('native_observations') or []:
         other = _ALIASES.get(o.get('language'), o.get('language'))
         if (not other or other == language or same_language(other, language)
@@ -22,9 +25,14 @@ def language_conflict(unit, language, start=None, end=None):
         a, b = number(o.get('start')), number(o.get('end'))
         if None in (start, end, a, b):
             return True
-        if min(end, b) - max(start, a) >= min(CONFLICT_MINIMUM_SECONDS, end - start) - 1e-6:
+        first, last = max(round(start*AUDIO_GRID), round(a*AUDIO_GRID)), min(round(end*AUDIO_GRID), round(b*AUDIO_GRID))
+        if last >= first and round(end*AUDIO_GRID) <= round(start*AUDIO_GRID):
             return True
-    return False
+        stretches.setdefault((macro(other) or other, speaker(o)), []).append((first, last))
+    if not stretches:
+        return False
+    needed = min(round(CONFLICT_MINIMUM_SECONDS*AUDIO_GRID), round(end*AUDIO_GRID)-round(start*AUDIO_GRID))
+    return any(b - a >= needed for spans in stretches.values() for a, b in union(spans))
 
 
 def needs_dialogue_evidence(unit):
@@ -50,7 +58,20 @@ def observation(start, end, language, probability, total):
             'language_probability':probability if probability is not None and 0 <= probability <= 1 else None}
 
 
-def units(inventory, speech, strict_speech, maximum_seconds=12):
+def on_grid(spans, total, name, stats=None):
+    from speech_intervals import quantized
+    result = []
+    for span in spans:
+        found = quantized(number(span.get('start')), number(span.get('end')), total)
+        if found:
+            result.append({**span, 'start': found[0], 'end': found[1]})
+        elif stats is not None:
+            counts = stats.setdefault('empty_after_rounding', {})
+            counts[name] = counts.get(name, 0) + 1
+    return result
+
+
+def units(inventory, speech, strict_speech, maximum_seconds=12, *, stats=None):
     from language_inventory import METHOD as INVENTORY
     total = number(inventory.get('duration_seconds'))
     if (inventory.get('method') != INVENTORY or inventory.get('status') != 'complete'
@@ -61,28 +82,27 @@ def units(inventory, speech, strict_speech, maximum_seconds=12):
         raise ValueError('Språkfördelning kräver hela Whispers ljudavläsning till EOF.')
     native = [observation(r.get('start'),r.get('end'),r.get('raw_language') or r.get('language'),r.get('language_probability'),total)
               for r in inventory.get('language_observations',[])]
+    native, speech, strict_speech = (on_grid(items, total, name, stats) for name, items in (
+        ('native', native), ('speech', speech), ('strict_speech', strict_speech)))
+    grid = lambda seconds: round(seconds*AUDIO_GRID)/AUDIO_GRID
     spans=[]
-    for item in [*native,*speech,*strict_speech]:
-        a,b=number(item.get('start')),number(item.get('end'))
-        if a is None or b is None or not 0 <= a < b <= total+.00001:
-            raise ValueError('Talkontrollen gav ogiltiga ljudintervall.')
     # A faint native observation must still be checked when VAD misses it.
     for a,b in sorted((r['start'],r['end']) for r in [*native,*speech,*strict_speech]):
-        if spans and a <= spans[-1][1]+.35:
+        if spans and round(a*AUDIO_GRID) <= round(spans[-1][1]*AUDIO_GRID)+round(.35*AUDIO_GRID):
             spans[-1][1]=max(spans[-1][1],b)
         else:spans.append([a,b])
     ordered=sorted((r for r in native if r['language']),key=lambda r:(r['start'],r['end']))
-    changes=[(a['end']+b['start'])/2 for a,b in zip(ordered,ordered[1:])
+    changes=[grid((a['end']+b['start'])/2) for a,b in zip(ordered,ordered[1:])
              if not same_language(a['language'],b['language']) and a['end']<=b['start']]
     result=[]
     for start,end in spans:
         cuts=sorted({start,end,*(c for c in changes if start<c<end)})
         for left,right in zip(cuts,cuts[1:]):
             while left<right:
-                stop=min(right,left+maximum_seconds)
+                stop=min(right,grid(left+maximum_seconds))
                 overlap=lambda r:r['start']<stop and r['end']>left
                 result.append({'start':left,'end':stop,
-                               'context_start':max(0.,left-.5),'context_end':min(total,stop+.5),
+                               'context_start':max(0.,grid(left-.5)),'context_end':min(total,grid(stop+.5)),
                                'vad_speech':any(overlap(r) for r in speech),
                                'strict_vad_speech':any(overlap(r) for r in strict_speech),
                                'native_observations':[r for r in native if overlap(r)]})
@@ -105,15 +125,46 @@ def whole_track_decision(unit):
 
 
 def uncovered_intervals(decisions, total, minimum=.5):
-    end = 0.
+    end = 0
     gaps = []
-    for item in sorted(decisions, key=lambda item: item['start']):
-        if item['start'] - end >= minimum - 1e-8:
-            gaps.append((end, item['start']))
-        end = max(end, item['end'])
-    if total - end >= minimum - 1e-8:
-        gaps.append((end, total))
+    needed = max(1, round(minimum*AUDIO_GRID))
+    for item in [*sorted(decisions, key=lambda item: item['start']), {'start': total, 'end': total}]:
+        start = round(item['start']*AUDIO_GRID)
+        if start - end >= needed:
+            gaps.append((end/AUDIO_GRID, start/AUDIO_GRID))
+        end = max(end, round(item['end']*AUDIO_GRID))
     return gaps
+
+
+INSIDE_MINIMUM_SECONDS = .25
+INSIDE_CONTEXT_SECONDS = .3
+INSIDE_MAXIMUM_CHECKS = 60
+
+
+def inside_units(units, regions, strict, total, *, stats=None):
+    from speech_intervals import distribute, subtract, union
+    grid = lambda seconds: round(seconds*AUDIO_GRID)
+    spans = lambda items: union((grid(i['start']), grid(i['end'])) for i in items)
+    known, speech = spans(units), spans(strict)
+    pieces = []
+    for region in regions:
+        if region.get('alternative_only') or region.get('generalist') and not (region.get('missing_pack') or region.get('missing_specialist')):
+            continue
+        first, last = (grid(region['owner_'+k] if 'owner_'+k in region else region[k]) for k in ('start', 'end'))
+        heard = [(max(a, first), min(b, last)) for a, b in speech if min(b, last) > max(a, first)]
+        for start, stop in subtract(heard, known):
+            count = -(-(stop-start) // round(RETRY_WINDOW_SECONDS*AUDIO_GRID))
+            cuts = [start + (stop-start)*k//count for k in range(count+1)]
+            low = max([first, *(b for a, b in known if b <= start)])
+            high = min([last, *(a for a, b in known if a >= stop)])
+            for a, b in zip(cuts, cuts[1:]):
+                if b - a < round(INSIDE_MINIMUM_SECONDS*AUDIO_GRID):
+                    continue
+                pad = round(INSIDE_CONTEXT_SECONDS*AUDIO_GRID)
+                pieces.append({'start': a/AUDIO_GRID, 'end': b/AUDIO_GRID, 'forced_language': region['language'],
+                               'context_start': max(low, a-pad)/AUDIO_GRID, 'context_end': min(high, b+pad)/AUDIO_GRID,
+                               'vad_speech': True, 'strict_vad_speech': True, 'native_observations': []})
+    return distribute(pieces, INSIDE_MAXIMUM_CHECKS, stats if stats is not None else {}, risk=lambda i: i['end']-i['start'], total=total)
 
 
 def gap_units(gaps, spans):
@@ -139,8 +190,8 @@ def gap_units(gaps, spans):
             first = max(left, a-.65, (merged[i-1][1]+a)/2 if i else left)
             last = min(right, b+.65, (b+merged[i+1][0])/2 if i+1 < len(merged) else right)
             result.append({'start': round(first*16000)/16000, 'end': round(last*16000)/16000,
-                           'context_start': max(left, a-1.5),
-                           'context_end': min(right, b+1.5), 'vad_speech': False,
+                           'context_start': round(max(left, a-1.5)*16000)/16000,
+                           'context_end': round(min(right, b+1.5)*16000)/16000, 'vad_speech': False,
                            'strict_vad_speech': False, 'gap_speech_candidate': True})
     return result
 
@@ -198,6 +249,35 @@ WEAK_NO_SPEECH_BASIS = 'empty_qwen_weak_whisper_negative_strict_vad'
 THIRD_ABSTAINS_BELOW = .5      # a third answer under this certainty is no evidence either way
 
 
+def answer_support(answer, language):
+    probability = number((answer or {}).get('probability'))
+    if probability is None or not 0 <= probability <= 1:
+        return 'missing'
+    if probability < THIRD_ABSTAINS_BELOW:
+        return 'weak'
+    if not answer.get('language'):
+        return 'missing'
+    return 'confident' if same_language(answer['language'], language) else 'other_language'
+
+
+def local_support(unit, language):
+    own = unit.get('previous_evidence') or unit
+    whisper = answer_support(own.get('whisper'), language)
+    heard = (own.get('qwen') or {}).get('language')
+    if whisper == 'other_language':
+        return 'disputed'
+    if whisper == 'confident' or heard and same_language(heard, language):
+        return 'supported'
+    return 'disputed' if heard else 'missing'
+
+
+def settle_context(earlier, new):
+    result = {**new, 'previous_evidence': earlier}
+    if new['status'] == 'candidate' and local_support(result, new['language']) == 'disputed':
+        result.update(status='unresolved', language=None, basis='local_language_disputed', context_language=new['language'])
+    return result
+
+
 def decide_third(unit, third):
     from language_readers import reader_for
 
@@ -208,13 +288,16 @@ def decide_third(unit, third):
     agreed = (unit.get('qwen') or {}).get('language')
     if not agreed or agreed not in LANGUAGE_CODES or agreed != (unit.get('whisper') or {}).get('language'):
         return result
-    if language_conflict(unit, agreed) or needs_dialogue_evidence(result):
+    support = result['language_support'] = {'whisper': answer_support(unit.get('whisper'), agreed), 'third': answer_support(third, agreed),
+                                            'local': local_support(unit, agreed)}
+    if any(o.get('language') and same_language(o['language'], agreed) for o in unit.get('native_observations') or []):
+        support['shared_family'] = ['whole_track', 'whisper']
+    if (language_conflict(unit, agreed) or needs_dialogue_evidence(result)
+            or support['whisper'] != 'confident' or support['local'] != 'supported'):
         return result
-    certainty = number((third or {}).get('probability'))
-    has_reader = reader_for(agreed) is not None
-    if language == agreed and (has_reader or (certainty is not None and THIRD_ABSTAINS_BELOW <= certainty <= 1)):
+    if language == agreed and support['third'] == 'confident':
         result.update(status='candidate', language=agreed, basis='three_independent_language_agreement')
-    elif has_reader and certainty is not None and 0 <= certainty < THIRD_ABSTAINS_BELOW:
+    elif reader_for(agreed) is not None and support['third'] == 'weak':
         result.update(status='candidate', language=agreed, basis='two_agree_third_abstains')
     # Without a specialist, weak evidence goes to the existing word checks.
     # A missing reader can still be reported when the evidence confirms that language.
@@ -269,7 +352,7 @@ ENGLISH_RETRY_WINDOW_SECONDS = RETRY_WINDOW_SECONDS     # old name, kept for rea
 
 def unread_speech_regions(units, rows, total, fallback_by_language=None, *, stats=None, index_cache=None):
     from language_readers import GENERALIST, reader_for
-    from speech_intervals import Index, compatible, distribute, speaker_origin, union, word_spans
+    from speech_intervals import Index, compatible, distribute, skip_selected, speaker_origin, union, word_spans
     index = (index_cache.index(rows, 'rows') if index_cache is not None else None) or Index(rows)
     ordered = sorted(units, key=lambda item: item['start'])
     allowed = sorted({unit['language'] for unit in ordered if unit.get('status') == 'candidate' and unit.get('language')})
@@ -304,9 +387,11 @@ def unread_speech_regions(units, rows, total, fallback_by_language=None, *, stat
         return round(min(max(0., seconds), total) * 16000) / 16000
 
     result = []
-    for item in distribute(bare, UNREAD_MAXIMUM_REGIONS, stats if stats is not None else {}, risk=lambda i: i['risk']):
+    stats = {} if stats is None else stats
+    for item in distribute(bare, UNREAD_MAXIMUM_REGIONS, stats, risk=lambda i: i['risk'], total=total):
         a, b = map(sample_time, (item['start'], item['end']))
         if b <= a:
+            skip_selected(stats, item, 'empty_after_rounding')
             continue
         language = item['language']
         region = {'start': a, 'end': b, 'language': language, 'owner_start': a, 'owner_end': b,
@@ -579,11 +664,9 @@ def regions(decisions, total, pack_ready=None, *, allow_empty=False):
     return result
 
 
-
 # Pure helpers (no model, no audio). The worker side is ai/gap_ledger.py. Nothing here changes which regions
 # are read, in which order, or which rows are kept.
 AUDIO_CLASSES = ('identical', 'same_audio_other_task', 'partial_overlap', 'extended', 'new')
-AUDIO_GRID = 16000
 
 
 def audio_span(item):

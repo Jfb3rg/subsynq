@@ -294,9 +294,11 @@ class ManOfWarTranslationTests(unittest.TestCase):
     def test_buds_is_the_seal_training(self):
         rows = [{'id': 10, 'source': "Me and her dad, we've been in the teams together since Bud's.",
                  'sv': "Jag och hennes pappa har varit i samma team sedan Bud's tid."}]
-        self.assertEqual(len(swedish_context_flags(rows)), 1)
+        self.assertEqual(swedish_context_flags(rows), [], '590 P22: "teams" alone is also sport, work and school')
+        seals = {'id': 9, 'source': 'I was a Navy SEAL for ten years.', 'sv': 'Jag var Navy SEAL i tio år.'}
+        self.assertEqual([f['id'] for f in swedish_context_flags([seals, *rows])], [10])
         rows[0]['sv'] = 'Jag och hennes pappa har varit i samma team sedan BUD/S.'
-        self.assertEqual(swedish_context_flags(rows), [])
+        self.assertEqual(swedish_context_flags([seals, *rows]), [])
         self.assertEqual(swedish_context_flags([{'id': 1, 'source': "Bud's coming over tonight.", 'sv': 'Bud kommer hit i kväll.'}]), [])
 
     def test_a_passive_verb_with_an_object_is_flagged(self):
@@ -336,7 +338,6 @@ class NorwegianFalseFriendTests(unittest.TestCase):
         self.assertEqual(swedish_context_flags([{'id': 1, 'source': 'Jeg må gjøre det her alene.', 'sv': 'Jag måste göra det här ensam.'}]), [])
 
 
-
 class TitleAndMilitaryWordTests(unittest.TestCase):
     """NORTHFIELD (regression case): both errors passed the review."""
 
@@ -366,7 +367,6 @@ class TitleAndMilitaryWordTests(unittest.TestCase):
         from translation_qa import SWEDISH_MEANING_RULE
         self.assertIn('premiärminister', SWEDISH_MEANING_RULE)
         self.assertIn('stridsvagn', SWEDISH_MEANING_RULE)
-
 
 
 class EfterAndAlliesTests(unittest.TestCase):

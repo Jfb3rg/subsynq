@@ -53,6 +53,11 @@ def lookup(db, keys, root, kind='media'):
 def review(config, item, job):
     """Summarise the saved export, without reading large ASR traces or guessing from messages."""
     if job['status'] in ('quality_failed', 'failed'):
+        if item.get('ai_sv_exists') and item.get('ai_sv_path'):
+            from target_outcome import lookup
+            prior = lookup(config, job['id'], published_path=item['ai_sv_path']).get('sv')
+            if prior and prior['phase'] == 'verified':
+                return prior['grade']
         return 'rejected' if job['status'] == 'quality_failed' else 'failed'
     if job['status'] != 'completed':
         return ''
@@ -60,11 +65,17 @@ def review(config, item, job):
             or any(job['media_'+field] is None or job['media_'+field] != item.get(field)
                    for field in ('size_bytes', 'mtime_ns'))):
         return 'unrated'
+    from target_outcome import lookup
+    current = lookup(config, job['id']).get('sv')
+    if current:
+        return current['grade']
     try:
         path = doubtful_report.report_path(config, job['id'])
         report = json.loads(job_performance.bounded(path, limit=1024*1024))
         if (not isinstance(report, dict) or report.get('job_id') != job['id']
                 or report.get('media_name') != item['name'] or not isinstance(report.get('rows'), list)):
+            return 'unrated'
+        if report.get('target_outcomes') or report.get('review_counts'):
             return 'unrated'
         checks = report.get('quality_checks', [])
         clips = report.get('no_speech_clips', [])
@@ -87,7 +98,7 @@ def review(config, item, job):
                        ('confirmed', 'matched', 'verified', 'accepted', 'redivided', 'protected')
                        for c in checks)):
             return 'uncertain'
-        return 'approved'
+        return 'unrated'
     except (OSError, ValueError, TypeError, RecursionError):
         return 'unrated'
 

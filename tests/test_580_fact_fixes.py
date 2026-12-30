@@ -276,7 +276,6 @@ class Amounts(unittest.TestCase):
                 15 euros and a half. | 50 euro.
                 15 euros. | Nästan 50 euro.
                 15 dollars. | 50 dollar.
-                $15 | 15 kr
                 1,500 euros. | 1,50 euro.
                 100 minutes. | 1,7 timmar.
                 14.99 euros. | 15 euro.

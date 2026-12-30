@@ -107,7 +107,65 @@ def owner_tokens(text):
     return Counter(i for w in words(text) for i, forms in enumerate(_OWNERS) if w in forms)
 
 
-def proposal_issue(source, original, candidate, flags=(), *, trusted=(), shortening=False, target_key='sv', source_language=None):
+SPECIAL_TERM = 'BUD/S'
+SPECIAL_PLACE = re.compile(r"\b(since|through|after|from|during)\s+bud['’]?s\b", re.I)
+_SEAL_CONTEXT = re.compile(r"\bBUD/S\b|\b(?i:navy\s+seals?)\b|\bSEAL\s+(?i:teams?|training|candidates?|course)\b|\bSEALs\b|\bHell\s+Week\b"
+                           r"|\b(?i:underwater\s+demolition)\b|\b(?i:frogm[ae]n)\b")
+_OTHER_BUD = re.compile(r"\bBud\b(?!['’/])|\bBud['’]s\s+(?i:here|coming|going|gone|not|a|an|the|my|our)\b"
+                        r"|\b(?i:flowers?|taste|rose|spring|trees?|plants?|ear|cotton)\b[^.!?]*\b(?i:buds)\b|\b(?i:buds)\b[^.!?]*\b(?i:flowers?|spring|trees?|plants?)\b")
+_AFTER_TERM = frozenset(('and but or so when while until then now that if because for in on at with together we i you he she they it '
+                         'is was has have had to there here').split())
+
+
+def special_term(source, context=()):
+    source = str(source)
+    place = SPECIAL_PLACE.search(source)
+    if not place:
+        return None
+    around = [source, *map(str, context)]
+    following = re.match(r"\s+([^\W\d_]+)", source[place.end():])
+    owned = bool(following and following[1].casefold() not in _AFTER_TERM)
+    if any(_OTHER_BUD.search(text) for text in around):
+        return 'other'
+    proved = any(_SEAL_CONTEXT.search(text) for text in around)
+    if owned:
+        return 'unknown' if proved else 'other'
+    return 'term' if proved else 'unknown'
+
+
+def explicit_relation(text):
+    text = _open_side(text)
+    if re.search(r'\bgreat\s+(?:aunt|uncle)', text, re.I):
+        return False
+    return bool(_descendant(text) or len(_LATERAL.findall(text.casefold()))==1 or re.search(
+        r"\b(?:mother|father|parent|grandmother|grandfather)['’]s\s+(?:sister|brother)\b|\b(?:mors|mammas|fars|pappas|förälders|"
+        r"mormors|morfars|farmors|farfars)\s+(?:syster|bror)\b", text, re.I))
+
+
+_PROPOSAL_CODES = {'amount': 'quantity_changed', 'participants': 'participant_changed', 'direction': 'scope_changed',
+                   'relation': 'relation_changed'}
+
+
+def risk_class(source, target, target_key='sv', source_language=None, neighbours=()):
+    from sentence_facts import source_check
+    return source_check(source, target, target_key, source_language, neighbours=neighbours)['risk']
+
+
+def _new_contradiction(source, original, candidate, target_key, source_language, context):
+    from sentence_facts import source_check
+    def proved(text):
+        return {f['fact']: f['reason'] for f in source_check(source, text, target_key, source_language, neighbours=context)['facts']
+                if f['status']=='contradiction'}
+    new = proved(candidate)
+    if new:
+        old = proved(original)
+        for fact, reason in new.items():
+            if fact not in old:
+                return _PROPOSAL_CODES.get(fact, reason)
+    return None
+
+
+def proposal_issue(source, original, candidate, flags=(), *, trusted=(), shortening=False, target_key='sv', source_language=None, context=()):
     if candidate == original:
         return None
     old, new = words(original), words(candidate)
@@ -162,20 +220,21 @@ def proposal_issue(source, original, candidate, flags=(), *, trusted=(), shorten
 
     from sentence_facts import semantic_risk
     return (fact_change(source, original, candidate, target_key=target_key, source_language=source_language)
-            or semantic_risk(source, original, candidate, target_key=target_key, source_language=source_language))
+            or semantic_risk(source, original, candidate, target_key=target_key, source_language=source_language, context=context)
+            or _new_contradiction(source, original, candidate, target_key, source_language, context))
 
 
 # Measured by the row's own words: the source says something else than the candidate.
 _MEASURED = frozenset(('relation_changed', 'owner_changed', 'negation_added', 'condition_lost', 'value_judgement_added'))
 
 
-def proposal_evidence(source, original, candidate, flags=(), *, trusted=(), shortening=False, target_key='sv', source_language=None):
+def proposal_evidence(source, original, candidate, flags=(), *, trusted=(), shortening=False, target_key='sv', source_language=None, context=()):
     if candidate == original:
         return dict(issue=None, status='unchanged', facts=[])
     from sentence_facts import amounts, fact_outcomes
     issue = proposal_issue(source, original, candidate, flags, trusted=trusted, shortening=shortening,
-                           target_key=target_key, source_language=source_language)
-    facts = fact_outcomes(source, original, candidate, target_key=target_key, source_language=source_language)
+                           target_key=target_key, source_language=source_language, context=context)
+    facts = fact_outcomes(source, original, candidate, target_key=target_key, source_language=source_language, context=context)
     old, new, said = amounts(original, target_key), amounts(candidate, target_key), amounts(source, source_language)
     if old != new:
         outcome, reason = (('restored', 'stated_by_source') if new and new == said else
@@ -192,7 +251,6 @@ def proposal_evidence(source, original, candidate, flags=(), *, trusted=(), shor
             outcomes.add(outcome)
     status = next((s for s in ('contradicted', 'undetermined', 'restored') if s in outcomes), 'no_known_change')
     return dict(issue=issue, status=status, facts=facts)
-
 
 
 # Deterministic evidence only. A recognised contradiction is a defect; an unrecognised word is never one. Address,
@@ -416,6 +474,22 @@ def _unrelated_parent(target):
     return re.search(r'\b(?:min|din|sin|hans|hennes|deras|vår)\s+((?:brud|brudgum|make|maka)s?(?:dotter|son|barn))\b',target,re.I)
 
 
+_FACT_TEXT = {'amount': ('number', 'Beloppet, enheten eller valutan skiljer sig från källan.'),
+              'negation': ('negation', 'Källan och översättningen säger motsatsen: en nekning har fallit bort eller lagts till.'),
+              'participants': ('actor', 'Personerna är utbytta eller har bytt roll jämfört med källan.'),
+              'direction': ('reference', 'Riktningen är den motsatta mot källans.')}
+
+
+def _source_flags(row, source, target, target_key, neighbours):
+    from sentence_facts import source_check
+    if not row.get('source_language'):
+        return []
+    return [{'id': row['id'], 'category': 'meaning', 'source_quote': source, 'target_quote': target, 'reason': _FACT_TEXT[f['fact']][1],
+             'fact': {'role': _FACT_TEXT[f['fact']][0], 'source': source, 'target': target}, 'check': FACT_CHECK_VERSION}
+            for f in source_check(source, target, target_key, row['source_language'], neighbours=neighbours)['facts']
+            if f['status']=='contradiction' and f['fact'] in _FACT_TEXT]
+
+
 def fact_flags(rows, target_key='sv'):
     flags = []
     for index, row in enumerate(rows):
@@ -434,6 +508,7 @@ def fact_flags(rows, target_key='sv'):
                                         f'översättningen {_describe(fact["target"])}.',
                               'fact': {'role': fact['role'], 'source': source_quote, 'target': target_quote},
                               'check': FACT_CHECK_VERSION})
+            flags.extend(_source_flags(row, source, target, target_key, neighbours))
         if target_key == 'sv' and has_kinship(source):
             following = str(rows[index + 1].get(target_key) or '') if index + 1 < len(rows) else ''
             # A wedding role as the parent changes the relationship. Require
@@ -566,12 +641,22 @@ def final_fact_check(rows, target_key='sv'):
     flags = fact_flags(rows, target_key)
     counts = Counter('malformed_kinship' if f['category'] == 'grammar' else f'contradiction_{f["fact"]["role"]}' for f in flags)
     unsupported = 0
+    from sentence_facts import source_check
+    uncertain, languages = Counter(), Counter()
     for index, row in enumerate(rows):
         if row.get('source_unclear'):
             continue
         neighbours = [str(rows[j].get('source') or '') for j in (index - 1, index + 1) if 0 <= j < len(rows)]
         fact = relation_fact(str(row.get('source') or ''), str(row.get(target_key) or ''), neighbours)
         unsupported += bool(fact and fact['status'] == 'unsupported_precision')
+        source, target = str(row.get('source') or ''), str(row.get(target_key) or '')
+        if source.strip() and target.strip() and source != target:
+
+            check = source_check(source, target, target_key, row.get('source_language'), neighbours=neighbours)
+            uncertain.update(f['reason'] for f in check['facts'] if f['status']=='unknown')
+            languages.update(filter(None, (check.get('unsupported'),)))
     result = {'version': FACT_CHECK_VERSION, **grammar_support(target_key), 'checked_rows': len(rows),
-              'findings': len(flags), 'unsupported_precision': unsupported, **dict(sorted(counts.items()))}
+              'findings': len(flags), 'unsupported_precision': unsupported, **dict(sorted(counts.items())),
+              'uncertain': dict(sorted(uncertain.items())), 'language_unsupported': languages['language_unsupported'],
+              'language_missing': languages['language_missing'], 'supported': not languages}
     return result

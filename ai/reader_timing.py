@@ -3,7 +3,7 @@ import re
 import wave
 from forced_alignment import LANGUAGES
 from aligned_source import source_items
-from language_readers import timed_rows, unit_issue, TimingUnitError
+from language_readers import text_offsets, timed_rows, unit_issue, TimingUnitError, UTTERANCE_PAUSE_SECONDS
 from asr_windows import validate_episode_segments
 import cpu_performance as performance
 
@@ -11,7 +11,152 @@ QWEN_ALIGNER = 'Qwen/Qwen3-ForcedAligner-0.6B'
 TAMIL_ALIGNER = 'ctc-tamil-aligner'
 
 
+MAX_UNTIMED_WINDOWS = 4
+UNTIMED_PER_READING = 2
+
+
+def _valid(reading, region):
+    try:
+        validate_episode_segments(timed_rows(reading, region))
+    except ValueError:
+        return False
+    return True
+
+
 def align_result(worker, job, models, device, region, clip, reading):
+    try:
+        return _align_result(worker, job, models, device, region, clip, reading)
+    except ValueError as error:
+        partial = getattr(error, 'partial', None)
+        for base in (reading, partial):
+            tried = job.get('_untimed_windows', 0)
+            measured = base and _measure_untimed(worker, job, models, device, region, clip, base)
+            if measured and _valid(measured, region):
+                return measured
+            if job.get('_untimed_windows', 0) != tried:
+                break
+        raise
+
+
+def isolate_untimed(job, region, *readings):
+    for reading in readings:
+        if not reading:
+            continue
+        candidate, lost = {**reading, 'isolate_untimed': True}, []
+        try:
+            validate_episode_segments(timed_rows(candidate, region, lost=lost))
+        except ValueError:
+            continue
+        if lost:
+            job.setdefault('language_reader_plan', {}).setdefault('untimed_words', []).extend(
+                dict(word, language=region['language'], reader=region['reader']['id'], reason='no_measured_length') for word in lost)
+            return candidate
+    return None
+
+
+def _written_words(text, items):
+    from subtitle_layout import is_wide
+    spans = text_offsets(text, items)
+    if spans is None or is_wide(text):
+        return None
+    words = []
+    for i, (item, (a, b)) in enumerate(zip(items, spans)):
+        if words and words[-1][5] == a:
+            words[-1] = (words[-1][0], i, words[-1][2], item['end'], words[-1][4], b)
+        else:
+            words.append((i, i, item['start'], item['end'], a, b))
+    return words
+
+
+def _measure_untimed(worker, job, models, device, region, clip, reading):
+    import tempfile
+    from pathlib import Path
+    from optional_steps import FAILURES, failure_code
+    language, items = region['language'], reading.get('items') or []
+    if region.get('generalist') or reading.get('time_source') == _measurer(language):
+        return None
+    text = str(reading.get('text') or '')
+    if unit_issue(items, region['end'] - region['start'], time_unit=reading.get('time_unit') or 's'):
+        return None
+    words = _written_words(text, items)
+    if not words:
+        return None
+    routing = job.get('language_routing') or {}
+    speech = [(s['start'] - region['start'], s['end'] - region['start']) for key in ('strict_speech', 'speech') for s in routing.get(key) or ()]
+    heard = lambda a, b: any(max(a, x) < min(b, y) for x, y in speech)
+    runs, i = [], 0
+    while i < len(words):
+        j = i
+        while j < len(words) and words[j][3] <= words[j][2]:
+            j += 1
+        if j > i:
+            runs.append((i, j-1))
+        i = max(j, i+1)
+    plan, changed, done = job.setdefault('language_reader_plan', {}), {}, 0
+    for first, last in sorted(runs, key=lambda run: (run[0]-run[1], run[0])):
+        instant, stop = words[first][2], words[last][3]
+        before = words[first-1] if first else None
+        after = words[last+1] if last+1 < len(words) else None
+        low = max(before[3] if before else 0., instant - UTTERANCE_PAUSE_SECONDS)
+        high = min(after[2] if after else region['end'] - region['start'], stop + UTTERANCE_PAUSE_SECONDS)
+        left = before if before and before[3] > instant - UTTERANCE_PAUSE_SECONDS else None
+        right = after if after and after[2] < stop + UTTERANCE_PAUSE_SECONDS else None
+        if not left and not right or not high > low or not heard(low, high):
+            continue
+        if done >= UNTIMED_PER_READING or job.get('_untimed_windows', 0) >= MAX_UNTIMED_WINDOWS:
+            plan['untimed_budget_skips'] = plan.get('untimed_budget_skips', 0) + 1
+            continue
+        a, b = left[2] if left else low, right[3] if right else high
+        sought = words[first-bool(left):last+1+bool(right)]
+        part_text = text[sought[0][4]:sought[-1][5]]
+        record = dict(reader=region['reader']['id'], language=language, start=region['start']+a, end=region['start']+b, text=part_text,
+                      reason='untimed_words', measurer=_measurer(language), status='pending')
+        with tempfile.TemporaryDirectory(prefix='subsynq-untimed-') as folder:
+            part = Path(folder) / 'untimed.wav'
+            try:
+                offset, duration = cut_pcm(clip, a, b, part)
+            except (ValueError, OSError, EOFError, wave.Error):
+                return None
+            plan.setdefault('alignments', []).append(record)
+            job['_untimed_windows'] = job.get('_untimed_windows', 0) + 1
+            done += 1
+            _prepare(worker, job, models, region)
+            try:
+                raw = (models.qwen(worker.ctc_align_tamil, part, part_text, device) if language == 'ta'
+                       else models.qwen(worker.qwen_forced_align, part, part_text, device, language))
+                worker.check_cancelled(job['id'])
+                units = source_items(part_text, raw['items'], include_marks=language == 'ta')
+                measured = None if unit_issue(units, duration) else _written_words(part_text, units)
+            except (ValueError, KeyError, TypeError) as error:
+                record.update(status='invalid_measurement', error_type=type(error).__name__)
+                continue
+            except FAILURES as error:
+                record.update(status=failure_code(worker, error))
+                break
+        if not measured or len(measured) != len(sought):
+            record['status'] = 'different_words'
+            continue
+        times = [(offset+m[2], offset+m[3]) for m in measured[bool(left):len(measured)-bool(right)]]
+        edge, good = low, True
+        for x, y in times:
+            good = good and edge <= x < y <= high and heard(x, y)
+            edge = y
+        record['status'] = 'measured' if good else 'unsupported_time'
+        if good:
+            changed.update(zip(range(first, last+1), times))
+    if not changed:
+        return None
+    result = []
+    for index, word in enumerate(words):
+        if index in changed:
+            x, y = changed[index]
+            result.append({**items[word[0]], 'text': text[word[4]:word[5]], 'start': x, 'end': y, 'measured_by': _measurer(language)})
+        else:
+            result.extend(items[word[0]:word[1]+1])
+    return {**reading, 'items': result, 'untimed_measured': len(changed)}
+
+
+def _align_result(worker, job, models, device, region, clip, reading):
     if region.get('generalist'):
         return reading          # the generalist's own native word times; never forced-aligned under a guessed language
     language = region['language']
@@ -33,6 +178,7 @@ def align_result(worker, job, models, device, region, clip, reading):
               'start':region['start'], 'end':region['end'], 'text':text,
               'native_items':reading.get('items', []), 'status':'pending'}
     job.setdefault('language_reader_plan', {}).setdefault('alignments', []).append(record)
+    aligned = None
     try:
         _prepare(worker, job, models, region)
         aligned = _measure(worker, models, device, region, clip, reading, record)
@@ -71,6 +217,8 @@ def align_result(worker, job, models, device, region, clip, reading):
         return aligned
     except Exception as error:
         record.update(status='failed', error=str(error))
+        if aligned is not None:
+            error.partial = aligned
         raise
 
 
@@ -548,7 +696,6 @@ def evidence_matches(evidence, expected):
 # ---------------------------------------------------------------------------
 
 
-
 VERSION_576 = '0.8.576'
 MIN_ROW_MS = 250
 PAUSE_MS = 1200                  # = language_readers.UTTERANCE_PAUSE_SECONDS: an extension never crosses a pause
@@ -790,8 +937,6 @@ def cut_pcm(clip, start, end, destination):
         out.setparams(params)
         out.writeframes(data)
     return first / rate, (last - first) / rate
-
-
 
 
 def accept_narrow(rows, group, window, measured, *, region, spans, offset, duration):

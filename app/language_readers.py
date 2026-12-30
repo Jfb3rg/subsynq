@@ -263,7 +263,22 @@ def _edge_runs(words, first, last, region, switches, full_text, positions):
             'owner_start': region.get('owner_start', region['start']), 'owner_end': region.get('owner_end', region['end'])}
 
 
-def timed_rows(reading, region, *, edges=None):
+def _without_untimed(words, untimed):
+    if 2 * len(untimed) > len(words):
+        raise ValueError('Specialistens avskrift har otidsatta eller saknade ord.')
+    zero = {id(w) for w in untimed}
+    flags = [id(w) in zero for w in words]
+    lost = [flag and (i > 0 and flags[i-1] or i+1 < len(words) and flags[i+1]) for i, flag in enumerate(flags)]
+    if sum(flags) - sum(lost) > ZERO_LENGTH_SHARE * len(words):
+        lost = flags
+    beside = set()
+    for i, gone in enumerate(lost):
+        if gone:
+            beside.update(id(words[k]) for k in (i-1, i+1) if 0 <= k < len(words) and not lost[k])
+    return [w for w, gone in zip(words, lost) if not gone], [w for w, gone in zip(words, lost) if gone], beside
+
+
+def timed_rows(reading, region, *, edges=None, lost=None):
     items = reading.get('items') or []
     if not items and not str(reading.get('text') or '').strip() and region.get('allow_empty_specialist'):
         return []  # A whole assigned audio interval can contain no specialist speech.
@@ -342,7 +357,8 @@ def timed_rows(reading, region, *, edges=None):
     # every row made of the words must still have a measured duration. Negative lengths and overlaps were refused above. More words without a length than that is a failed timing, not a few tiny words.
     owned_words = [word for word in words if owned(word)]
     unlengthened = [word for word in owned_words if word['end'] <= word['start']]
-    if full_text[cursor:].strip() or len(unlengthened) > ZERO_LENGTH_SHARE * len(owned_words) + 1e-9:
+    isolate = reading.get('isolate_untimed') is True
+    if full_text[cursor:].strip() or not isolate and len(unlengthened) > ZERO_LENGTH_SHARE * len(owned_words) + 1e-9:
         raise ValueError('Specialistens avskrift har otidsatta eller saknade ord.')
     tokens = lambda text: re.findall(r'[^\W_]+', str(text).casefold())
     spoken = tokens(' '.join(w['text'] for w in words))
@@ -364,6 +380,18 @@ def timed_rows(reading, region, *, edges=None):
     words = [w for w in words if owned(w)]
     if not words:
         raise ValueError('Primärläsaren gav bara ord utanför eget ljudområde; ytterligare ljudkontroll krävs.')
+    beside = set()
+    if isolate and unlengthened:
+        order = {id(w): i for i, w in enumerate(words)}
+        words, gone, beside = _without_untimed(words, unlengthened)
+        if lost is not None:
+            lost.extend({'text': w['text'], 'start': region['start']+w['start'], 'end': region['start']+w['end']} for w in gone)
+        if edges is not None and gone:
+            edges.clear()
+            edges.update(core=False, prefix=[], suffix=[], words=[])
+        split = {id(b) for a, b in zip(words, words[1:]) if order[id(b)] - order[id(a)] > 1}
+    else:
+        split = set()
     if region.get('speech_spans') and any(not any(
             max(span['start'], region['start']+w['start']) < min(span['end'], region['start']+w['end'])
             for span in region['speech_spans']) for w in words):
@@ -387,7 +415,7 @@ def timed_rows(reading, region, *, edges=None):
                 if o.get('language') not in (None, 'nospeech', 'zh', 'yue')] if reading.get('native_language_items') else []
     groups, group = [], []
     for word in words:
-        if group and (word.get('language')!=group[-1].get('language') or word['start']-group[-1]['end'] >= 1.2
+        if group and (id(word) in split or word.get('language')!=group[-1].get('language') or word['start']-group[-1]['end'] >= 1.2
                       or any(group[-1]['end'] <= a < b <= word['start'] for a,b in switches)
                       or word['end']-group[0]['start'] > 7
                       or (width(render(group+[word])) if wide(group+[word]) else len(render(group+[word]) if preserve else ' '.join(w['text'] for w in group+[word]))) > 84):
@@ -407,7 +435,7 @@ def timed_rows(reading, region, *, edges=None):
                     continue
                 left, right = groups[min(index, other)], groups[max(index, other)]
                 pause = right[0]['start'] - left[-1]['end']
-                if (pause >= 1.2 or left[-1].get('language') != right[0].get('language')
+                if (pause >= 1.2 or id(right[0]) in split or left[-1].get('language') != right[0].get('language')
                         or any(left[-1]['end'] <= a < b <= right[0]['start'] for a, b in switches)
                         or not 0 < right[-1]['end'] - left[0]['start'] <= 7
                         or width(render(left + right)) > 84
@@ -429,6 +457,7 @@ def timed_rows(reading, region, *, edges=None):
         if not has_content(text):
             continue  # A mark on its own (¡, ¿, …, ।) cannot be a subtitle cue in any language; it has no word to keep.
         spans = text_offsets(text, group)
+        marked = any(id(w) in beside for w in group)
         if spans is not None:
             group = [{**w, 'source_start': a, 'source_end': b} for w, (a, b) in zip(group, spans)]
         rows.append({'start': round(region['start']+group[0]['start'], 3),
@@ -442,6 +471,7 @@ def timed_rows(reading, region, *, edges=None):
                         if isinstance(reading.get('time_quantization'),dict) and not reading.get('alignment') else {}),
                      **({'language_pack_missing': region['missing_pack']} if region.get('missing_pack') else {}),
                      **({'language_specialist_missing': region['missing_specialist']} if region.get('missing_specialist') else {}),
+                     **({'source_unclear': True, 'untimed_neighbour': True} if marked else {}),
                      'asr_source_sha256': hashlib.sha256(text.encode()).hexdigest(),
                      'asr_words': [{**w, 'start': region['start']+w['start'],
                                      'end': region['start']+w['end']} for w in group]})
@@ -520,10 +550,14 @@ def choose_full_audio_track(tracks, manual=None, wanted=None):
     from track_choice import identify, identity
     identified = identify(tracks, wanted) if selected is None and wanted else None
     candidates = tracks if selected is not None else usable_audio_tracks(tracks)
+    from track_choice import role, tag_code
+    originals = [t for t in candidates if t.get('original') and not t.get('dub') and role(t) == 'dialogue']
     if selected is not None:
         method = 'manual'
     elif identified is not None:
         selected, method = identified, 'manual_identity'
+    elif len(originals) == 1 and tag_code(originals[0].get('language')):
+        selected, method = originals[0], 'original'
     else:
         selected = min(candidates, key=lambda track:(not track.get('default'), -(track.get('channels') or 0), track['index']))
         method = 'only' if len(candidates) == 1 else 'default' if selected.get('default') else 'first'

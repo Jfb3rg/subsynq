@@ -628,8 +628,9 @@ SWEDISH_MEANING_RULE = (
     'Whiteout describes lost visibility in blowing snow, not physiological snow blindness. '
     'Do not silently change uncertain ASR words (for example snow ghost or snow goes) into '
     'a vehicle just because that would fit; uncertainty in the source is not proof. '
-    "BUD/S (heard as Bud's or buds after since/through/after in a military context, e.g. 'in the teams together since Bud's') is "
-    'the US Navy SEAL basic training: write BUD/S, never a name or "Bud\'s tid". Only after since/through/after/from/during: '
+    "BUD/S (heard as Bud's or buds after since/through/after/from/during) is the US Navy SEAL basic training. Write BUD/S only when the "
+    'dialogue itself is about Navy SEALs. Team, training, navy or military alone is no evidence: Bud can be a person who owns or runs '
+    'something. Without that evidence keep the name, and never guess the term. '
     '"bud" or "buddy" said to someone is a form of address (kompis, polarn), never BUD/S. '
     'An active verb with an object stays active in Swedish: "jam the door" is "kila fast dörren", never the passive "kilas fast dörren". '
     'Norwegian and Danish "må ikke" is a prohibition, Swedish "får inte" (must not), never "måste inte" or "behöver inte" (need not). '
@@ -674,7 +675,6 @@ _TANK_SOURCE = re.compile(r"(?<!think )(?<!fish )(?<!gas )(?<!fuel )(?<!water )(
                           r"(?<!petrol )(?<!air )(?<!scuba )(?<!shark )(?<!holding )\btanks?\b(?!\s+tops?\b)", re.IGNORECASE)
 _MILITARY = re.compile(r"\b(?:army|armies|soldiers?|troops?|airplanes?|planes?|aircraft|ships?|artillery|infantry|battles?|war|wars|armou?r\w*|"
                        r"panzers?|divisions?|guns?|invasion|invade\w*|attack\w*|military|regiments?|battalions?)\b", re.IGNORECASE)
-_BUDS_SOURCE = re.compile(r"\b(?:since|through|after|from|during)\s+bud'?s\b", re.IGNORECASE)
 # A modal verb + a passive -s form + a particle + an object: "Han ska precis kilas fast dörren." (SAMPLE GAMMA, regression case) means HE is wedged.
 _PASSIVE_WITH_OBJECT = re.compile(
     r"\b(?:ska|skall|kan|måste|vill|skulle|bör|får|kommer\s+att|tänker)\s+(?:precis\s+|just\s+|nog\s+|bara\s+|snart\s+)?"
@@ -692,7 +692,6 @@ def source_grammar_notes(source):
         return {'source_quote': dying.group(), 'action': 'die',
                 'valency': 'intransitive: the subject dies; this is not kill, a transitive action causing another entity to die'}
     return None
-
 
 
 _AGREEMENT_TARGET = re.compile(
@@ -926,11 +925,12 @@ def swedish_context_flags(rows, target_key='sv'):
         if forbids and need_not:
             findings.append((forbids.group(), need_not.group(), '"må ikke" på norska/danska är ett förbud: "får inte", inte "måste inte"/"behöver inte".'))
         # SAMPLE GAMMA (regression case): "since Bud's" (the SEAL training) became "sedan Bud's tid", as if Bud were a person.
-        buds = _BUDS_SOURCE.search(source)
+        from translation_facts import SPECIAL_PLACE, special_term
+        buds = SPECIAL_PLACE.search(source)
         english_source = row.get('source_language') in (None, '', 'en')
         if (buds and english_source and 'BUD/S' not in target
-                and re.search(r'\b(?:teams|seal[s]?|navy|military|training|soldiers?)\b', source, re.I)):
-            findings.append((buds.group(), target, "Bud's/buds efter since/through är BUD/S, Navy SEAL-utbildningen; skriv BUD/S, inte ett namn."))
+                and special_term(source, [str(r.get('source', '')) for r in rows[max(0, index-2):index+3] if r is not row]) == 'term'):
+            findings.append((buds.group(), target, "Bud's/buds efter since/through är här BUD/S, Navy SEAL-utbildningen, som dialogen själv nämner; skriv BUD/S, inte ett namn."))
         if _PRIME_MINISTER.search(source) and not _HEAD_OF_GOVERNMENT.search(target):
             kept = re.search(r"\bprime[\s-]+minister\w*|\bminister\w*", target, re.IGNORECASE)
             findings.append((_PRIME_MINISTER.search(source).group(), kept.group() if kept else target,
@@ -1032,12 +1032,13 @@ def imperial_unit_flags(rows, target_key='sv'):
 
 
 def deterministic_flags(rows, target_key='sv'):
+    from target_repeats import flags as target_repeat_flags
     from translation_facts import fact_flags
     if target_key != 'sv':
-        return fact_flags(rows, target_key)
+        return fact_flags(rows, target_key) + target_repeat_flags(rows, target_key)
     return (non_latin_flags(rows, target_key) + imperial_unit_flags(rows, target_key) + numeral_scale_flags(rows, target_key)
             + swedish_context_flags(rows, target_key) + swedish_grammar_flags(rows) + file_consistency_flags(rows)
-            + swedish_resource_flags(rows) + fact_flags(rows, target_key))
+            + swedish_resource_flags(rows) + fact_flags(rows, target_key) + target_repeat_flags(rows, target_key))
 
 
 # regression case(Example Series 4x03): "It's whatever." -> "Det är likegyldigt." (Norwegian). Only words that are not Swedish in any form.
@@ -1221,7 +1222,9 @@ def file_consistency_flags(rows):
                 flags.append({'id': row['id'], 'category': 'meaning', 'source_quote': form, 'target_quote': target,
                               'reason': f'Namnet "{form}" står oöversatt på andra ställen i filen men är översatt eller borta här; skriv det likadant.'})
                 break
-        if 'BUD/S' in target and 'BUD/S' not in source and not _BUDS_SOURCE.search(source):
+        from translation_facts import special_term
+        if 'BUD/S' in target and 'BUD/S' not in source and special_term(
+                source, [str(r.get('source', '')) for r in rows[max(0, index-2):index+3] if r is not row]) in (None, 'other'):
             flags.append({'id': row['id'], 'category': 'meaning', 'source_quote': source, 'target_quote': 'BUD/S',
                           'reason': 'BUD/S är bara SEAL-utbildningen efter since/through; "bud" till en person är tilltal (kompis).'})
         wrong_sir = sir_address_flag(source, target)
@@ -1431,7 +1434,6 @@ def outstanding_findings(reviews, rows, target_key, deterministic, before, spoke
     return list(findings.values())
 
 
-
 # QUOTE: a quote is not on its own row; COVERAGE: requested ids, order, duplicates or a missing (last) row; REASON: missing, generic or
 # label-only explanation or comparison; CONTRADICTION: findings or comparisons that disagree; REPETITION: a repetition loop; FORMAT: wrong types.
 REVIEW_ERROR_CODES = ('QUOTE', 'COVERAGE', 'REASON', 'CONTRADICTION', 'REPETITION', 'FORMAT')
@@ -1546,7 +1548,6 @@ def shared_reason_is_valid(flags, rows_by_id, comparisons_by_id, target_key='sv'
         return None not in proofs and len(proofs)==1
     return all(rows_by_id[f['id']]['source'].count(f['source_quote']) == 1
                and rows_by_id[f['id']].get(target_key,'').count(f['target_quote']) == 1 for f in flags)
-
 
 
 # an unknown word never is a finding. A cue continued on the next row is read together with it first.

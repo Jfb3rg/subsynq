@@ -3,7 +3,8 @@ import re
 from pathlib import Path
 import wave
 from language_regions import (METHOD, MIN_LANGUAGE_PROBABILITY, QWEN_LANGUAGES, units, decide, decide_third, expanded, regions,
-                              uncovered_intervals, gap_units, admit_gap, whole_track_decision)
+                              uncovered_intervals, gap_units, admit_gap, whole_track_decision, settle_context, inside_units)
+from speech_intervals import quantized
 from language_unit_cache import LanguageUnitCache
 import reader_reuse as model_reuse
 from model_checks import guard
@@ -110,12 +111,34 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
                for r in primary or () if not r.get('alternative_only')]
     recoverable = uncovered_intervals(covered, total, minimum=.4) if primary is not None else [(0., total)]
 
+
+    empty = {}
+    labelled = ((job.get('language_routing') or {}).get('units') or []) if primary is not None else []
+
     def outside_primary(spans):
-        return [{**span, 'start': start, 'end': end} for span in spans for left, right in recoverable
-                if (start := max(left, span['start'])) < (end := min(right, span['end']))]
+        result = []
+        for span in spans:
+            whole = quantized(span['start'], span['end'], total)
+            for left, right in recoverable:
+                if max(left, span['start']) >= min(right, span['end']):
+                    continue
+                if whole and (start := max(left, whole[0])) < (end := min(right, whole[1])):
+                    result.append({**span, 'start': start, 'end': end})
+                else:
+                    empty['outside_primary'] = empty.get('outside_primary', 0) + 1
+        return result
 
     models.release_whisper();models.release_qwen();model_reuse.release_cloud(worker, models)
     cache=LanguageUnitCache(getattr(worker,'LANGUAGE_UNIT_CACHE_DIR',None),digest,device,conditions=cache_conditions(worker,job,device))
+    labels = cache
+    if (str(device).startswith('cloud-') and hasattr(worker, 'cloud_label_identity')
+            and isinstance(getattr(worker, 'LANGUAGE_UNIT_CACHE_DIR', None), (str, Path))):
+        from language_unit_cache import remote_labels
+        identity = worker.cloud_label_identity(getattr(models, 'remote', None))
+        if isinstance(identity, tuple) and len(identity) == 2:
+            revision, runtime = identity
+            labels = remote_labels(worker.LANGUAGE_UNIT_CACHE_DIR, digest, device,
+                                   worker.audio_map(job), runtime, revision)
     state=job['language_routing']={'status':'running','method':METHOD,'execution_device':device,
           'duration_seconds':total,'whole_track_exhausted':True,'audio_sha256':digest,
           'source_words_approved':False,'units':[]}
@@ -144,12 +167,13 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
             guard(worker, model_id='qwen3-asr')
             guard(worker, model_id='whisper-large-v3')
         qwen=[cache.get(item,'qwen',source_sha256=s) for item,s in zip(items,sums)]
-        whisper=[cache.get(item,'whisper',source_sha256=s) for item,s in zip(items,sums)]
+        whisper=[labels.get(item,'whisper',source_sha256=s) for item,s in zip(items,sums)]
         missing=[i for i,answer in enumerate(qwen) if answer is None]
         try:
             import pair_client
+            import reader_groups
             with pair_client.series(worker, job, device, 'languages'):
-                for group in groups(missing,8):
+                for group in reader_groups.labels(missing, items, device, models):
                     worker.check_cancelled(job['id'])
                     done=len(missing)-len([i for i in missing if qwen[i] is None])
                     worker.update_job(job['id'],'transcribing',9,
@@ -170,9 +194,12 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
                 answers=worker.whisper_language_batch(models,device,[paths[i] for i in group],job_id=job['id'])
                 if len(answers)!=len(group):raise RuntimeError('Språkgranskningen lämnade ofullständiga svar.')
                 for i,answer in zip(group,answers):
-                    whisper[i]=answer;cache.put(items[i],'whisper',answer)
-                cache.save()
+                    whisper[i]=answer;labels.put(items[i],'whisper',answer)
+                labels.save()
         finally:
+            if labels is not cache:
+                state['remote_language_cache'] = dict(hits=labels.hits, misses=labels.misses,
+                                                       verified=labels.path is not None)
             model_reuse.finish_language_check(models, missing)
             model_reuse.release_cloud(worker, models)
         if len(qwen)!=len(items) or len(whisper)!=len(items) or None in qwen or None in whisper:
@@ -237,8 +264,10 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
                 else worker.routing_speech_spans(job,media,total,folder))
         if device==worker.native_whisper.DEVICE_ID:worker.qwen_unload()
         state.update(speech=speech,strict_speech=strict)
+        rounded = {}
         candidates=units({**inventory, 'language_observations': outside_primary(inventory.get('language_observations', []))},
-                         outside_primary(speech), outside_primary(strict))
+                         outside_primary(speech), outside_primary(strict), stats=rounded)
+        state['empty_intervals'] = {**empty, **rounded.get('empty_after_rounding', {})}
         if covered:
             # The existing unit builder bridges very short pauses. Split on
             # owned audio as well, including that builder's decode context.
@@ -256,8 +285,7 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
                     item.update(context_start=max(left, item['context_start']), context_end=min(right, item['context_end']))
             checked=check(retry,'context')
             for i,new in zip(pending,checked):
-                new['previous_evidence']=state['units'][i]
-                state['units'][i]=new
+                state['units'][i]=settle_context(state['units'][i],new)
             save()
         stillunresolved=[i for i,r in enumerate(state['units']) if r['status']=='unresolved']
         if stillunresolved:
@@ -306,6 +334,18 @@ def route(worker, job, media, models, device, inventory, folder, *, primary=None
                                   'units': reviewed}
             state['units'].extend(reviewed)
             state['units'].sort(key=lambda item: item['start'])
+        if primary is not None:
+
+            stats = {}
+            inside = inside_units(labelled, primary, strict, total, stats=stats)
+            if inside:
+                from optional_steps import FAILURES, failure_code
+                check_state = state['inside_check'] = {'candidates': stats['possible'], 'units': [], 'parts': stats['parts'],
+                                                       'skipped': stats['skipped']}
+                try:
+                    check_state['units'] = check_gap_candidates(inside, 'inside')
+                except FAILURES as error:
+                    check_state['unavailable'] = failure_code(worker, error)
         cache.save()
         if primary is None and getattr(worker, 'STANDARD_PIPELINE', False) is True:
             from time import monotonic
@@ -373,18 +413,74 @@ def _quantity(word):
     return amounts(str(word['text']), word.get('language')) or None
 
 
+_UNIT_CASE = re.compile(r'\d\s*([mM])(?:W|V|Hz|Pa|J|eV|Ω)\b')
+_CLOSING_SIGN = re.compile(r'(?<=[^\W_])([+#]+)[^\w+#]*$')
+_ORDINAL = re.compile(r'\d+(?:st|nd|rd|th|:?[ae]|\.|:[a-zåäö]+)', re.I)
+
+
+def _signs(text):
+    text = str(text)
+    closing, unit = _CLOSING_SIGN.search(text), _UNIT_CASE.search(text)
+    return (closing.group(1) if closing else '', unit.group(1) if unit else '')
+
+
+def _designation(word):
+    text = str(word['text']).strip()
+    if not any(c.isdigit() for c in text):
+        return False
+    if re.search(r'(?<![\d.,:])0\d', text) and not re.search(r'\d[:.]\d\d', text):
+        return True
+    if not any(c.isalpha() for c in text):
+        return False
+    if _ORDINAL.fullmatch(text.strip('.,!?…')) and not re.search(r'\d[A-ZÅÄÖ]', text):
+        return False
+    values = [v for v in _quantity(word) or () if len(v) > 2]
+
+    return not values or any(v[2] is None or str(v[2]).startswith('x:') for v in values)
+
+
+def _written_same(a, b):
+    if not _seam_key(a['text']) or _signs(a['text']) != _signs(b['text']):
+        return False
+    if _seam_key(a['text']) == _seam_key(b['text']):
+        return True
+    if _designation(a) or _designation(b):
+        return False
+    return _quantity(a) is not None and _quantity(a) == _quantity(b)
+
+
+def _voices(a, b):
+    from speech_intervals import speaker_label
+    for key in ('track', 'channel'):
+        if a.get(key) is not None and b.get(key) is not None and a[key] != b[key]:
+            return 'different'
+    first, second = speaker_label(a.get('speaker')), speaker_label(b.get('speaker'))
+    if first is None and second is None:
+        return 'unlabelled'
+    if first is None or second is None or a.get('_scope') != b.get('_scope') or type(first) is not type(second):
+        return 'unknown'
+    return 'same' if first == second else 'different'
+
+
 def _compatible(a, b):
     return ((not a.get('language') or not b.get('language') or a['language'] == b['language'])
-            and (a.get('speaker') is None or b.get('speaker') is None or a['speaker'] == b['speaker']))
+            and _voices(a, b) != 'different')
+
+
+def _overlap(a, b):
+    return min(a['end'], b['end']) - max(a['start'], b['start'])
+
+
+def _one_measurement(a, b):
+    overlap = _overlap(a, b)
+    return overlap > 0 and overlap >= .5 * min(a['end'] - a['start'], b['end'] - b['start'])
 
 
 def _value_rivals(left, right):
     pairs, used = [], set()
     for a in left:
         for b in right:
-            overlap = min(a['end'], b['end']) - max(a['start'], b['start'])
-            if (id(b) not in used and _compatible(a, b) and abs(_mid(a) - _mid(b)) <= SEAM_MATCH
-                    and overlap >= .5 * min(a['end'] - a['start'], b['end'] - b['start']) and overlap > 0
+            if (id(b) not in used and _compatible(a, b) and abs(_mid(a) - _mid(b)) <= SEAM_MATCH and _one_measurement(a, b)
                     and all(any(c.isdigit() for c in str(w['text'])) or _quantity(w) for w in (a, b))):
                 pairs.append((a, b))
                 used.add(id(b))
@@ -393,16 +489,26 @@ def _value_rivals(left, right):
 
 
 def _seam_words(record):
+    from speech_intervals import SPEAKER_CARRIED, speaker, speaker_scope
     reading = record.get('timed_reading') or record.get('reading') or {}
     base, words = record['start'], []
+    carried = [k for k in (*SPEAKER_CARRIED, 'channel') if k not in ('speaker', 'speaker_id', 'source_reader')]
     for item in reading.get('items') or []:
         start, end, text = item.get('start'), item.get('end'), str(item.get('text') or '').strip()
         if (not text or isinstance(start, bool) or isinstance(end, bool)
                 or not isinstance(start, (int, float)) or not isinstance(end, (int, float))):
             continue
+        if reading.get('isolate_untimed') and end <= start:
+            continue
+        own = speaker(item) is not None
+        who = speaker(item) if own else speaker(record)
+        scope = {k: record[k] for k in carried if record.get(k) is not None}
+        scope.update({k: item[k] for k in carried if item.get(k) is not None})
+        if own:
+            scope.setdefault('speaker_reader', (record.get('reader') or {}).get('id'))
         words.append({'text': text, 'start': base + start, 'end': base + end,
-                      'language': item.get('language') or record.get('language'),
-                      **({'speaker': item['speaker']} if item.get('speaker') is not None else {})})
+                      'language': item.get('language') or record.get('language'), **scope,
+                      **({'speaker': who, '_scope': speaker_scope(scope), '_own_speaker': own} if who is not None else {})})
     return words
 
 
@@ -418,9 +524,7 @@ def _refresh(row):
 
 
 def _same_word(a, b):
-    if not _compatible(a, b) or not _seam_key(a['text']):
-        return False
-    return _seam_key(a['text']) == _seam_key(b['text']) or (_quantity(a) is not None and _quantity(a) == _quantity(b))
+    return _compatible(a, b) and _written_same(a, b)
 
 
 def _mid(word):
@@ -429,9 +533,21 @@ def _mid(word):
 
 def _pair(left, right):
     pairs, first = [], 0
-    for word in left:
+
+    def beside(i, j):
+        return any(0 <= i+k < len(left) and 0 <= j+k < len(right) and _same_word(left[i+k], right[j+k])
+                   and _one_measurement(left[i+k], right[j+k]) for k in (-1, 1))
+
+    def supported(i, j):
+
+        relation = _voices(left[i], right[j])
+        if relation == 'same' or _one_measurement(left[i], right[j]):
+            return True
+        return beside(i, j) and (relation == 'unlabelled' or _overlap(left[i], right[j]) > 0)
+
+    for i, word in enumerate(left):
         options = [j for j in range(first, len(right)) if _same_word(word, right[j])
-                   and abs(_mid(word) - _mid(right[j])) <= SEAM_MATCH]
+                   and abs(_mid(word) - _mid(right[j])) <= SEAM_MATCH and supported(i, j)]
         if options:
             j = min(options, key=lambda j: abs(_mid(word) - _mid(right[j])))
             pairs.append((word, right[j]))
@@ -440,27 +556,37 @@ def _pair(left, right):
 
 
 def _find(rows, word):
+    from speech_intervals import speaker
     for row in rows:
         for index, item in enumerate(row.get('asr_words') or []):
-            if (_seam_key(item.get('text')) == _seam_key(word['text']) and abs(item['start'] - word['start']) < 1e-3
+            who = speaker(item) if speaker(item) is not None else speaker(row)
+            if (_seam_key(item.get('text')) == _seam_key(word['text'])
+                    and (who is None or word.get('speaker') is None or who == word['speaker'])
+                    and abs(item['start'] - word['start']) < 1e-3
                     and abs(item['end'] - word['end']) < 1e-3):
                 return row, index
     return None, None
 
 
 def _insert(record, rows, word, after_boundary):
+    from speech_intervals import SPEAKER_CARRIED, speaker
     own = record.get('rows') or []
+    carried = [k for k in (*SPEAKER_CARRIED, 'channel') if k not in ('speaker_id', 'source_reader')]
     piece = {'text': word['text'], 'start': word['start'], 'end': word['end'],
-             **({'language': word['language']} if any('language' in w for row in own for w in row.get('asr_words') or []) else {})}
+             **({'language': word['language']} if any('language' in w for row in own for w in row.get('asr_words') or []) else {}),
+             **({k: word[k] for k in carried if word.get(k) is not None} if word.get('_own_speaker') else {})}
+
+    def voice(row):
+        return speaker(row) is None or word.get('speaker') is None or speaker(row) == word['speaker']
     target, front = None, False
     if after_boundary:
-        later = [row for row in own if row['start'] >= word['end'] - .0005]
+        later = [row for row in own if row['start'] >= word['end'] - .0005 and voice(row)]
         if later:
             row = min(later, key=lambda row: row['start'])
             if row['start'] - word['end'] < 1.2 and not re.search(r'[.!?…]$', word['text']):
                 target, front = row, True
     else:
-        earlier = [row for row in own if row['end'] <= word['start'] + .0005]
+        earlier = [row for row in own if row['end'] <= word['start'] + .0005 and voice(row)]
         if earlier:
             row = max(earlier, key=lambda row: row['end'])
             if word['start'] - row['end'] < 1.2 and not re.search(r'[.!?…]["\'”’»)\]]*$', row['source']):
@@ -475,6 +601,8 @@ def _insert(record, rows, word, after_boundary):
         row = {key: value for key, value in template.items() if key not in ('asr_words', 'source', 'start', 'end', 'asr_source_sha256', 'id')}
         row.setdefault('source_reader', record['reader']['id'])
         row['source_language'] = word.get('language') or record.get('language')
+        row.pop('speaker_id', None)
+        row.update({k: word[k] for k in carried if word.get(k) is not None})
         row['asr_words'] = [piece]
         _refresh(row)
         own.append(row)
@@ -553,17 +681,51 @@ def join_seams(records, rows):
                 outcomes.append({**seam, 'text': word['text'], 'status': 'seam_conflict' if reason else status,
                                  'owner': owner['reader']['id'], 'start': word['start'], 'end': word['end'],
                                  'left': [l['start'], l['end']], 'right': [r['start'], r['end']],
+                                 **({'speaker_basis': 'overlapping_measurement'} if _voices(l, r) == 'unknown' else {}),
                                  **({'reason': reason} if reason else {})})
             dropped_left = [w for w in lw if id(w) not in matched_left and _mid(w) >= boundary]
             dropped_right = [w for w in rw if id(w) not in matched_right and _mid(w) < boundary]
-            for word in dropped_left + dropped_right:
-                rival = [w for w in (dropped_right if word in dropped_left else dropped_left)
-                         if w['start'] < word['end'] and word['start'] < w['end']]
-                outcomes.append({**seam, 'text': word['text'], 'start': word['start'], 'end': word['end'],
-                                 'reader': (left if word in dropped_left else right)['reader']['id'],
-                                 'status': 'seam_conflict' if rival else 'seam_unmatched',
-                                 **({'rival': [w['text'] for w in rival]} if rival else {}),
-                                 'reread': True})
+            voices = []
+            for word in [*dropped_left, *dropped_right]:
+                on_left = any(word is w for w in dropped_left)
+                if any(_written_same(word, w) and _voices(word, w) == 'different'
+                       for w in (dropped_right if on_left else dropped_left)):
+                    voices.append(word)
+            for word in voices:
+                on_left = any(word is w for w in dropped_left)
+                owner = left if on_left else right
+                reason = _insert(owner, rows, word, not on_left)
+                outcomes.append({**seam, 'text': word['text'], 'status': 'seam_conflict' if reason else 'lost_word_kept',
+                                 'owner': owner['reader']['id'], 'start': word['start'], 'end': word['end'],
+                                 'speaker': word.get('speaker'), 'side': 'left' if on_left else 'right',
+                                 **({'reason': reason, 'reread': True} if reason else {})})
+            dropped_left = [w for w in dropped_left if not any(w is v for v in voices)]
+            dropped_right = [w for w in dropped_right if not any(w is v for v in voices)]
+            kept_left = [w for w in lw if id(w) not in matched_left and _mid(w) < boundary]
+            kept_right = [w for w in rw if id(w) not in matched_right and _mid(w) >= boundary]
+            for side, dropped, others, kept, record in (('left', dropped_left, dropped_right, kept_right, left),
+                                                        ('right', dropped_right, dropped_left, kept_left, right)):
+                for word in dropped:
+                    rival = [w for w in others if w['start'] < word['end'] and word['start'] < w['end']]
+
+                    whole = record['start'] + .1 <= word['start'] and word['end'] <= record['end'] - .1
+                    owned = [w for w in kept if whole and _compatible(word, w) and _one_measurement(word, w)]
+                    outcomes.append({**seam, 'text': word['text'], 'start': word['start'], 'end': word['end'],
+                                     'reader': record['reader']['id'], 'side': side,
+                                     'status': 'seam_conflict' if rival or owned else 'seam_unmatched',
+                                     **({'rival': [w['text'] for w in rival or owned]} if rival or owned else {}),
+                                     **({'kept': True} if owned and not rival else {}),
+                                     'reread': True})
+            for l in kept_left:
+                for r in kept_right:
+                    if not _written_same(l, r) and _compatible(l, r) and _one_measurement(l, r):
+                        outcomes.append({**seam, 'text': l['text'], 'start': l['start'], 'end': l['end'], 'side': 'left',
+                                         'reader': left['reader']['id'], 'status': 'seam_conflict', 'rival': [r['text']],
+                                         'rival_span': [r['start'], r['end']], 'both_kept': True, 'reread': True})
+                    elif (_written_same(l, r) and _voices(l, r) in ('unknown', 'unlabelled') and abs(_mid(l) - _mid(r)) <= SEAM_MATCH):
+                        outcomes.append({**seam, 'text': l['text'], 'start': l['start'], 'end': l['end'],
+                                         'reader': left['reader']['id'], 'status': 'seam_speaker_unproved',
+                                         'rival_span': [r['start'], r['end']]})
     return outcomes
 
 

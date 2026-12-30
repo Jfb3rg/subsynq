@@ -41,6 +41,8 @@ from faster_whisper.audio import decode_audio
 from faster_whisper.vad import VadOptions, get_speech_timestamps as local_speech_timestamps
 
 sys.path.insert(0, '/app')
+import repair_batch
+import repair_decisions
 import local_engine_guard
 import translation_session
 from selected_audio import CLOCK_FILTER
@@ -130,7 +132,7 @@ from reread import foreign_context_plan, foreign_context_reading, foreign_contex
 from reread_boundaries import (language_group_plans, confirmed_group_language, local_language_override,
                                kana_slot, confirmed_kana_insertion, confirmed_group_partition, confirmed_continuation)
 from translation_qa import repair_swedish_passive, source_grammar_notes
-from subtitle_paths import ambiguous_target, existing_targets, is_target, subtitle_candidates, isolated as isolated_outputs
+from subtitle_paths import ambiguous_target, is_target, subtitle_candidates, isolated as isolated_outputs
 from code_switch import plan_checks as plan_code_switch_checks, apply_checks as apply_code_switch_checks
 from speech_timing import pad_reading_time
 import word_check
@@ -584,7 +586,7 @@ V2_FRAGMENT_ENABLED = os.environ.get('SUBSYNQ_WHISPER_V2_FRAGMENT_ENABLED', '0')
     '0', 'false', 'no', 'off')
 GPU_WAIT_SECONDS = max(15, int(os.environ.get('SUBSYNQ_GPU_WAIT_SECONDS', '180')))
 ALLOWED_ROOTS = tuple(Path(path) for path in ('/tv', '/movies', '/extra'))
-VERSION = '0.8.589'
+VERSION = '0.8.590'
 CONFIG = Path('/config')
 # Downloading ~20 GB of models onto a fresh server takes far longer than a bare image start.
 CLOUD_CHAIN_SPINUP_SECONDS = 2700
@@ -829,7 +831,8 @@ def update_job(job_id, status, progress, message, **values):
             return
         raise JobSuperseded('Jobbet har tagits över av ett senare försök')
     if changed.rowcount == 0 and status != 'cancelled':
-        check_cancelled(job_id)
+
+        (check_stop if status in publication.ENDED else check_cancelled)(job_id)
 
 
 def end_job(job_id, status, message, owner=None, **values):
@@ -850,10 +853,11 @@ def end_job(job_id, status, message, owner=None, **values):
             detail = ('' if status == 'completed' or str(cancelled) == message
                       else f' · Samtidigt tekniskt fel: {message}')
             update_job(job_id, 'cancelled', 0, f'{cancelled}{detail}', **late)
-    except (sqlite3.Error, OSError) as error:
-        waiting = isinstance(error, publication.StorageWait)
+    except Exception as error:
+
+        waiting = isinstance(error, publication.StorageWait) or not isinstance(error, (sqlite3.Error, OSError))
         _UNSAVED_ENDS[key] = (owner, status, message, values, waiting)
-        if waiting:
+        if isinstance(error, publication.StorageWait):
             quietly('storage', show_storage_wait, job_id, owner)
         if not (kept and kept[4] == waiting):
             print(f'VARNING: jobbets slutläge kunde inte sparas ännu ({type(error).__name__}).', flush=True)
@@ -1007,22 +1011,46 @@ def claim_job(only_deletes=False, *, wait_local=False):
         return job
 
 
+CLOUD_LOST = 'Molnservern kan inte längre verifieras.'
+
+
+def end_message(job, error):
+    text, fault = str(error) or error.__class__.__name__, job.get('_cloud_fault')
+    return f'{text} · {fault}' if fault else text
+
+
+def check_stop(job_id):
+    with contextlib.closing(sqlite3.connect(DATABASE, timeout=5)) as connection, connection as db:
+        row = db.execute('SELECT status FROM subtitle_jobs WHERE id=?', (job_id,)).fetchone()
+    if row and row[0] == 'cancel_requested':
+        raise JobCancelled('Avbruten av användaren')
+
+
 def check_cancelled(job_id):
+    lost = False
     if _CONTROL:
         if job_id == cloud_session.JOB_ID:
             with cloud_lease.write(DATABASE) as db:
                 cloud_lease.allowed(db,_CONTROL.generation)
             return
-        if _CONTROL.unsafe.is_set() and str(getattr(MODEL_JOB,'device','')).startswith('cloud-'):
-            raise RuntimeError('Molnservern kan inte längre verifieras.')
+        lost = _CONTROL.unsafe.is_set() and str(getattr(MODEL_JOB,'device','')).startswith('cloud-')
     if job_id == cloud_session.JOB_ID:
         if cloud_session.pending(DATABASE) == 'stop':
             raise JobCancelled('Molnsessionen stoppades av dig under uppstarten')
         return
-    with contextlib.closing(sqlite3.connect(DATABASE, timeout=5)) as connection, connection as db:
-        row = db.execute('SELECT status FROM subtitle_jobs WHERE id=?', (job_id,)).fetchone()
-    if row and row[0] == 'cancel_requested':
-        raise JobCancelled('Avbruten av användaren')
+
+    try:
+        check_stop(job_id)
+    except JobCancelled as cancelled:
+        if lost:
+            raise JobCancelled(f'{cancelled} · Samtidigt tekniskt fel: {CLOUD_LOST}') from None
+        raise
+    except sqlite3.Error as error:
+        if lost:
+            raise RuntimeError(CLOUD_LOST) from error
+        raise
+    if lost:
+        raise RuntimeError(CLOUD_LOST)
 
 
 def recover_interrupted_jobs():
@@ -1897,7 +1925,6 @@ def cloud_base_url():
     """The rented server's address while a job runs on it (see cloud_chain_endpoints), else None."""
     suffix = '/ollama/api/generate'
     return TRANSLATE_URL[:-len(suffix)] if TRANSLATE_URL.startswith('https://') and TRANSLATE_URL.endswith(suffix) else None
-
 
 
 def get_speech_timestamps(audio, vad_options=None, sampling_rate=16000, *, standalone=False, **kwargs):
@@ -2984,7 +3011,7 @@ def opensubtitles_request_loop():
                                              opener=urllib.request.build_opener().open,
                                              expected_video=request.get('video_id'),
                                              speech=lambda media: speech_for_sync(media, request.get('audio_track')))
-                opensubtitles.mark_in_library(DATABASE, request['media_path'])
+                opensubtitles.mark_in_library(DATABASE, request['media_path'], video=request.get('video_id'))
                 notice = (f"{name}: svensk undertext hämtad från OpenSubtitles (matchad på {result['how']}"
                           + (f", utgåva {result['release']}" if result.get('release') else '') + ')'
                           + (f" · {result['remaining']} nedladdningar kvar i dag" if result.get('remaining') is not None else '') + '.')
@@ -3015,7 +3042,7 @@ def emergency_subtitle(job):
                                          opener=urllib.request.build_opener().open,
                                          expected_video=job.get('_publication_video'),
                                          speech=lambda media: speech_for_sync(media, track))
-            opensubtitles.mark_in_library(DATABASE, job['media_path'])
+            opensubtitles.mark_in_library(DATABASE, job['media_path'], video=job.get('_publication_video'))
             note = (f" · Nödlösning: svensk undertext hämtad från OpenSubtitles (matchad på {result['how']}) som "
                     f"{Path(result['path']).name}")
         except opensubtitles.OpenSubtitlesError as error:
@@ -3302,7 +3329,16 @@ def select_audio_track(job, media, model, total, folder):
     previous = job.get('audio_choice')
     if previous and not STANDARD_PIPELINE:
         return previous
-    tracks = probe_media(media).get('audio', [])
+    probe = probe_media(media)
+    tracks = probe.get('audio', [])
+    if STANDARD_PIPELINE:
+        import track_choice
+        try:
+            wanted = track_choice.requested(DATABASE, job['id']) if job.get('id') is not None else None
+        except (sqlite3.Error, OSError, TypeError, ValueError) as error:
+            raise SourceQualityError('Kunde inte läsa jobbets ljudspårsval. Försök igen.') from error
+        if not tracks and (job.get('audio_track') is not None or wanted):
+            raise SourceQualityError('Det valda ljudspåret kunde inte kontrolleras. Välj spår igen.')
     if not tracks:
         return None
     if STANDARD_PIPELINE:
@@ -3311,9 +3347,12 @@ def select_audio_track(job, media, model, total, folder):
         if 'audio_track' not in job and previous and previous.get('method') == 'manual':
             manual = previous['index']
         import selected_audio
-        import track_choice
-        choice = choose_full_audio_track(tracks, manual, track_choice.requested(DATABASE, job.get('id')) if manual is None else None)
-        choice['clock'] = selected_audio.clock(probe_media(media), choice['index'])
+        choice = choose_full_audio_track(tracks, manual, wanted)
+        if ((choice.get('stale_manual') and (wanted or job.get('audio_track') is not None))
+                or (manual is not None and wanted and any(
+                    choice['identity'].get(k) != wanted.get(k) for k in ('language', 'role') if wanted.get(k)))):
+            raise SourceQualityError('Det valda ljudspåret saknas eller har ändrats. Välj spår igen.')
+        choice['clock'] = selected_audio.clock(probe, choice['index'])
         job['audio_stream'] = choice['index']
         job['audio_choice'] = choice
         from jobs import track_video
@@ -3349,7 +3388,7 @@ def audio_track_label(choice):
         'first': 'varken svenska eller engelska hittades, första spåret',
     }.get(choice['method'], '')
     if choice.get('selection_scope') == 'metadata_without_language_probes':
-        reason = {'default':'filens standardspår', 'first':'första dialogspåret', 'only':'enda dialogspåret'}.get(choice['method'], reason)
+        reason = {'original':'filens originalmarkering', 'default':'filens standardspår', 'first':'första dialogspåret', 'only':'enda dialogspåret'}.get(choice['method'], reason)
     stale = 'det valda spåret finns inte längre, automatiskt val · ' if choice.get('stale_manual') else ''
     details = ', '.join(part for part in (language, reason) if part) or 'okänt språk'
     return f"{stale}ljudspår {choice['index']} ({details})"
@@ -3707,6 +3746,21 @@ def read_cues_with_plan(job, media, merged, models, total):
     return cues, replaced
 
 
+def cloud_label_identity(remote):
+    import cloud_runtime
+    try:
+        with urllib.request.urlopen(remote.base_url+'/health', timeout=5) as response:
+            health = json.load(response)
+        runtime = (health.get('language_reader') or {}).get('runtime')
+        if (health.get('status') == 'ready' and health.get('device') == 'cuda'
+                and runtime and runtime == cloud_runtime.package()['sha256']):
+            from language_unit_cache import remote_reader_revision
+            return remote_reader_revision(health), runtime
+    except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
+        pass
+    return None, None
+
+
 @performance.timed('language_map')
 def scan_full_language_map(job, media, models, device, total, folder, *, inventory_only=False):
     require_active_model(model_id='whisper-large-v3')
@@ -3726,21 +3780,13 @@ def scan_full_language_map(job, media, models, device, total, folder, *, invento
         fingerprint['pause_map_profile'] = 'whole-track-then-silero-v1'
         fingerprint['audio_clock'] = CLOCK_PROFILE
     import language_unit_cache as inventory_cache
+    fingerprint['generation'] = inventory_cache.generation(media, audio_map(job))
     revision = inventory_cache.primary_revision() if STANDARD_PIPELINE and local else None
     deferred = STANDARD_PIPELINE and local and defer_primary_model(device != 'cpu')
     if STANDARD_PIPELINE:
         performance.add('map_requested')
     def remote_revision():
-        import cloud_runtime
-        try:
-            with urllib.request.urlopen(models.remote.base_url+'/health',timeout=5) as response:
-                health = json.load(response)
-            if (health.get('status') == 'ready' and health.get('device') == 'cuda'
-                    and (health.get('language_reader') or {}).get('runtime') == cloud_runtime.package()['sha256']):
-                return inventory_cache.remote_reader_revision(health)
-        except (OSError,ValueError,TypeError,AttributeError,http.client.HTTPException):
-            pass
-        return None
+        return cloud_label_identity(models.remote)[0]
 
     if not local and defer_primary_model(False):
         revision = remote_revision()
@@ -3748,12 +3794,11 @@ def scan_full_language_map(job, media, models, device, total, folder, *, invento
     if STANDARD_PIPELINE and not revision:
         performance.add('map_revision_unknown')
     pcm_digest = None
-    if deferred:
+    existing = Path(folder)/'whole-selected-track.wav'
+    if existing.is_file():
         check_cancelled(job['id'])
-        existing = Path(folder)/'whole-selected-track.wav'
-        if existing.is_file():
-            with existing.open('rb') as source:
-                pcm_digest = hashlib.file_digest(source,'sha256').hexdigest()
+        with existing.open('rb') as source:
+            pcm_digest = hashlib.file_digest(source,'sha256').hexdigest()
     previous = job.get('language_map') or {}
 
     if inventory_cache.verified_inventory(previous, fingerprint,
@@ -3803,6 +3848,8 @@ def scan_full_language_map(job, media, models, device, total, folder, *, invento
         # Extract the selected track ONCE in its entirety. No -ss, -t or
         # application segment grid; no VAD removes audio from this first pass.
         subprocess.run(decode_command(media, audio_map(job), audio), capture_output=True, timeout=600, check=True)
+        if inventory_cache.generation(media, audio_map(job)) != fingerprint['generation']:
+            raise ValueError('Videon ändrades under avkodningen.')
         timeline = pcm_timeline(audio)
         container_total, total = total, timeline['duration_seconds']
         performance.media('media_track_ms', total)
@@ -5048,9 +5095,6 @@ def read_language_region(job, media, models, device, region, clip, *, pcm_source
     return result
 
 
-
-
-
 def ctc_request(clip,device,key,text=None):
     import base64
     from ctc_specialists import specs
@@ -5323,6 +5367,7 @@ def save_asr_trace(job, payload):
 def save_source_transcript(job, media, rows, hardware, model, *, raw=False, source_choices=None,
                            verified_edits=None):
     """Persist raw ASR and the reviewed source used for translation separately."""
+    from speech_intervals import SPEAKER_CARRIED
     SOURCE_TRANSCRIPTS.mkdir(parents=True, exist_ok=True)
     target = SOURCE_TRANSCRIPTS / f"job-{job['id']}{'.raw' if raw else ''}.json"
     temporary = target.with_suffix('.tmp')
@@ -5339,6 +5384,7 @@ def save_source_transcript(job, media, rows, hardware, model, *, raw=False, sour
         **({'language_routing': job['language_routing']} if job.get('language_routing') else {}),
         **({'language_reader_plan': job['language_reader_plan']} if job.get('language_reader_plan') else {}),
         'audio_track': job.get('audio_choice'),
+        'audio_stream': job.get('audio_stream'),
         'swedish_reader': job.get('swedish_reader'),
         'norwegian_reader': job.get('norwegian_reader'),
         'code_switch_checks': job.get('code_switch_checks'),
@@ -5350,7 +5396,7 @@ def save_source_transcript(job, media, rows, hardware, model, *, raw=False, sour
         'source_reread': job.get('source_reread'),
         'source_audit_findings': job.get('source_audit_findings', []),
         **({'cue_tail_checks': job['cue_tail_checks']} if job.get('cue_tail_checks') and not raw else {}),
-        **({'prior_source_disputes': job['prior_source_disputes']} if job.get('prior_source_disputes') and not raw else {}),
+        **({key: job[key] for key in ('prior_source_disputes', 'source_dispute_links') if job.get(key) and not raw}),
         'reread_rows': job.get('reread_rows', []),
         'reread_language_evidence': job.get('reread_language_evidence', []),
         'reread_group_partitions': job.get('reread_group_partitions', []),
@@ -5364,7 +5410,8 @@ def save_source_transcript(job, media, rows, hardware, model, *, raw=False, sour
                   **({'confirmed_language': row['confirmed_language'], 'confirmed_source_words': row.get('confirmed_source_words', [])}
                      if row.get('confirmed_language') else {}),
                   **({'confirmed_lead_onset': row['confirmed_lead_onset']} if row.get('confirmed_lead_onset') else {}),
-                  **({'reading_time_source_end': row['reading_time_source_end']} if 'reading_time_source_end' in row else {})}
+                  **({'reading_time_source_end': row['reading_time_source_end']} if 'reading_time_source_end' in row else {}),
+                  **{key: row[key] for key in (*SPEAKER_CARRIED, 'channel') if row.get(key) is not None}}
                  for row in rows],
     }
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -6189,6 +6236,50 @@ def acoustic_amount_check(row, text, target_key='sv'):
         return dict(status='unknown', reason=reason, side='source')
     return amount_check(row['source'], text, target_key, row.get('source_language'),
                         original=row['source_before_punctuation'] if state == 'presentation' else None)
+
+
+def neighbour_sources(rows, reach=2):
+    return {row['id']: [str(r.get('source') or '') for r in rows[max(0, n-reach):n+reach+1] if r is not row]
+            for n, row in enumerate(rows)}
+
+
+def acoustic_fact_check(row, text, target_key='sv', neighbours=()):
+    from sentence_facts import source_check
+    state, reason = acoustic_source_state(row)
+    if row.get('source_unclear'):
+        state, reason = None, 'source_unclear'
+    if state is None:
+        return dict(status='unknown', reason=reason, side='source', risk='uncertain', facts=[], unverified=reason)
+    return source_check(row['source'], text, target_key, row.get('source_language'), neighbours=neighbours,
+                        original=row['source_before_punctuation'] if state == 'presentation' else None)
+
+
+def written_fact_check(rows, texts, target_key):
+    from sentence_facts import SOURCE_CHECK_VERSION
+    context, by_id = neighbour_sources(rows, 1), {r['id']: r for r in rows}
+    conflicts, counts = [], {k: Counter() for k in ('uncertain', 'unmapped', 'unverified', 'unsupported')}
+    checked = 0
+    for item in texts:
+        if item['reason']:
+            counts['unmapped'][item['reason']] += 1
+            continue
+        row = by_id[item['id']]
+        if row.get('source') == item['text']:
+            checked += 1
+            continue
+        result = acoustic_fact_check(row, item['text'], target_key, context[row['id']])
+        for kind in ('unverified', 'unsupported'):
+            if result.get(kind):
+                counts[kind][result[kind]] += 1
+        checked += not (result.get('unverified') or result.get('unsupported'))
+        counts['uncertain'].update(f['reason'] for f in result['facts'] if f['status'] == 'unknown')
+        for fact in result['facts']:
+            if fact['status'] == 'contradiction':
+                parts = item['parts']
+                conflicts.append(dict(id=row['id'], cue=parts[0]['cue'], cues=[p['cue'] for p in parts], start=parts[0]['start'],
+                                      end=parts[-1]['end'], fact=fact['fact'], reason=fact['reason']))
+    return conflicts, dict(version=SOURCE_CHECK_VERSION, rows=len(texts), checked=checked, contradictions=len(conflicts),
+                           supported=checked == len(texts), **{k: dict(sorted(v.items())) for k,v in counts.items()})
 
 
 def source_audit_language_context(job, rows):
@@ -7714,6 +7805,8 @@ def repair_target_grammar(job, rows, ids, *, target_key='sv', target_language='S
                 record({'stage': 'grammar_guard', 'status': 'rejected', 'id': row['id'],
                         'before': row[target_key], 'proposed': replacements[row['id']],
                         'reason': 'Ändrat ordantal; originalraden behålls för ny slutgranskning.'})
+            repair_decisions.propose(job, target_key, row, replacements[row['id']], 'grammar')
+            repair_decisions.keep(job, target_key, row, replacements[row['id']], 'grammar_guard', 'word_count_changed')
             if proposals is not None:
                 proposals[row['id']] = replacements[row['id']]
             replacements[row['id']] = row[target_key]
@@ -8043,7 +8136,7 @@ def choose_repair_candidates(job, rows, bounded, rendered, flags, refused_keys, 
     second = {row['id']: row for row in rendered} if rendered is not None else {}
     glossary = [e['write'] for e in load_glossary(CONFIG / 'glossary.json')]
     counts = job.setdefault('_repair_candidates', {'proposals': 0, 'rejected_before_comparison': {}, 'chosen': {}})
-    result, reports = [], []
+    result, reports, beside = [], [], neighbour_sources(rows)
     for row in rows:
         if row['id'] not in ids:
             result.append(first.get(row['id'], row))
@@ -8057,11 +8150,24 @@ def choose_repair_candidates(job, rows, bounded, rendered, flags, refused_keys, 
             from translation_qa import repair_swedish_agreement, repair_swedish_passive
             local = repair_swedish_passive(repair_swedish_agreement(row['sv']))
             if local != row['sv'] and all(text != local for _,text in options):
+                offered = options
                 options = [('grammar', local), next((v for v in options if v[1]!=row['sv']),options[0])]
+                for origin, text in offered:
+                    if (origin, text) not in options and text != row['sv']:
+                        repair_decisions.propose(job, target_key, row, text, origin)
+                        repair_decisions.keep(job, target_key, row, text, 'candidate_filter', 'proposal_limit')
         chosen, report = choose_candidate(row[target_key], options, [f for f in flags if f['id'] == row['id']],
                                           refused_keys=refused_keys.get(row['id'], set()), key_of=wording_key,
                                           source=row.get('source', ''), trusted=glossary, target_key=target_key,
-                                          source_language=row.get('source_language'))
+                                          source_language=row.get('source_language'), context=beside.get(row['id'], ()))
+        decisions = report.pop('decisions')
+        eligible = {repair_decisions.digest(text) for _origin, text, why in decisions if not why}
+        for origin, text, why in decisions:
+            if why == 'unchanged' or why == 'duplicate' and repair_decisions.digest(text) in eligible:
+                continue
+            repair_decisions.propose(job, target_key, row, text, origin)
+            if why or text != chosen:
+                repair_decisions.keep(job, target_key, row, text, 'candidate_filter' if why else 'candidate_ranking', why or 'not_selected')
 
         alternatives = job.setdefault('_repair_alternatives', {})
         if chosen is not None and report.get('runner_up'):
@@ -8122,8 +8228,11 @@ def repair_flagged_translation(job, rows, flags, *, target_key='sv', target_lang
     flags = [f for f in flags if not (f.get('id') in intercepted and str(f.get('reason', '')).startswith('Intercept är'))]
     if record is not None and intercepts:
         record({'stage': 'intercept', 'changes': intercepts})
-    result = (repair_flagged_translation_split(job, rows, flags, target_key=target_key, target_language=target_language, record=record)
-              if flags else [dict(row) for row in rows])
+    if flags and STANDARD_PIPELINE and repair_batch.enabled(os.environ):
+        result = repair_batch.run(sys.modules[__name__], job, rows, flags, target_key, target_language, record)
+    else:
+        result = (repair_flagged_translation_split(job, rows, flags, target_key=target_key, target_language=target_language, record=record)
+                  if flags else [dict(row) for row in rows])
     before = {row['id']: row for row in rows}
     if target_key == 'sv':
         changed_passives = []
@@ -8144,14 +8253,22 @@ def repair_flagged_translation(job, rows, flags, *, target_key='sv', target_lang
         record({'stage': 'repair_reverted', 'ids': introduced,
                 'reason': 'rättningen införde ett fel som de fasta kontrollerna hittar; raden behåller texten från före rättningen'})
     from repair_comparison import keep_whole_groups
-    return keep_whole_groups(rows, result, [
+    reverted = keep_whole_groups(rows, result, [
         dict(before[row['id']]) if row['id'] in introduced and row['id'] in before else row
         for row in result], target_key)
+    repair_decisions.filtered(job, target_key, rows, result, reverted, 'fixed_checks', 'defect_introduced')
+    return reverted
 
 
 @performance.comparison
 def compare_repair_proposal(job, before, proposed, ids, *, target_key='sv', target_language='Swedish', record=None, refused=(), shorter=(), flags=()):
-    if not STANDARD_PIPELINE or before == proposed:
+    if before == proposed:
+        return proposed
+    if not STANDARD_PIPELINE:
+        repair_decisions.observe(job, target_key, before, proposed, 'direct')
+        for a, b in zip(before, proposed):
+            if a[target_key] != b[target_key]:
+                repair_decisions.decide(job, target_key, a, b[target_key], 'comparison', 'comparison_off', 'adopted')
         return proposed
     if (len(before)!=len(proposed) or any(
             {k:v for k,v in a.items() if k!=target_key}!={k:v for k,v in b.items() if k!=target_key}
@@ -8161,15 +8278,21 @@ def compare_repair_proposal(job, before, proposed, ids, *, target_key='sv', targ
     from repair_comparison import keep_whole_groups
     from quality_notes import dialogue_only
     unfiltered = proposed
-    proposed = [a if a[target_key] != b[target_key] and
+    repair_decisions.observe(job, target_key, before, proposed, 'direct')
+    def step(wanted, got, name, reason):
+        repair_decisions.filtered(job, target_key, before, wanted, got, name, reason)
+        return got
+    proposed = step(proposed, [a if a[target_key] != b[target_key] and
                 dialogue_only(b[target_key], a.get('source', '')) != b[target_key].strip() else b
-                for a, b in zip(before, proposed)]
+                for a, b in zip(before, proposed)], 'dialogue_filter', 'not_dialogue')
     if SV_GUARD and target_key == 'sv':
         import swedish_grammar
         # A later repair may not undo a verified inflection or introduce a new agreement error.
         locked = {item['id'] for item in job.get('grammar_checks', ()) if item['status']=='applied'}
+        wanted = proposed
         proposed = [a if a['id'] in locked or (a['sv'] != b['sv'] and ((swedish_grammar.proposals([b]) and not swedish_grammar.proposals([a])) or swedish_grammar.preserve_short_reply(a['sv'], b['sv']))) else b
                     for a,b in zip(before,proposed)]
+        step(wanted, proposed, 'grammar_lock', 'verified_inflection')
         if before == proposed:
             return before
     from translation_facts import proposal_issue, proposal_evidence
@@ -8180,18 +8303,22 @@ def compare_repair_proposal(job, before, proposed, ids, *, target_key='sv', targ
     by_id = {}
     for flag in flags:
         by_id.setdefault(flag['id'], []).append(flag)
+    beside = neighbour_sources(before)
     for a,b in zip(before,proposed):
         issue = proposal_issue(a.get('source',''), a[target_key], b[target_key],
                                by_id.get(a['id'], ()), trusted=glossary,
-                               shortening=a['id'] in shorter, target_key=target_key, source_language=a.get('source_language'))
+                               shortening=a['id'] in shorter, target_key=target_key, source_language=a.get('source_language'),
+                               context=beside[a['id']])
         if not issue and a[target_key] != b[target_key] and missing_required(by_id.get(a['id'], ()), b[target_key], target_key):
             issue = 'missing_required_fact'
         if issue and record:
             evidence = proposal_evidence(a.get('source',''), a[target_key], b[target_key],
                          by_id.get(a['id'], ()), trusted=glossary, shortening=a['id'] in shorter,
-                         target_key=target_key, source_language=a.get('source_language'))
+                         target_key=target_key, source_language=a.get('source_language'), context=beside[a['id']])
             details = {'evidence':evidence} if any(f['fact']!='rule' for f in evidence['facts']) else {}
             record(dict(stage='repair_guard', status=issue, ids=[a['id']], **details))
+        if issue:
+            repair_decisions.keep(job, target_key, a, b[target_key], 'fact_guard', issue)
         guarded.append(a if issue else b)
     proposed = guarded
     if proposed == before:
@@ -8204,8 +8331,8 @@ def compare_repair_proposal(job, before, proposed, ids, *, target_key='sv', targ
     if uncertain and record:
         record({'stage':'repair_comparison','ids':sorted(uncertain),'status':'source_unclear',
                 'approves_subtitle':False,'reason':'Osäker källa. Befintlig text behålls.'})
-    comparable = keep_whole_groups(before, unfiltered,
-        [a if a['id'] in uncertain else b for a,b in zip(before,proposed)], target_key)
+    certain = step(proposed, [a if a['id'] in uncertain else b for a,b in zip(before,proposed)], 'source_check', 'source_unclear')
+    comparable = step(certain, keep_whole_groups(before, unfiltered, certain, target_key), 'connected_edit', 'group_incomplete')
     if comparable == before:
         return before
 
@@ -8218,7 +8345,8 @@ def compare_repair_proposal(job, before, proposed, ids, *, target_key='sv', targ
                 and dialogue_only(entry['text'], a.get('source','')) == entry['text'].strip()
                 and not missing_required(by_id.get(a['id'], ()), entry['text'], target_key)
                 and not proposal_issue(a.get('source',''), a[target_key], entry['text'], by_id.get(a['id'], ()),
-                                       trusted=glossary, shortening=a['id'] in shorter, target_key=target_key, source_language=a.get('source_language'))):
+                                       trusted=glossary, shortening=a['id'] in shorter, target_key=target_key, source_language=a.get('source_language'),
+                                       context=beside[a['id']])):
             alternatives[a['id']] = entry['text']
     from repair_comparison import select_repairs
     def prepare():
@@ -8251,20 +8379,33 @@ def compare_repair_proposal(job, before, proposed, ids, *, target_key='sv', targ
         performance.add('retries')
         time.sleep(error.pause)
     allowance = job.setdefault('_extra_comparisons', {})
+    allowance.setdefault('targeted', set())
     if job.get('_budgeted_comparisons'):
         allowance = dict(allowance, reserve=reserve, wait=wait)
+    family = dict(model=shown_model_name(REVIEW_MODEL_NAME), family=text_model_family(shown_model_name(REVIEW_MODEL_NAME)),
+                  independent_families=1)
+    offered = {i: dict(by_source[i], **{target_key: text}) for i,text in alternatives.items()}
+    def compared(entry):
+        repair_decisions.comparison(job, target_key, before,
+            [offered.get(r['id'], r) for r in comparable] if entry.get('alternative') else comparable, entry)
+        if record:
+            record({**entry, **family})
+    findings = {i: concrete for i,own in by_id.items() if i in by_source and i not in uncertain and (concrete := [
+        f for f in own if f.get('category') in ('grammar','meaning','untranslated','transliteration')
+        and f.get('source_quote') and f['source_quote'] in by_source[i].get('source','')
+        and f.get('target_quote') and f['target_quote'] in by_source[i][target_key]])}
     selected = select_repairs(before,comparable,set(ids)-uncertain,key=target_key,language=target_language,
         model=REVIEW_MODEL_NAME,call=compare,cancelled=cancelled,
-        prepare=prepare,record=(lambda entry:record({**entry,'model':shown_model_name(REVIEW_MODEL_NAME),
-            'family':text_model_family(shown_model_name(REVIEW_MODEL_NAME)), 'independent_families':1}) if record else None),
+        prepare=prepare,record=compared,
         cache_scope=(shown_model_name(REVIEW_MODEL_NAME), job.get('id'), job.get('audio_track'), target_key,
                      job.get('attempt'), job.get('video_version'), job.get('model_revision'), job.get('_owner')),
         allowance=allowance,
         target_rules=LATIN_ONLY_RULE + (SWEDISH_UNITS_RULE if target_key == 'sv' else ''),
         cache=(job.setdefault('_repair_comparison_cache',{}) if job.get('model_revision')
                or not job.get('_budgeted_comparisons') else None), refused=set(refused)-uncertain,
-        **({'shorter': set(shorter)-uncertain} if shorter else {}), **({'alternatives': alternatives} if alternatives else {}))
-    return keep_whole_groups(before, unfiltered, selected, target_key)
+        **({'shorter': set(shorter)-uncertain} if shorter else {}), **({'alternatives': alternatives} if alternatives else {}),
+        **({'findings': findings} if findings else {}))
+    return step(selected, keep_whole_groups(before, unfiltered, selected, target_key), 'connected_edit', 'group_incomplete')
 
 
 @performance.timed('repair')
@@ -8284,18 +8425,27 @@ def checked_translation_repair(job, rows, flags, *, target_key='sv', target_lang
                                          target_language=target_language,record=record)
     from repair_comparison import keep_whole_groups
     unfiltered = proposed
+    repair_decisions.close(job, target_key, ids | shorter, rows, proposed, 'repair', 'not_handed_on')
+    repair_decisions.observe(job, target_key, rows, proposed, 'rewrite')
+    repair_decisions.without_proposal(job, target_key, ids | shorter, 'text_kept_by_repair')
+    def step(wanted, got, name, reason):
+        repair_decisions.filtered(job, target_key, rows, wanted, got, name, reason)
+        return got
     if budgets:
         import reading_budget
-        proposed = reading_budget.guard_mixed(rows, proposed, target_key, flags, ids & budgets.keys(), record)
+        proposed = step(proposed, reading_budget.guard_mixed(rows, proposed, target_key, flags, ids & budgets.keys(), record),
+                        'reading_budget', 'unsupported_fact')
     if shorter:
-        proposed = reading_budget.guard(sys.modules[__name__], job, rows, proposed, target_key, shorter, record)
-    proposed = keep_whole_groups(rows, unfiltered, proposed, target_key)
+        proposed = step(proposed, reading_budget.guard(sys.modules[__name__], job, rows, proposed, target_key, shorter, record),
+                        'reading_budget', 'no_measured_gain')
+    proposed = step(proposed, keep_whole_groups(rows, unfiltered, proposed, target_key), 'connected_edit', 'group_incomplete')
     selected = compare_repair_proposal(job,rows,proposed,ids | shorter, target_key=target_key,
                                        target_language=target_language,record=record,
                                        flags=flags, **({'shorter': shorter} if shorter else {}))
     if shorter:
-        selected = reading_budget.guard(sys.modules[__name__], job, rows, selected, target_key, shorter, record)
-    return keep_whole_groups(rows, unfiltered, selected, target_key)
+        selected = step(selected, reading_budget.guard(sys.modules[__name__], job, rows, selected, target_key, shorter, record),
+                        'reading_budget', 'no_measured_gain')
+    return step(selected, keep_whole_groups(rows, unfiltered, selected, target_key), 'connected_edit', 'group_incomplete')
 
 
 def repair_flagged_translation_split(job, rows, flags, *, target_key='sv', target_language='Swedish', record=None):
@@ -8308,6 +8458,7 @@ def repair_flagged_translation_split(job, rows, flags, *, target_key='sv', targe
         if len(ordered) < 2:
             if record is not None:
                 record({'stage': 'repair_failed', 'ids': ordered, 'reason': str(error)[:200]})
+            repair_decisions.without_proposal(job, target_key, ordered, 'repair_failed')
             return [dict(row) for row in rows]
         first = set(ordered[:len(ordered) // 2])
         if record is not None:
@@ -8467,6 +8618,10 @@ def repair_flagged_translation_once(job, rows, flags, *, target_key='sv', target
         if repeated and not attempt:
             if record is not None:
                 record({'stage': 'refused_again', 'ids': repeated})
+            for row, item in zip(targets, ordered):
+                if row['id'] in repeated and item[target_key] != row[target_key]:
+                    repair_decisions.propose(job, target_key, row, item[target_key], 'whole_row')
+                    repair_decisions.keep(job, target_key, row, item[target_key], 'whole_row', 'refused_before')
             request['system'] = (base_system + ' The previous answer returned wording that was already refused for id(s) '
                                  + ', '.join(str(row_id) for row_id in repeated) + '. Write those lines differently.')
             if not copied:
@@ -8483,6 +8638,10 @@ def repair_flagged_translation_once(job, rows, flags, *, target_key='sv', target
                 record({'stage': 'copied_reason_accepted',
                         'copied': [{'id': row_id, 'phrase': phrase} for row_id, phrase in copied]})
             break
+        for row, item in zip(targets, ordered):
+            if row['id'] in {row_id for row_id, _ in copied} and item[target_key] != row[target_key]:
+                repair_decisions.propose(job, target_key, row, item[target_key], 'whole_row')
+                repair_decisions.keep(job, target_key, row, item[target_key], 'whole_row', 'copied_reason')
         request['system'] = (request['system'] + ' The previous answer copied wording from a reviewer remark ('
                              + '; '.join(f'id {row_id}: "{phrase}"' for row_id, phrase in copied)
                              + '). That wording is NOT an approved translation: write those lines again '
@@ -8511,12 +8670,12 @@ def generalist_clips(job):
 
 
 def read_prior_source_disputes(job, rows, media):
-    from source_disputes import prior_disputes
+    from source_disputes import settle
     try:
-        return prior_disputes(job, rows, media, DATABASE, SOURCE_TRANSCRIPTS)
+        return settle(job, rows, media, DATABASE, SOURCE_TRANSCRIPTS)
     except sqlite3.Error as error:
         print(f'VARNING: tidigare ljudanmärkningar kunde inte läsas för jobb {job["id"]}: {error}', flush=True)
-        return {}
+        return job.get('prior_source_disputes') or {}
 
 
 def generalist_note(job, rows):
@@ -8579,22 +8738,11 @@ def collect_doubtful_rows(job, translated):
     doubtful += unsettled_reading_rows(job, translated, {item.get('id') for item in doubtful})
     if STANDARD_PIPELINE:
         doubtful += generalist_doubtful_rows(job, translated, {item.get('id') for item in doubtful})
-        previous = job.get('prior_source_disputes') or {}
-        listed = {item['id']: item for item in doubtful}
-        for row in translated:
-            row_id = row['id']
-            if row_id not in previous:
-                continue
-            previous_job = previous[row_id]
-            reason = f'Läsarna hörde olika ord i samma originalljud i jobb {previous_job}. Ingen ny ljudkontroll har rett ut skillnaden.'
-            if row_id in listed:
-                entry = listed[row_id]
-                entry['reason'] = ' '.join(filter(None, (entry.get('reason'), reason)))
-            else:
-                entry = {'id': row_id, 'start': row['start'], 'end': row['end'],
-                         'source': row['source'], 'sv': row.get('sv', ''), 'reason': reason}
-                doubtful.append(entry)
-            entry['source_dispute_job_id'] = previous_job
+
+        import seam_reread
+        import source_disputes
+        source_disputes.add_entries(job, translated, doubtful, (SOURCE_UNCLEAR_REASON, SOURCE_UNCLEAR_NOT_READ_REASON))
+        seam_reread.add_entries(job, translated, doubtful, confirmed)
     for row in translated:
         if row.get('pause_word_uncertain'):
             reason = 'Specialistens omläsning kring en paus kunde inte bekräfta alla ord och deras placering.'
@@ -8628,9 +8776,15 @@ def save_doubtful_report(job, media, rows, no_speech=None, *, source_rows=(), ga
     if transition_report:
         from doubtful_report import switch_rows
         transition_report = switch_rows(transition_report, source_rows)
+    plan = job.get('language_reader_plan') or {}
+    forced = plan.get('forced_language') or {}
+    language_counts = {k: forced[k] for k in ('checked', 'confirmed', 'unconfirmed', 'conflict', 'skipped') if k in forced}
+    if forced.get('unavailable'):
+        language_counts['unavailable'] = 1
     # Audio without subtitle text is listed separately from doubtful subtitle rows.
     # Keep the compact summary first so the queue can read a bounded prefix.
     temporary.write_text(json.dumps({'review_counts': job.get('review_counts', {}),
+                                     'target_outcomes': job.get('target_outcomes', {}),
                                      'job_id': job['id'], 'media_name': Path(media).name, 'created_at': stamp(), 'rows': rows,
                                      'translation_blocked': job.get('translation_blocked', {}),
                                      'rejected_segments': job.get('rejected_segments', []),
@@ -8641,6 +8795,8 @@ def save_doubtful_report(job, media, rows, no_speech=None, *, source_rows=(), ga
                                      'reading_shortages': job.get('reading_shortages', {}),
                                      'reading_summary': job.get('reading_summary', {}),
                                      'export_checks': job.get('export_checks', {}),
+                                     'untimed_words': len(plan.get('untimed_words') or []),
+                                     'forced_language': language_counts,
                                      'speech_risks': (job.get('language_reader_plan') or {}).get('residual_speech',{}),
                                      'utterance_boundaries': (job.get('language_reader_plan') or {}).get('utterance_boundaries',{}),
                                      'reading_576': {key: data['reading_576'] for key, data in
@@ -8816,16 +8972,15 @@ def display_times(job, rows, context, target_key):
     guards = [item for item in plan.get('weak_checks', []) if item.get('mode') == 'apply' and item.get('status') != 'applied']
     if (plan.get('weak_speech') or {}).get('mode') == 'apply':
         guards.extend(plan.get('gap_warnings') or [])
+
+    from speech_timing import readable_times
+    padded, changes, notes = readable_times(rows, spans, context['duration'], target_key, guards=guards, redivision=REDIVIDE)
     if REDIVIDE:
-        from speech_timing import redivide_with_reasons
-        rows, notes = redivide_with_reasons(rows, spans, context['duration'], target_key=target_key)
-        by_id = {r['id']:r for r in rows}
+        by_id = {r['id']:r for r in padded}
         keep_display_result(job, target_key, 'division_notes',
                             [dict(id=n['ids'][0],start=by_id[n['ids'][0]]['start'],
                                   end=by_id[n['ids'][1]]['end'],status=n['outcome'],reason=n['reason'] or '')
                              for n in notes if len(n['ids'])==2 and all(i in by_id for i in n['ids'])])
-    padded, changes = pad_reading_time(rows, [*spans, *guards], context['duration'],
-                                       target_key=target_key, readable=True)
     by_id = {r['id']: r for r in padded}
     # Doubtful rows belong to the main subtitle; another target's display ends must not move them.
     for item in (job.get('doubtful_rows') or ()) if target_key == primary_target(job) else ():
@@ -8981,6 +9136,11 @@ def record_review(job, payload, before, rows, target_key):
                        and r.get('code') in REVIEW_ERROR_CODES)
     comparisons = Counter(code for step in payload.get('repair_steps',()) if step.get('stage')=='repair_comparison'
                           for code in (step.get('outcomes') or {}).values())
+
+    comparisons -= Counter(code for step in payload.get('repair_steps',()) if step.get('stage')=='repair_comparison'
+                           for code in (step.get('replaces') or {}).values())
+    ledger = repair_decisions.settle_review(job, target_key, rows)
+    batched = (job.pop('_repair_batch', None) or {}).get(target_key)
     proposals = job.pop('_repair_candidates',{})
     job.pop('_repair_alternatives',None)
 
@@ -8988,9 +9148,13 @@ def record_review(job, payload, before, rows, target_key):
     facts = final_fact_check(rows, target_key)
     guarded = Counter(step.get('status') for step in payload.get('repair_steps',()) if step.get('stage')=='repair_guard')
     alternative = sum(1 for step in payload.get('repair_steps',()) if step.get('stage')=='repair_comparison' and step.get('alternative'))
-    if refusals or comparisons or proposals or facts['findings'] or facts['unsupported_precision'] or guarded:
+    if refusals or comparisons or proposals or facts['findings'] or facts['unsupported_precision'] or facts['uncertain'] or guarded or ledger or batched:
         summary = dict(refusals=dict(refusals),outcomes=dict(comparisons),**proposals)
         summary['facts'] = facts
+        if ledger:
+            summary['ledger'] = ledger
+        if batched:
+            summary['repair_batch'] = batched
         if guarded:
             summary['guarded'] = dict(guarded)
             summary['fact_reasons'] = dict(Counter(f['reason'] for step in payload.get('repair_steps',())
@@ -9013,6 +9177,8 @@ def record_review(job, payload, before, rows, target_key):
         remember(job,payload,rows,target_key)
     from review_evidence import remember as remember_evidence
     remember_evidence(job, payload['reviews'], rows, target_key)
+    from target_outcome import version
+    job.setdefault('_review_text', {})[target_key] = version(rows, target_key)
     payload['review_counts'] = counts
     job.setdefault('review_counts', {})[target_key] = counts
     job.setdefault('review_findings', {})[target_key] = [dict(flag) for flag in findings]
@@ -9031,6 +9197,7 @@ def review_light(job, rows, mode, *, target_key='sv', target_language='Swedish')
         os.replace(temporary, target)
     before = [dict(row) for row in rows]
     save()
+    repair_decisions.reset(job, target_key)
     try:
         from quality_notes import check_rows, require_clean
         check_rows(sys.modules[__name__], job, rows, payload, target_key=target_key, target_language=target_language)
@@ -9065,6 +9232,9 @@ def review_light(job, rows, mode, *, target_key='sv', target_language='Swedish')
             except (SourceQualityError, TranslationReviewResponseError) as error:
                 payload['review_error'] = str(error).removeprefix('Den svenska undertexten underkändes innan någon SRT skrevs: ')
             flags = [flag for review in payload['reviews'] for flag in review.get('flags', [])]
+
+            from target_repeats import requests as repeated_words
+            repeats = repeated_words(rows, target_key, known=flags)
             from review_evidence import bind
             bind(flags, before, target_key, confirmed=[e['write'] for e in load_glossary(CONFIG / 'glossary.json')] if flags else [])
             spoken = set(job.get('spoken_swedish_ids') or ()) if target_key == 'sv' else set()
@@ -9073,7 +9243,7 @@ def review_light(job, rows, mode, *, target_key='sv', target_language='Swedish')
             spoken.difference_update(r['id'] for r in rows if 'translation_origins' in r or job.get('_budgeted_comparisons'))
             spoken.update(r['id'] for r in rows if protected_original(r, target_key))
             unreviewed = {item['id'] for item in payload.get('recovery', {}).get('missing', ())}
-            repair = [flag for flag in flags if flag['id'] not in spoken | unreviewed and flag.get('category') != 'source_uncertain']
+            repair = [flag for flag in [*flags, *repeats] if flag['id'] not in spoken | unreviewed and flag.get('category') != 'source_uncertain']
             payload['reviewed_flags'] = sorted({flag['id'] for flag in flags})
             import reading_budget
             if recovery.transport_stopped.is_set():
@@ -9089,17 +9259,34 @@ def review_light(job, rows, mode, *, target_key='sv', target_language='Swedish')
                 def record_step(step):
                     performance.add('repairs')
                     payload['repair_steps'].append(step)
-                candidate = checked_translation_repair(job, rows, repair, target_key=target_key, target_language=target_language,
-                                                       record=record_step, **({'budgets': budgets} if budgets else {}))
+
+                flagged = {flag['id'] for flag in repair}
+                mixed = {i: n for i, n in budgets.items() if i in flagged}
+                candidate = rows
+                if repair:
+                    candidate = checked_translation_repair(job, rows, repair, target_key=target_key, target_language=target_language,
+                                                           record=record_step, **({'budgets': mixed} if mixed else {}))
+                pure = {i: n for i, n in budgets.items() if i not in flagged}
+                if repair and any(a[target_key] != b[target_key] for a, b in zip(rows, candidate)):
+                    pure = reading_budget.plan(sys.modules[__name__], job, candidate, target_key, payload, spoken | flagged)
+                candidate, short_stats = reading_budget.shorten(sys.modules[__name__], job, candidate, pure,
+                                                                target_key, target_language, record_step)
+                budgets = {**mixed, **pure}
                 if budgets:
                     changed = {a['id'] for a,b in zip(rows,candidate) if a[target_key] != b[target_key]}
                     payload['reading_budget'] = dict(requested=len(budgets), changed=len(changed & budgets.keys()),
-                                                     unchanged=len(budgets.keys() - changed))
-                    job.setdefault('reading_budget', {})[target_key] = payload['reading_budget']
+                                                     unchanged=len(budgets.keys() - changed), mixed=len(mixed),
+                                                     possible_ms=payload.get('budget_possible', {}).get('ms', 0), **short_stats)
                     performance.add('trial_short_changed', len(changed & budgets.keys()))
                 payload['repair_attempts'] = 1
                 rows[:] = candidate
                 payload['rows'] = rows
+            if payload.get('budget_excluded'):
+
+                payload.setdefault('reading_budget', dict(requested=0, changed=0, unchanged=0))['excluded'] = dict(
+                    Counter(entry['reason'] for entry in payload['budget_excluded']))
+            if payload.get('reading_budget'):
+                job.setdefault('reading_budget', {})[target_key] = payload['reading_budget']
         from translation_qa import outstanding_findings
         require_clean(sys.modules[__name__], rows, target_key)
         payload['deterministic_flags'] = deterministic_flags(rows, target_key)
@@ -9156,6 +9343,7 @@ def review_and_save_translation(job, rows, *, target_key='sv', target_language='
         os.replace(temporary, target)
     before = [dict(row) for row in rows]
     save()
+    repair_decisions.reset(job, target_key)
     try:
         quality_error = None
         # A name is written the way the file itself writes it, before anyone reviews the lines.
@@ -9380,6 +9568,14 @@ def review_and_save_translation(job, rows, *, target_key='sv', target_language='
         # Also run the final check on the no-flags path, before marking it usable.
         settle([], rows)
         require_clean(sys.modules[__name__], rows, target_key)
+
+        from sentence_facts import finding
+        unchanged = {a['id']: b for a, b in zip(before, rows) if a[target_key] == b[target_key]}
+        listed = {item['id'] for item in payload.get('doubtful', ())}
+        disputed = [dict(finding(flag, unchanged[flag['id']], target_key), review_disagreement=True) for flag in repair_flags
+                    if flag['id'] in unchanged and flag['id'] not in listed]
+        if disputed:
+            payload['open_findings'] = [*payload.get('doubtful', ()), *disputed]
         record_review(job, payload, before, rows, target_key)
         context = job.get('reading_context') or {}
         reading_coverage(job, context, payload, target_key)
@@ -10911,32 +11107,45 @@ def write_srt(job, media, rows, *, target_key='sv'):
         from subtitle_layout import parse_srt
         parsed = parse_srt(candidate)
         from review_evidence import recheck
-        # Match the actual serialized text to its sole source owner. Do
-        # not treat uncertain speech or split screens as verified evidence.
-        by_id = {r['id']:r for r in originals}
-        counts = Counter(i for ids in owners for i in ids)
-        conflicts = []
-        for n, (ids, cue) in enumerate(zip(owners, parsed), 1):
-            if len(ids)!=1 or counts[ids[0]]!=1:
-                continue
-            row = by_id.get(ids[0]) or {}
-            if acoustic_amount_check(row,cue[2],target_key)['status']=='contradiction':
-                conflicts.append(dict(id=ids[0],cue=n,start=cue[0],end=cue[1]))
+        from sentence_facts import owner_texts
+
+
+        texts = owner_texts(originals, target_key, parsed, owners)
+        conflicts, check['facts'] = written_fact_check(originals, texts, target_key)
         if conflicts:
             from review_recovery import restore
-            if restore(job, rows, target_key, conflicts, acoustic_amount_check):
+            wanted, beside = {}, neighbour_sources(rows, 1)
+            for c in conflicts:
+                wanted.setdefault(c['id'], set()).add(c['fact'])
+            def settles(row, text, key):
+                result = acoustic_fact_check(row, text, key, beside[row['id']])
+                right = {f['fact'] for f in result['facts'] if f['status'] == 'consistent'}
+                if result['status'] == 'contradiction' or row['id'] not in wanted:
+                    return result
+                return dict(result, status='consistent' if wanted[row['id']] <= right else 'unknown')
+            if restore(job, rows, target_key, conflicts, settles):
+                repair_decisions.settle_export(job, target_key, reverted=job['review_reverted'][target_key],
+                                               reason=conflicts[0]['reason'])
                 if target_key == primary_target(job):
                     job['doubtful_rows'] = doubtful_rows(job['review_findings'][target_key],rows,target_key)
                 return write_srt(job, media, rows, target_key=target_key)
-            check.update(blocked=1,reason='amount_contradiction',conflicts=conflicts)
-            message = 'Ett entydigt värde i sluttexten motsäger verifierad källa. Befintlig fil bevaras.'
+            amount = any(c['fact'] == 'amount' for c in conflicts)
+            check.update(blocked=1,reason='amount_contradiction' if amount else 'fact_contradiction',conflicts=conflicts)
+            message = ('Ett entydigt värde' if amount else 'En entydig uppgift') + ' i sluttexten motsäger verifierad källa. Befintlig fil bevaras.'
         else:
-            recheck(job, originals, target_key, owners, parsed)
+
+            recheck(job, originals, target_key, [(t['id'],) if t['text'] else (t['id'], t['id']) for t in texts],
+                    [(None, None, t['text'] or '') for t in texts])
+            if STANDARD_PIPELINE:
+                import source_disputes
+                source_disputes.mark_cues(job, target_key, owners)
             gaps = {r['id']:r for r in job.get('review_gaps',{}).get(target_key,())}
             for n, ids in enumerate(owners,1):
                 for i in ids:
                     if i in gaps:
                         gaps[i].setdefault('cues', []).append(n)
+    from target_outcome import prepare
+    decision = prepare(job, rows, target_key, check)
     job.setdefault('export_checks', {})[target_key] = check
     if readable_display() and duration and not empty:
         import reading_budget
@@ -10946,14 +11155,12 @@ def write_srt(job, media, rows, *, target_key='sv'):
         except (ValueError, KeyError, TypeError, OverflowError, IndexError, AttributeError):
             audit = dict(version=reading_budget.REPORT_VERSION, target=target_key, status='invalid_layout')
         keep_display_result(job, target_key, 'reading_576', audit)
-        if audit.get('status')=='measured' and (job.get('language_reader_plan') or {}).get('residual_speech'):
-            performance.add('risk_'+target_key+'_balanced',audit.get('balance',{}).get('rows',0))
-            performance.add('risk_'+target_key+'_short',audit.get('published',{}).get('short',0))
     for metric in ('extreme','blocked','rejected','minimum_ms','characters_ms'):
         if metric in check:
             display_counter(job, target_key, 'export_'+metric, check[metric])
     if check['blocked']:
         job.setdefault('file_outcomes', {})[target_key] = 'blocked'
+        repair_decisions.settle_export(job, target_key, state='blocked')
         if target_key == primary_target(job):
             try:
                 save_doubtful_report(job, media, job.get('doubtful_rows') or [], source_rows=rows)
@@ -10967,9 +11174,18 @@ def write_srt(job, media, rows, *, target_key='sv'):
             if isinstance(count, int):
                 display_counter(job, target_key, 'layout_' + kind, count)
     update_job(job['id'], 'writing', 98, f'Sparar den nya {suffix}-filen')
-    output = publication.publish(DATABASE, job, media, target_key, candidate, len(cues), JobCancelled)
+    try:
+        output = publication.publish(DATABASE, job, media, target_key, candidate, len(cues), JobCancelled)
+    except ValueError:
+        if decision.get('phase') == 'computed' and decision.get('grade') == 'rejected':
+            job.setdefault('file_outcomes', {})[target_key] = 'blocked'
+            repair_decisions.settle_export(job, target_key, state='blocked')
+            if target_key == primary_target(job):
+                save_final_report(job, media, job.get('doubtful_rows') or [], source_rows=rows)
+            raise ExportQualityError('En tidigare verifierad undertext skyddades mot en osäkrare version.') from None
+        raise
     info = job.get('review_counts', {}).get(target_key, {})
-    remarks = info.get('remaining') or (info.get('state') != 'off' and info.get('missing'))
+    remarks = decision['grade'] == 'uncertain' or info.get('remaining') or (info.get('state') != 'off' and info.get('missing'))
     job.setdefault('file_outcomes', {})[target_key] = 'remarks' if remarks else 'saved'
     try:
         _describe_written(job, target_key, output, candidate, visible, limits, originals, owners)
@@ -10979,6 +11195,18 @@ def write_srt(job, media, rows, *, target_key='sv'):
     else:
         note_report_error(job, target_key)
     return output
+
+
+def write_primary(job, media, translated):
+
+
+    job['_source_doubts'] = len(collect_doubtful_rows({**job, 'doubtful_rows': []}, translated))
+    output = write_srt(job, media, translated)
+    doubtful = collect_doubtful_rows(job, translated)
+    if STANDARD_PIPELINE:
+        import source_disputes
+        source_disputes.describe_cues(job, doubtful, primary_target(job))
+    return output, doubtful
 
 
 def save_final_report(job, *args, **values):
@@ -10995,14 +11223,26 @@ def note_report_error(job, target_key, error=None):
         job.setdefault('report_errors', {})[target_key] = type(error).__name__
         print(f'VARNING: rapporten för {target_key} blev inte klar ({type(error).__name__}).', flush=True)
     try:
-        publication.report_result(DATABASE, job['id'], target_key, type(error).__name__ if error is not None else None)
+        decision = job.get('target_outcomes', {}).get(target_key)
+        if decision and decision.get('phase') != 'verified':
+            return
+        publication.report_result(DATABASE, job['id'], target_key, type(error).__name__ if error is not None else None,
+                                  attempt=(decision or {}).get('attempt'))
     except sqlite3.Error as failure:
         print(f'VARNING: rapportläget kunde inte sparas ({type(failure).__name__}).', flush=True)
 
 
 def _describe_written(job, target_key, output, candidate, visible, limits, originals, owners):
     from speech_timing import written_evidence
-    written = output.read_text(encoding='utf-8')
+    raw = output.read_bytes()
+    receipt = job.get('target_outcomes', {}).get(target_key) or {}
+    if receipt and (receipt.get('phase') != 'verified' or hashlib.sha256(raw).hexdigest() != receipt.get('sha')
+                    or raw != candidate.encode('utf-8')):
+        raise ValueError('Undertexten stämmer inte med publiceringskvittot.')
+    written = raw.decode('utf-8').replace('\r\n', '\n')
+    if (job.get(repair_decisions.STORE) or {}).get(target_key):
+        from subtitle_layout import parse_srt
+        repair_decisions.settle_export(job, target_key, **repair_decisions.read_back(parse_srt(written), owners))
     findings = job.get('review_findings', {}).get(target_key, [])
     job.setdefault('reading_shortages', {})[target_key] = written_evidence(written, visible, target_key, findings)
     reasons = {item['cue']: item['reason'] for item in limits if item.get('deficit_seconds')}
@@ -11013,6 +11253,12 @@ def _describe_written(job, target_key, output, candidate, visible, limits, origi
         from residual_speech import record_export
         record_export(job,target_key,originals,owners,written==candidate.replace('\r\n','\n'))
         metrics, times = written_metrics(written)
+        audit = job.get('display_report', {}).get(target_key, {}).get('reading_576', {})
+        if audit.get('status') == 'measured' and receipt.get('phase') == 'verified':
+            audit['published'] = dict(metrics, sha256=receipt['sha'], attempt=receipt['attempt'])
+            if (job.get('language_reader_plan') or {}).get('residual_speech'):
+                performance.add('risk_'+target_key+'_balanced', audit.get('balance', {}).get('rows', 0))
+                performance.add('risk_'+target_key+'_short', metrics.get('short', 0))
         job.setdefault('reading_summary', {})[target_key] = metrics
         keep_display_result(job, target_key, '_written_cue_times', times)
         keep_display_result(job, target_key, 'written_metrics', metrics)
@@ -11191,6 +11437,8 @@ class SequentialASRModels:
             performance.add('primary_transfer_declined')
         if reuse and self.active is not None and self.active_settings == settings:
             performance.add('reuses')
+            if getattr(self, 'reader_group', None) and self.reader_group[1] > 1 and self.reader_group[2] == id(self.active):
+                performance.add('trial_reader_hits')
             performance.reused(args[0] if args else '')
             return self.wrap(self.active)
         self.release_whisper('switch')
@@ -11296,8 +11544,8 @@ def cloud_hardware_label(device, job):
 
 def work(job, model, device, health, *, asr_label='Whisper large-v3'):
     job.pop('_extra_checks', None)
-    for key in ('_voice_preview','export_checks','reading_576','reading_shortages','reading_summary','reading_budget','display_report',
-                'review_decisions','_repair_candidates','_repair_alternatives','_repair_comparison_cache','_reviewed_578','_export_baseline','_note_attempts','review_gaps','review_reverted','file_outcomes','rejected_segments','translation_blocked'):
+    for key in ('target_outcomes','_source_doubts','_review_text','_voice_preview','export_checks','reading_576','reading_shortages','reading_summary','reading_budget','display_report',
+                'review_decisions','_repair_decisions','_repair_batch','_repair_candidates','_repair_alternatives','_repair_comparison_cache','_short_form_cache','_reviewed_578','_export_baseline','_note_attempts','review_gaps','review_reverted','file_outcomes','rejected_segments','translation_blocked'):
         job.pop(key, None)
     if not STANDARD_PIPELINE or word_check.MODE == 'off':
         return _work(job, model, device, health, asr_label=asr_label)
@@ -11428,7 +11676,7 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
     save_source_transcript(job, media, translated, hardware_name, asr_name, source_choices=source_choices,
                            verified_edits=reviewed)
     job['_english_requested'] = include_english_subtitle()
-    output = write_srt(job, media, translated)
+    output, doubtful = write_primary(job, media, translated)
     translation_session.discard(sys.modules[__name__], job, 'sv')
     performance.milestone('srt_ms')
     skipped = job.get('qwen_skipped_windows', [])
@@ -11465,7 +11713,6 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
     corrected = [item for item in job.get('reread_rows') or [] if item.get('applied') is True or (item.get('vote') or {}).get('applied') is True]
     if corrected:
         note += f' · {len(corrected)} källrad{"" if len(corrected) == 1 else "er"} rättades efter omläsning av ljudet'
-    doubtful = collect_doubtful_rows(job, translated)
     from language_evidence import no_speech_clips
     no_speech = no_speech_clips((job.get('language_routing') or {}).get('units') or []) if STANDARD_PIPELINE else []
     from doubtful_report import (english_gap_note, english_gaps_with_speech, gap_word_note, gap_words_for_report,
@@ -11507,10 +11754,9 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
         # failure must never undo or fail the Swedish result that already
         # succeeded and was written above.
         try:
-            if existing_targets(media, 'en'):
-                raise FileExistsError('Befintlig engelsk undertext skyddades.')
-            # An open English conflict is only the English target's concern. Do not translate what cannot be saved.
-            publication.language_settled(DATABASE, media, 'en')
+
+
+            publication.language_ready(DATABASE, job, media, 'en')
             update_job(job['id'], 'translating', 98, f'Svensk text klar · engelska 0 av {len(rows)}',
                        model=f'Engelsk översättning med {active_gemma_models()[0]}')
             MODEL_JOB.phase = 'english_translation'
@@ -11524,8 +11770,9 @@ def _work(job, model, device, health, *, asr_label='Whisper large-v3'):
             write_srt(job, media, english_rows, target_key='en')
             translation_session.discard(sys.modules[__name__], job, 'en')
             note += ' · engelsk undertext skapad'
-        except FileExistsError:
-            note = ' · engelsk undertext fanns redan' + note
+        except FileExistsError as error:
+            kept = str(error) if isinstance(error, publication.LanguageKept) else 'engelsk undertext fanns redan'
+            note = f' · {kept}{note}'
         except JobCancelled:
             raise
         except (SourceQualityError, RuntimeError, ValueError, OSError, sqlite3.Error) as error:
@@ -11915,7 +12162,7 @@ def main():
             MODEL_JOB.device = device
             work_with_swedish_safety_net(job, model, device, health)
         except JobCancelled as error:
-            end_job(job['id'], 'cancelled', str(error))
+            end_job(job['id'], 'cancelled', end_message(job, error))
             quietly('hardware', show_idle)
         except TranslationQualityError as error:
             end_job(job['id'], 'quality_failed', str(error))
@@ -11954,14 +12201,14 @@ def main():
                 end_job(job['id'], 'quality_failed', str(error))
                 quietly('hardware', show_idle)
         except Exception as error:
-            message = str(error) or error.__class__.__name__
+            message = end_message(job, error)
             end_job(job['id'], 'failed', message)
             quietly('hardware', show_idle, message)
         finally:
             if _CONTROL:
                 _CONTROL.busy=False
                 if job.get('_cloud_generation'):
-                    release_lease(job)
+                    quietly('lease', release_lease, job)
             quietly('performance', performance.change, 'cleanup')
             quietly('primary', close_unclaimed_primary)
             quietly('models', finish_model_job, job['id'])
@@ -11986,14 +12233,19 @@ def watch_track(job):
     def report(state):
         job['cloud_operation']={key:state[key] for key in ('state','phase','stalled_seconds','elapsed_seconds')
                                 if key in state and type(state[key]) in (int,float,str)}
-    def warning(text):
-        print(text,flush=True)
+    def blocked(reason):
+        _CONTROL.unsafe.set()
+        job['_cloud_fault']='Molnservern är spärrad för fler jobb: avbrottet kunde inte bekräftas där.'
+    def store(text):
         with contextlib.closing(sqlite3.connect(DATABASE,timeout=3)) as db,db:
             db.execute("UPDATE subtitle_jobs SET message=? WHERE id=? AND status='transcribing'",(text[:300],job['id']))
+    def warning(text):
+        print(text,flush=True)
+        quietly('cloud-warning',store,text)
     return cloud_operation.watch(check=lambda: check_cancelled(job['id']),
                                  attempt=f"{job['_cloud_generation']}:{job['id']}:{job['_claimed_at']}",
                                  on_status=report,on_warning=warning,
-                                 on_unusable=lambda reason: _CONTROL.unsafe.set())
+                                 on_unusable=blocked)
 
 
 def run_worker():

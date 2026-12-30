@@ -349,22 +349,47 @@ def subtitle_text(content):
     return text.replace('\r\n', '\n')
 
 
-def mark_in_library(database, media_path):
+def _fetched_track(media, item, video=None):
+    import stat
+    from file_generation import content_proof
+    from subtitle_publication import video_id
+    target = target_path(media)
+    version, film, track = video_id(media), media.lstat(), target.lstat()
+    if not stat.S_ISREG(track.st_mode) or not track.st_size or (video and video != version):
+        return None
+    if track.st_ctime_ns < film.st_ctime_ns:
+        return None
+    if item.get('video_id') not in (None, version):
+        return None
+    if item.get('video_ctime_ns') not in (None, film.st_ctime_ns) and item.get('content_proof') != content_proof(media):
+        return None
+    return target.name, {'file': video_id(target), 'video': version, 'ctime_ns': track.st_ctime_ns}
+
+
+def mark_in_library(database, media_path, *, video=None):
     import contextlib
     import sqlite3
+    from subtitle_paths import isolated
+    if isolated():
+        return False
     try:
+        media = Path(media_path)
         with contextlib.closing(sqlite3.connect(database, timeout=10)) as connection, connection as db:
+            db.execute('BEGIN IMMEDIATE')
             row = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
-            if not row:
-                return
-            library = json.loads(row[0])
-            for item in library.get('items') or []:
-                if item.get('path') == str(media_path):
-                    item['opensub_sv_exists'] = True
-                    db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_scan', ?)", (json.dumps(library),))
-                    return
-    except (sqlite3.Error, ValueError, TypeError):
-        return
+            library = json.loads(row[0]) if row else {}
+            item = next((item for item in library.get('items') or [] if item.get('path') == str(media_path)), None)
+            found = _fetched_track(media, item, video) if item else None
+            if not found:
+                return False
+            name, entry = found
+            item['opensub_sv_exists'] = True
+            item['sidecar_langs'] = sorted({*(item.get('sidecar_langs') or ()), 'sv'})
+            item.setdefault('sidecar_versions', {})[name] = entry
+            db.execute("UPDATE metadata SET value=? WHERE key='library_scan'", (json.dumps(library),))
+            return True
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return False
 
 
 def target_path(media_path):

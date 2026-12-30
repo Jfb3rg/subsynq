@@ -2,14 +2,15 @@ from pathlib import Path
 
 import boundary_words
 import gap_ledger
-from language_readers import timed_rows
-from reader_timing import align_result
+from language_readers import offsets_hold, refresh_text_offsets, timed_rows
+from reader_timing import align_result, isolate_untimed
 from language_regions import fitting_rows, unread_speech_regions
 from source_judge import complete_cut_off_rows
 from translation_qa import source_is_cut_off
 import unread_reuse
 
-MINIMUM_CLIP_SECONDS = .1          # less audio than this holds no word any reader can time
+SHARED_WORD_SECONDS = .25
+MINIMUM_CLIP_SECONDS = .1
 
 
 def timed_completion(fragment, candidates, rows):
@@ -21,6 +22,59 @@ def timed_completion(fragment, candidates, rows):
         for text, r in options.items()]}
     _, completed = complete_cut_off_rows([r for r in (earlier, original, later) if r is not None])
     return options[completed[0]['to']] if completed else None
+
+
+def anchored_rows(dropped, taken):
+    from source_units import comparison
+    result, reasons = [], []
+    for row in dropped:
+        words, start, end = row.get('asr_words') or [], row['start'], row['end']
+        near = [r for r in taken if r['end'] > start - SHARED_WORD_SECONDS and r['start'] < end + SHARED_WORD_SECONDS]
+        if not words or not offsets_hold(row):
+            reasons.append('unknown_text_position')
+            continue
+        if any(not r.get('asr_words') for r in near):
+            reasons.append('neighbour_untimed')
+            continue
+        theirs = sorted((w for r in near for w in r['asr_words']), key=lambda w: (w['start'], w['end']))
+        middle, used, runs, fresh, reason = (lambda w: (w['start'] + w['end']) / 2), set(), [], True, None
+        for word in words:
+            same = [w for w in theirs if id(w) not in used and comparison(w['text']) and comparison(w['text']) == comparison(word['text'])
+                    and (max(w['start'], word['start']) < min(w['end'], word['end'])
+                         or abs(middle(w) - middle(word)) <= SHARED_WORD_SECONDS)]
+            if same:
+                used.add(id(min(same, key=lambda w: abs(middle(w) - middle(word)))))
+                fresh = True
+            elif any(max(w['start'], word['start']) < min(w['end'], word['end']) for w in theirs):
+                reason = 'neighbour_disagrees'
+                break
+            else:
+                if fresh:
+                    runs.append([])
+                runs[-1].append(word)
+                fresh = False
+        if reason is None and not runs:
+            reason = 'already_present'
+        if reason is None and any(w['end'] <= w['start'] for run in runs for w in run):
+            reason = 'no_own_anchor'
+        new = [] if reason else [_part_of(row, run) for run in runs]
+        if new:
+            fit, crowded = fitting_rows(new, [*taken, *result])
+            if crowded:
+                new, reason = [], 'no_room'
+        result.extend(new)
+        if reason:
+            reasons.append(reason)
+    return result, reasons
+
+
+def _part_of(row, words):
+    import hashlib
+    text = row['source'][words[0]['source_start']:words[-1]['source_end']]
+    part = {**row, 'source': text, 'start': round(words[0]['start'], 3), 'end': round(words[-1]['end'], 3),
+            'asr_words': [dict(w) for w in words], 'shared_words_left_to_neighbour': len(row['asr_words']) - len(words)}
+    part['asr_source_sha256'] = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    return refresh_text_offsets(part)
 
 
 def read_unread_speech(worker, job, media, models, device, audio, units, rows, plan, folder, total):
@@ -50,6 +104,7 @@ def read_unread_speech(worker, job, media, models, device, audio, units, rows, p
                 attempts.append({**region, 'start': start, 'end': end, 'extended_context': True})
             run.plan_region(attempts)
             kept = []
+            open_reason = None
             fragment = None
             proposal = None
             for position, attempt in enumerate(attempts):
@@ -71,9 +126,16 @@ def read_unread_speech(worker, job, media, models, device, audio, units, rows, p
                     run.begin()
                     record['reading'] = worker.read_language_region(job, media, models, device, attempt, clip, pcm_source=audio)
                     run.read_done(attempt)
-                    reading = align_result(worker, job, models, device, attempt, clip, record['reading'])
                     edges = {}
-                    decoded = timed_rows(reading, attempt, edges=edges)
+                    try:
+                        reading = align_result(worker, job, models, device, attempt, clip, record['reading'])
+                        decoded = timed_rows(reading, attempt, edges=edges)
+                    except ValueError as error:
+
+                        reading = isolate_untimed(job, attempt, record['reading'], getattr(error, 'partial', None))
+                        if reading is None:
+                            raise
+                        decoded = timed_rows(reading, attempt, edges=edges)
                     if decoded:
                         worker.validate_episode_segments(decoded)
                     ok = True
@@ -94,7 +156,7 @@ def read_unread_speech(worker, job, media, models, device, audio, units, rows, p
                     import standard_edges
                     # End a possible reuse sequence before loading any independent reader.
                     run.settle(attempt, False, None)
-                    if dropped or not standard_edges.reserve_window(job, total):
+                    if dropped or not standard_edges.reserve_window(job, total, at=attempt['owner_start']):
                         reason = 'partial_overlap' if dropped else 'window_budget_reached'
                     else:
                         reason = confirm_gap(worker, job, device, clip, attempt, candidates)
@@ -103,6 +165,12 @@ def read_unread_speech(worker, job, media, models, device, audio, units, rows, p
                     record['overlap_confirmation'] = reason or 'verified'
                     if reason:
                         candidates, dropped = [], list(decoded)
+                elif dropped:
+                    anchored, reasons = anchored_rows(dropped, [*rows, *candidates])
+                    record['gap_anchors'] = dict(dropped=len(dropped), added=len(anchored), reasons=reasons)
+                    candidates = sorted([*candidates, *anchored], key=lambda r: (r['start'], r['end']))
+                    if reasons:
+                        open_reason = reasons[0]
                 summary['dropped_overlapping'] += len(dropped)
                 if not decoded:
                     summary['empty'] += 1
@@ -160,7 +228,8 @@ def read_unread_speech(worker, job, media, models, device, audio, units, rows, p
                 language = region['language']
                 kind = 'english_unread' if language == 'en' else 'specialist_unread'
                 summary[kind].append({'start': region['owner_start'], 'end': region['owner_end'], 'kind': kind,
-                                      **({'language': language, 'reader': region['reader']['label']} if language != 'en' else {})})
+                                      **({'language': language, 'reader': region['reader']['label']} if language != 'en' else {}),
+                                      **({'reason': open_reason} if open_reason else {})})
         if proposals:
             resolve_boundaries(worker, proposals, units, rows, plan, summary, regions)
 
@@ -257,7 +326,8 @@ def confirm_gap(worker, job, device, clip, region, candidates):
                 if not witness['valid'] or result.get('name') != name:
                     technical(name, 'invalid_witness')
                     continue
-                if edges._count(edges._tokens(witness['text']), seq) != 1:
+                heard = edges._count(edges._tokens(witness['text']), seq)
+                if not heard:
                     return 'disagreement'
                 # The same sequence elsewhere in the context must not confirm words in this gap.
                 items = result.get('items')
@@ -268,15 +338,30 @@ def confirm_gap(worker, job, device, clip, region, candidates):
                 if (not items or not edges._valid_words(items) or items[-1]['end'] > b-a
                         or any(x['end'] > y['start'] for x,y in zip(items,items[1:]))
                         or tokens != edges._tokens(witness['text']) or len(actual) != len(seq)):
+                    if heard > 1:
+                        return 'disagreement'
                     technical(name, 'invalid_witness_times')
                     continue
-                pos = next(i for i in range(len(tokens)) if tokens[i:i+len(seq)] == seq)
-                for own, (_, timed) in zip(actual, measured[pos:pos+len(seq)]):
-                    start, end = a+timed['start'], a+timed['end']
-                    if (not region.get('owner_start',a) <= start < end <= region.get('owner_end',b)
-                            or max(start,own['start']) >= min(end,own['end'])
-                            or edges._touches_blocked([(start, end)], blocked)):
-                        return 'witness_outside_gap'
+
+
+                low, high = region.get('owner_start',a), region.get('owner_end',b)
+                inside, at_words, over_edge = 0, False, False
+                for pos in range(len(tokens)-len(seq)+1):
+                    if tokens[pos:pos+len(seq)] != seq:
+                        continue
+                    spans = [(a+timed['start'], a+timed['end']) for _, timed in measured[pos:pos+len(seq)]]
+                    if edges._touches_blocked(spans, blocked):
+                        continue
+                    meets = all(max(x,own['start']) < min(y,own['end']) for own,(x,y) in zip(actual, spans))
+                    if all(low <= x < y <= high for x,y in spans):
+                        inside += 1
+                        at_words = at_words or meets
+                    else:
+                        over_edge = over_edge or meets
+                if inside > 1:
+                    return 'disagreement'
+                if not at_words:
+                    return 'witness_window_edge' if over_edge and not inside else 'witness_outside_gap'
                 if region.get('risk_gap'):
                     try:
                         worker.require_active_model(model_id=name)
@@ -306,7 +391,16 @@ def read_edge_gaps(worker, job, media, models, device, audio, units, rows, plan,
                                      readings=[r for r in plan.get('readings') or () if r.get('second_reading')])
     summary['requests'] = len(groups)
     blocked = standard_edges.blocked_spans(plan)
-    for index, group in enumerate(groups):
+
+    order = list(enumerate(groups))
+    left = max(0, standard_edges.budget(total) - job.get('_edge_windows_used', 0))
+    if len(order) > left:
+        from speech_intervals import distribute
+        spread = distribute([dict(start=g['region']['start'], end=g['region']['end'], index=i) for i, g in order
+                             if not _blocked(g['region']['reader']['id'])], left, {}, total=total)
+        first = {item['index'] for item in spread}
+        order.sort(key=lambda pair: (pair[0] not in first, pair[0]))
+    for index, group in order:
         region = group['region']
         reader = region['reader']
         state = _blocked(reader['id']) or ('error' if reader['id'] in failed else None)

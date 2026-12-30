@@ -165,6 +165,8 @@ def load_report(config_dir, job_id):
         return None
     if not isinstance(data, dict) or not isinstance(data.get('rows'), list):
         return None
+    from target_outcome import lookup
+    data['live_outcomes'] = _with_stops(lookup(config_dir, job_id), data.get('target_outcomes'))
     clips = data.get('no_speech_clips') or []
     legacy = [clip for clip in clips if clip.get('kind') == 'english_unread'
               and clip.get('speech_evidence') != ENGLISH_GAP_EVIDENCE]
@@ -619,22 +621,99 @@ def review_lines(counts, lang):
         yield escape(text)
 
 
+def _with_stops(verified, reported):
+
+    combined = dict(verified)
+    if isinstance(reported, dict):
+        for key, entry in reported.items():
+            if key in ('sv', 'en') and isinstance(entry, dict) and entry.get('grade') == 'rejected':
+                combined.setdefault(key, entry)
+    return combined
+
+
+def outcome_lines(outcomes, lang):
+    from target_outcome import LABELS
+    for target, result in outcomes.items():
+        labels = LABELS.get(result.get('grade'))
+        if labels:
+            yield escape(f"{target.upper()} · {labels[lang == 'en']}")
+
+
 def queue_review(config_dir, job_id, lang):
+    from target_outcome import lookup
+    outcomes = lookup(config_dir, job_id)
+    lines = []
     # The first member is a small summary. Avoid loading transcripts on queue refresh.
     try:
         with report_path(config_dir, job_id).open(encoding='utf-8') as stream:
             prefix = stream.read(8192)
         match = re.match(r'\{\s*"review_counts"\s*:\s*', prefix)
-        if not match:
-            return ''
-        counts, _ = json.JSONDecoder().raw_decode(prefix, match.end())
+        if match:
+            counts, end = json.JSONDecoder().raw_decode(prefix, match.end())
+            lines.extend(review_lines(counts, lang))
+            summary = re.compile(r'\s*,\s*"target_outcomes"\s*:\s*').match(prefix, end)
+            if summary:
+                reported, _ = json.JSONDecoder().raw_decode(prefix, summary.end())
+                outcomes = _with_stops(outcomes, reported)
     except (OSError, ValueError, TypeError):
-        return ''
-    return ''.join(f"<br><small class='muted'>{line}</small>" for line in review_lines(counts, lang))
+        pass
+    lines[:0] = outcome_lines(outcomes, lang)
+    return ''.join(f"<br><small class='muted'>{line}</small>" for line in lines)
+
+
+def audio_review_lines(report, lang):
+    en = lang == 'en'
+    risk = report.get('speech_risks') or {}
+    lines = []
+    lost = report.get('untimed_words')
+    if type(lost) is int and lost > 0:
+        lines.append(('Words without measured duration ' if en else 'Ord utan uppmätt längd ') + str(lost))
+    forced = report.get('forced_language') or {}
+    if isinstance(forced, dict) and forced:
+        labels = (('checked', 'kontrollerade', 'checked'), ('confirmed', 'bekräftade', 'confirmed'),
+                  ('unconfirmed', 'obekräftade', 'unconfirmed'), ('conflict', 'språkkonflikter', 'language conflicts'),
+                  ('skipped', 'överhoppade', 'skipped'), ('unavailable', 'ej tillgänglig', 'unavailable'))
+        fields = [f'{english if en else sv} {forced[k]}' for k, sv, english in labels if type(forced.get(k)) is int]
+        if fields:
+            lines.append(' · '.join(['Local language checks' if en else 'Lokala språkkontroller', *fields]))
+    if isinstance(risk, dict):
+        labels = {
+            'witness_outside_gap': ('kontrollord utanför luckan', 'witness outside gap'),
+            'witness_window_edge': ('kontrollord vid fönstergränsen', 'witness at window boundary'),
+            'mixed_row': ('del av replik i annat språk', 'part of a line in another language'),
+            'partial_replacement': ('ofullständig ersättning', 'incomplete replacement'),
+            'language_check_unavailable': ('språkkontroll saknas', 'language check unavailable'),
+            'unknown_language': ('okänt språk', 'unknown language'),
+            'budget_exhausted': ('kontrollgräns nådd', 'check limit reached'),
+            'unsupported_words': ('ord utan stöd', 'unsupported words'),
+            'no_independent_witness': ('oberoende stöd saknas', 'no independent witness'),
+            'invalid_witness_times': ('ogiltiga kontrolltider', 'invalid witness times'),
+            'unverified_witness': ('obekräftad kontrolläsning', 'unverified witness'),
+            'disagreement': ('olika läsningar', 'readers disagree'),
+        }
+        counts = risk.get('statuses')
+        if isinstance(counts, dict):
+            fields = [f'{names[en]} {counts[k]}' for k, names in labels.items()
+                      if type(counts.get(k)) is int and counts[k] > 0]
+            if fields:
+                lines.append(' · '.join(['Speech check' if en else 'Talkontroll', *fields]))
+        parts = risk.get('parts')
+        for index, part in enumerate(parts[:3] if isinstance(parts, list) else [], 1):
+            if not isinstance(part, dict) or not all(type(part.get(k)) is int for k in ('selected', 'possible')):
+                continue
+            seconds = part.get('remaining_seconds')
+            if not part['possible'] or type(seconds) not in (int, float):
+                continue
+            ratio = f"{part['selected']}/{part['possible']}"
+            duration = f'{seconds:g}' if en else f'{seconds:g}'.replace('.', ',')
+            lines.append(f'Third {index} · {ratio} selected · {duration} s not selected' if en else
+                         f'Tredjedel {index} · {ratio} valda · {duration} s utanför urvalet')
+    return [f'<p>{escape(line)}</p>' for line in lines]
 
 
 def review_section(report, lang):
-    lines = []
+    lines = [f'<p><strong>{line}</strong></p>' for line in outcome_lines(report.get('live_outcomes', {}), lang)]
+    lines.extend(audio_review_lines(report, lang))
     for target, state in (report.get('file_outcomes') or {}).items():
         label = {'saved': ('Fil sparad','File saved'), 'blocked': ('Export stoppad','Export blocked'),
                  'remarks': ('Fil sparad med anmärkningar','File saved with remarks')}.get(state)
@@ -668,6 +747,28 @@ def review_section(report, lang):
     for target, decisions in (report.get('review_decisions') or {}).items():
         if not isinstance(decisions,dict):
             continue
+        ledger = decisions.get('ledger')
+        if isinstance(ledger, dict):
+            for source, terms in (
+                (ledger, [('total', 'förslag', 'proposals'), ('omitted', 'utelämnade i detaljlistan', 'omitted from details')]),
+                (ledger.get('outcomes'), [('adopted', 'antagna', 'adopted'), ('kept', 'avvisade', 'declined'),
+                                         ('superseded', 'ersatta', 'superseded'), ('reverted', 'återställda', 'reverted')]),
+                (ledger.get('file'), [('verified', 'verifierade i fil', 'verified in file'),
+                                      ('unverified', 'utan säker koppling', 'unverified'),
+                                      ('blocked', 'stoppade', 'blocked'), ('changed', 'ändrade i fil', 'changed in file'),
+                                      ('not_written', 'ej skrivna', 'not written')])):
+                if isinstance(source, dict):
+                    values = [f"{source[k]} {en if lang=='en' else sv}" for k, sv, en in terms
+                              if type(source.get(k)) is int and source[k] > 0]
+                    if values:
+                        lines.append('<p>'+escape(' · '.join([target.upper()] + values))+'</p>')
+        batch = decisions.get('repair_batch')
+        if isinstance(batch, dict):
+            title = 'Grouped repairs' if lang == 'en' else 'Grupperad rättning'
+            terms = [('rows','rader','rows'), ('requests','anrop','requests'), ('retries','omförsök','retries'),
+                     ('accepted','godtagna svar','accepted answers'), ('changed','ändrade rader','changed rows')]
+            values = [f"{batch[k]} {en if lang=='en' else sv}" for k, sv, en in terms if type(batch.get(k)) is int]
+            lines.append('<p>'+escape(' · '.join([target.upper(), title] + values))+'</p>')
         codes = {'QUOTE':('citat','quote'), 'COVERAGE':('täckning','coverage'),
                  'REASON':('motivering','reason'), 'CONTRADICTION':('motsägelse','contradiction'),
                  'REPETITION':('upprepning','repetition'), 'FORMAT':('format','format')}
@@ -699,7 +800,27 @@ def review_section(report, lang):
                      ' · '.join(f"{names[lang=='en']} {counts[k]}" for k,names in labels.items()
                                 if type(counts.get(k)) is int)+'</p>')
     for target, check in (report.get('export_checks') or {}).items():
-        if not isinstance(check, dict) or not (check.get('blocked') or check.get('extreme')):
+        if not isinstance(check, dict):
+            continue
+        facts = check.get('facts')
+        if isinstance(facts, dict):
+            terms = [('uncertain','osäker betydelse','uncertain meaning'),
+                     ('unmapped','oklar radkoppling','unclear row mapping'),
+                     ('unverified','osäker källa','uncertain source'),
+                     ('unsupported','språkstöd saknas','unsupported language')]
+            for field, sv, en in terms:
+                reasons = facts.get(field)
+                if isinstance(reasons, dict):
+                    n = sum(value for value in reasons.values() if type(value) is int and value > 0)
+                    if n:
+                        lines.append(f"<p>{escape(target.upper())} · {en if lang=='en' else sv} · {n}</p>")
+        if check.get('reason') in ('fact_contradiction', 'amount_contradiction'):
+            title = 'Conflict with source' if lang == 'en' else 'Motsäger källan'
+            for conflict in (check.get('conflicts') or [])[:64]:
+                if isinstance(conflict, dict) and type(conflict.get('cue')) is int:
+                    details = ' · '.join(str(conflict.get(k) or '')[:96] for k in ('fact','reason'))
+                    lines.append(f"<p>{title} · SRT {conflict['cue']} · {escape(details)}</p>")
+        if not (check.get('blocked') or check.get('extreme')):
             continue
         label = (('Export blocked' if lang == 'en' else 'Export stoppad') if check.get('blocked')
                  else ('Very short subtitle' if lang == 'en' else 'Extremt kort visning'))
@@ -721,7 +842,17 @@ def review_section(report, lang):
         label = (f"Short forms · {stats['requested']} requested · {stats['changed']} changed · {stats['unchanged']} unchanged"
                  if lang == 'en' else
                  f"Kortformer · {stats['requested']} begärda · {stats['changed']} ändrade · {stats['unchanged']} oförändrade")
-        lines.append(f"<p>{escape(target.upper())} · {escape(label)}</p>")
+        terms = [('questions', 'frågor', 'questions'), ('accepted', 'godtagna', 'accepted'),
+                 ('reused', 'återanvända', 'reused'), ('gained_ms', 'ms vunna', 'ms gained')]
+        values = [f"{stats[k]} {en if lang == 'en' else sv}" for k, sv, en in terms if type(stats.get(k)) is int]
+        lines.append('<p>' + escape(' · '.join([target.upper(), label] + values)) + '</p>')
+    for target, audit in (report.get('reading_576') or {}).items():
+        joining = audit.get('joining') if isinstance(audit, dict) else None
+        if isinstance(joining, dict) and all(type(joining.get(k)) is int for k in ('joined','considered','gained_ms')):
+            count, total, gain = (joining[k] for k in ('joined','considered','gained_ms'))
+            label = (f'{count} of {total} pairs joined · {gain} ms gained' if lang == 'en' else
+                     f'{count} av {total} par sammanfogade · {gain} ms vunna')
+            lines.append(f"<p>{escape(target.upper())} · {label}</p>")
     for target, stats in (report.get('reading_summary') or {}).items():
         if not isinstance(stats, dict) or not all(type(stats.get(key)) is int for key in
                 ('missing_ms','worst_ms','under_one_second','short','fast','very_fast')):

@@ -130,8 +130,13 @@ class Reads(unittest.TestCase):
 
         def decode(job, media, models, device, region, clip, **kw):
             clip.write_bytes(b'clip')
-            return self.raw
 
+            earlier = origin.setdefault('start', region['start']) - region['start']
+            if not earlier:
+                return self.raw
+            return dict(self.raw, items=[dict(i, start=i['start'] + earlier, end=i['end'] + earlier) for i in self.raw['items']])
+
+        origin = {}
         self.worker.read_language_region.side_effect = decode
 
         def mock(module, name, value):

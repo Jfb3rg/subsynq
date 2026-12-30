@@ -24,9 +24,10 @@ def words(start, end, count=6, **extra):
 
 
 def row(i, start, end, text, **extra):
-    base = dict(id=i, start=start, end=end, source='x', sv=text, source_language='en', words=words(start, end),
+    base = dict(id=i, start=start, end=end, sv=text, source_language='en', words=words(start, end),
                 reading_time_limit='next_cue')
     base.update(extra)
+    base.setdefault('source', ' '.join(w.get('word', '') for w in base.get('words') or ()) or 'x')
     return base
 
 
@@ -202,7 +203,7 @@ class SameIdDivision(unittest.TestCase):
         base = row(1, 10.0, 13.0, LONG)
         cases = [(dict(words=[dict(w, speaker=n % 2) for n, w in enumerate(base['words'])]), 'speaker_change'),
                  (dict(words=None), 'no_word_times'),
-                 (dict(words=[dict(base['words'][0], end=10.1), dict(base['words'][1], start=10.7, end=12.9)]), 'pause'),
+                 (dict(source='w0 w1', words=[dict(base['words'][0], end=10.1), dict(base['words'][1], start=10.7, end=12.9)]), 'pause'),
                  (dict(sv='- ' + LONG), 'dialogue_or_format'),
                  (dict(locked=True), 'protected'),
                  (dict(source_unclear=True), 'protected')]
@@ -414,7 +415,7 @@ class Measurement(unittest.TestCase):
         sv = reports['sv']
         self.assertEqual(sv['status'], 'measured')
         self.assertEqual(sv['same_id']['comparison']['status'], 'improved')
-        self.assertEqual(sv['stops'], dict(reference=False, published=False))
+        self.assertEqual(sv['stops'], dict(reference=False, computed=False))
         self.assertLess(max(n['after'][1] for n in sv['same_id']['notes'] if n['outcome'] == 'redivided'),
                         max(n['before'][1] for n in sv['same_id']['notes'] if n['outcome'] == 'redivided'))
         earlier = sv['unpublished']['earlier_start']

@@ -78,10 +78,10 @@ class ExtraViewTests(unittest.TestCase):
         self.assertEqual(state(status='quality_failed'), 'rejected')
         path.write_text('broken')
         self.assertEqual(state(), 'unrated')
-        for change, expected in (({},'approved'), (dict(job_id=13),'unrated'), (dict(rows=[{}]),'uncertain'),
+        for change, expected in (({},'unrated'), (dict(job_id=13),'unrated'), (dict(rows=[{}]),'uncertain'),
                                  (dict(media_name='other'),'unrated'), (dict(rows=None),'unrated'),
                                  (dict(quality_checks=[dict(status='unresolved')]),'uncertain'),
-                                 (dict(no_speech_clips=[dict(kind='no_speech')]),'approved')):
+                                 (dict(no_speech_clips=[dict(kind='no_speech')]),'unrated')):
             data = dict(job_id=14, media_name=self.item['name'], rows=[])
             path.write_text(json.dumps({**data, **change}))
             self.assertEqual(state(), expected)
@@ -95,7 +95,7 @@ class ExtraViewTests(unittest.TestCase):
                 ('unavailable', [], 'uncertain'),
                 ('complete', [dict(status='unclear')], 'uncertain'),
                 ('complete', [dict(status='proposed', word_check_result='unclear')], 'uncertain'),
-                ('complete', [dict(status='proposed', word_check_result='timed', used_for_routing=True)], 'approved')):
+                ('complete', [dict(status='proposed', word_check_result='timed', used_for_routing=True)], 'unrated')):
             report = dict(job_id=14, media_name=self.item['name'], rows=[], switch_report=dict(status=state, checks=checks))
             path.write_text(json.dumps(report))
             self.assertEqual(details.review(self.root, self.item, self.job), expected)

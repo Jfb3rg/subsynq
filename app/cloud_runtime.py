@@ -289,14 +289,16 @@ def prepare_reader(base, reader, *, check=None):
                 continue
             name,spec = next(iter(unsent.items()))
             with (Path(record['local_path'])/name).open('rb') as source:
-                result = request(base,'/full/model/'+reader+'/'+name,cloud_operation.Upload(source,stop),
-                                 {'Content-Type':'application/octet-stream','Content-Length':str(spec['bytes'])})
+                result = cloud_operation.Upload(source,stop).send(lambda body: request(
+                    base,'/full/model/'+reader+'/'+name,body,
+                    {'Content-Type':'application/octet-stream','Content-Length':str(spec['bytes'])}),
+                    cloud_operation._clock()+cloud_operation.transfer_seconds(spec['bytes']))
         except CloudRequestError as error:
             if stop.raised is not None:
                 raise stop.raised
             failures += 1
             # None: no answer arrived. 502 and 504 come from a proxy in front of the server, never from the server itself.
-            if error.code not in (None,502,504) or failures >= cloud_operation.UPLOAD_ATTEMPTS:
+            if error.kind == 'upload_timeout' or error.code not in (None,502,504) or failures >= cloud_operation.UPLOAD_ATTEMPTS:
                 raise
             stop.wait(failures)
             unsent = None

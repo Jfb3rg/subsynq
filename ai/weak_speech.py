@@ -699,7 +699,7 @@ def recover(worker, job, media, models, device, audio, routing, rows, plan, fold
         from speech_intervals import distribute, skip_selected
         stats = plan.setdefault('budgets', {})['weak'] = {}
         selected = distribute([f for f in found if 'skip' not in f], remaining, stats,
-                              risk=lambda c:(c['vad_overlap'] >= MIN_VAD_OVERLAP, c['probability']))
+                              risk=lambda c:(c['vad_overlap'] >= MIN_VAD_OVERLAP, c['probability']), total=total)
         stats['excluded'] = [dict(start=i['start'], end=i['end'], language=i['language'], reason=i['skip'])
                              for i in found if 'skip' in i]
         selected_ids = {id(item) for item in selected}

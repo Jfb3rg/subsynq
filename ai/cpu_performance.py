@@ -218,6 +218,11 @@ def trial_settings(env):
         if key in ('review', 'unread'):
             raw = raw.lower()
         values['trial_' + key] = choices.index(raw) + 1 if raw in choices else 0
+    for key in ('reader_groups', 'label_groups', 'repair_batch'):
+        option = 'SUBSYNQ_' + key.upper()
+        if option in env:
+            raw = env[option]
+            values['trial_' + key] = int((raw.strip() if key == 'repair_batch' else raw) == '1')
     return values
 
 
@@ -920,7 +925,6 @@ def service_stage():
             yield
 
 
-
 #
 # One physical model request is one frame. A frame is opened by the
 # innermost place that knows a request is made: SequentialASRModels.qwen
@@ -1234,7 +1238,6 @@ def _record(meter, frame, error):
         code = _op_model(frame['refined_model'] or frame['model'])
         if code:
             meter.add(prefix + 'by_' + code)
-
 
 
 PHASE_CODES = frozenset(("setup", "audio", "language_map", "silero", "asr", "load", "decode", "gaps", "pauses",

@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 import wave
+from cloud_operations import transfer_seconds
 from full_track_whisper import FULL_TRACK_OPTIONS
 from resident_asr import ResidentASRProcess, serve_requests
 
@@ -260,11 +261,16 @@ def receive(handler, destination, limit, expected_size=None, expected_sha=None, 
         raise ValueError('Ogiltig storlek på överföringen.')
     digest = hashlib.sha256()
     remaining = size
+
+    read = getattr(handler.rfile, 'read1', handler.rfile.read)
+    end = time.monotonic()+transfer_seconds(size)
     with open(destination, 'wb') as saved:
         while remaining:
             if proceed is not None:
                 proceed()
-            chunk = handler.rfile.read(min(1024*1024, remaining))
+            if time.monotonic() >= end:
+                raise ValueError('Överföringen överskred sin totala tidsgräns.')
+            chunk = read(min(1024*1024, remaining))
             if not chunk:
                 raise ValueError('Överföringen avbröts innan hela filen kom fram.')
             saved.write(chunk)
@@ -497,6 +503,8 @@ def handle(handler, path, gateway):
             import cloud_operations
             cloud_operations.handle(handler, path, operations(gateway), receive)
             return
+        if getattr(handler, 'connection', None) is not None:
+            handler.connection.settimeout(UPLOAD_STALL_SECONDS)
         if operations(gateway).unusable:
             raise RuntimeError('Molnservern är obrukbar efter ett avbrott som inte kunde slutföras.')
         if path == '/full/memory':

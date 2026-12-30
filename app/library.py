@@ -253,6 +253,9 @@ def _reusable_probe(previous, size, mtime_ns):
     if not previous.get("video_id") and not previous.get("content_proof"):
         return None
     probe = previous.get("probe")
+    if (isinstance(probe, dict) and len(probe.get('audio') or []) > 1
+            and probe.get('audio_roles_version') != 1):
+        return None
     return probe if isinstance(probe, dict) and probe.get("status") not in (None, "pending", "error") else None
 
 

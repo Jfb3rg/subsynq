@@ -8,8 +8,10 @@ import os
 import secrets
 import sqlite3
 import stat
+import time
 from pathlib import Path
 
+import subtitle_paths
 from file_generation import content_proof, remounted, same_generation
 from subtitle_layout import parse_srt, validate_cues
 from subtitle_paths import NameIndex, existing_targets, is_target, subtitle_candidates
@@ -19,8 +21,22 @@ class VideoChanged(ValueError):
     pass
 
 
+class VideoGone(VideoChanged):
+
+    def __init__(self, message='Videon eller dess mapp har flyttats eller tagits bort. Bevarade filer rörs inte.'):
+        super().__init__(message)
+
+
 class StorageWait(OSError):
     """The published file cannot be inspected right now. No outcome may be stored before it can."""
+
+
+class AlreadyGone(ValueError):
+    pass
+
+
+class LanguageKept(FileExistsError):
+    pass
 
 
 class ViewChanged(ValueError):
@@ -58,13 +74,20 @@ def initialize(db):
         id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER, media TEXT NOT NULL, name TEXT NOT NULL,
         target TEXT NOT NULL, held TEXT NOT NULL, video TEXT, sha TEXT NOT NULL, state TEXT NOT NULL)""")
     known = {row[1] for row in db.execute('PRAGMA table_info(subtitle_removals)')}
-    for column in ('proof', 'scope', 'reason'):
+    for column in ('proof', 'scope', 'reason', 'moved', 'place'):
         if column not in known:
             db.execute(f'ALTER TABLE subtitle_removals ADD COLUMN {column} TEXT')
     # The inode of the working file this process created. Without it an unfinished file under that name is not ours.
     db.execute("""CREATE TABLE IF NOT EXISTS subtitle_staging (
         job_id INTEGER NOT NULL, language TEXT NOT NULL, attempt INTEGER NOT NULL, inode INTEGER NOT NULL,
         PRIMARY KEY(job_id, language, attempt))""")
+
+    db.execute("""CREATE TABLE IF NOT EXISTS subtitle_places (
+        job_id INTEGER NOT NULL, language TEXT NOT NULL, attempt INTEGER NOT NULL, place TEXT, gone INTEGER,
+        PRIMARY KEY(job_id, language, attempt))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS subtitle_approvals (
+        job_id INTEGER NOT NULL, language TEXT NOT NULL, video TEXT, path TEXT, sha TEXT, made_by INTEGER, reason TEXT,
+        PRIMARY KEY(job_id, language))""")
 
 
 @contextlib.contextmanager
@@ -112,6 +135,98 @@ def digest(path):
         return hashlib.sha256(read_file(path)).hexdigest()
     except FileNotFoundError:
         return None
+
+
+def _spot(path):
+    info = os.stat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, 'Ingen mapp', str(path))
+
+
+    return [info.st_dev, info.st_ino, os.statvfs(path).f_fsid]
+
+
+def _filled(path):
+    with os.scandir(path) as entries:
+        return any(entries)
+
+
+def place_of(media):
+    folder = Path(media).parent
+    root = next((Path(root) for root in subtitle_paths.MEDIA_ROOTS if folder.is_relative_to(root)), None)
+    if root is None or '..' in folder.parts:
+        return None
+    try:
+        chain, path = [_spot(root)], root
+        for part in folder.relative_to(root).parts:
+            path = path / part
+            chain.append(_spot(path))
+    except OSError:
+        return None
+    return json.dumps([str(root), chain])
+
+
+def _witness(db, path, device):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='metadata'").fetchone():
+        return False
+    saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
+    prefix, looked = str(path).rstrip('/') + '/', 0
+    for item in json.loads(saved[0]).get('items', []) if saved else ():
+        known = str(item.get('path', ''))
+        if not known.startswith(prefix) or not item.get('video_id') or not item.get('content_proof'):
+            continue
+        looked += 1
+        if looked > 50:
+            break
+        try:
+            current = video_id(Path(known))
+        except (OSError, ValueError):
+            continue
+        if (json.loads(current)[0] == device and content_proof(known) == item['content_proof']):
+            return True
+    return False
+
+
+def proven_gone(db, media, place):
+    try:
+        root, chain = json.loads(place)
+        root, media = Path(root), Path(media)
+        parts = media.parent.relative_to(root).parts
+        if len(chain) != len(parts) + 1:
+            return False
+    except (TypeError, ValueError):
+        return False
+
+    def look():
+        path, above = root, None
+        for index, (device, inode, system) in enumerate(chain):
+            path = path / parts[index - 1] if index else path
+            mounted = not index or device != chain[index - 1][0]
+            try:
+                found = _spot(path)
+            except (FileNotFoundError, NotADirectoryError):
+                return not mounted
+            if mounted:
+                same = found == [device, inode, system] and _filled(path)
+                if not same and not _witness(db, path, found[0]):
+                    return False
+            elif found[0] != above:
+                return False
+            elif found[1] != inode:
+                return True
+            above = found[0]
+        return True
+    try:
+
+        return not _present(media) and look() and not _present(media) and look()
+    except OSError:
+        return False
+
+
+def _place(db, row):
+    saved = db.execute('SELECT place FROM subtitle_places WHERE job_id=? AND language=? AND attempt=?',
+                       (row['job_id'], row['language'], row['attempt'])).fetchone()
+    return saved[0] if saved else None
 
 
 def _token(media, video, video_ctime, proof, targets):
@@ -176,13 +291,73 @@ def remember(db, job_id, media, origin, approved=None):
                (job_id, origin, version, str(approved) if approved else None, old_sha))
     if version:
         db.execute('INSERT OR REPLACE INTO subtitle_proofs VALUES (?,?)', (job_id, content_proof(media)))
+        if origin == 'restart':
+            _approve_own(db, job_id, media, 'en', version)
+
+
+def _approve_own(db, job_id, media, language, version):
+    present = existing_targets(media, language)
+    if not present:
+        return
+    path, sha, made_by, reason = present[0], None, None, None
+    row = db.execute("""SELECT job_id,video,new_sha,state FROM subtitle_outputs WHERE media=? AND language=?
+                        AND state IN ('published','staging','prepared','conflict')
+                        ORDER BY job_id DESC,attempt DESC LIMIT 1""", (str(media), language)).fetchone()
+    try:
+        current = digest(path)
+    except (OSError, ValueError):
+        current = None
+    if len(present) > 1:
+        reason = 'flera AI-filer finns för språket'
+    elif current is None:
+        reason = 'filen kunde inte läsas'
+    elif not row or not row[1]:
+        reason = 'filen saknar publiceringsbevis från SubSynq'
+    elif row[3] != 'published':
+        reason = 'ett tidigare filbyte är inte avstämt'
+    elif row[2] != current:
+        reason = 'filen har ändrats sedan SubSynq skrev den'
+    else:
+        sha, made_by = current, row[0]
+    db.execute('INSERT OR REPLACE INTO subtitle_approvals VALUES (?,?,?,?,?,?,?)',
+               (job_id, language, version, str(path), sha, made_by, reason))
+
+
+def _approval(db, job_id, language):
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
+    return cursor.execute('SELECT * FROM subtitle_approvals WHERE job_id=? AND language=?', (job_id, language)).fetchone()
+
+
+def _kept(approval):
+    reason = approval['reason'] if approval and approval['reason'] else 'filen ändrades under jobbet'
+    return LanguageKept(f'engelsk undertext behölls: {reason}')
+
+
+def language_ready(database, job, media, language):
+    with connection(database) as db:
+        initialize(db)
+        ensure_settled(db, media, language)
+        intent, approval = _intent(db, job['id']), _approval(db, job['id'], language)
+        if not approval:
+            if existing_targets(media, language):
+                raise FileExistsError('Befintlig undertext skyddades.')
+            return
+        try:
+            _verify(media, language, intent, intent and intent['video'], approval)
+        except FileExistsError:
+            if not approval['reason']:
+                db.execute('UPDATE subtitle_approvals SET reason=? WHERE job_id=? AND language=?',
+                           ('filen ändrades under jobbet', job['id'], language))
+                db.commit()
+            raise
 
 
 def _intent(db, job_id):
     return db.execute('SELECT * FROM subtitle_intents WHERE job_id=?', (job_id,)).fetchone()
 
 
-def _verify(media, language, intent, version):
+def _verify(media, language, intent, version, approval=None):
     from subtitle_paths import ambiguous_target
     if ambiguous_target(media):
         raise ValueError('Flera videor delar undertextens filnamn.')
@@ -191,9 +366,16 @@ def _verify(media, language, intent, version):
     approved = intent and intent['origin'] == 'restart' and language == 'sv'
     target = Path(intent['approved_path']) if approved else paths[0]
     old = intent['approved_sha'] if approved else None
+    if language != 'sv' and approval and approval['sha'] and intent and intent['origin'] == 'restart':
+
+        if approval['video'] != intent['video']:
+            raise ValueError('Bekräftelsen gäller en annan videoversion.')
+        approved, target, old = True, Path(approval['path']), approval['sha']
     if approved and (not old or not is_target(target, media, language) or not version):
         raise ValueError('Ingen bekräftad fil att ersätta.')
     if any(p != target for p in present) or digest(target) != old:
+        if language != 'sv' and approval:
+            raise _kept(approval)
         raise FileExistsError('Befintlig eller ändrad undertext skyddades mot överskrivning.')
     if version and video_id(media) != version:
         raise ValueError('Videon har ändrats under jobbet.')
@@ -229,7 +411,7 @@ def ensure_settled(db, media, language='sv'):
                                (row['job_id'], row['language'], row['attempt'])).fetchone()
         if row['language'] != language and not (row['state'] == 'conflict' and saved and saved['scope'] == 'video'):
             continue
-        if not _archive_replaced(db, row):
+        if not _archive_replaced(db, row) and not _returned(db, row):
             raise ValueError('Tidigare filbyte behöver stämmas av.')
     for row in cursor.execute("SELECT * FROM subtitle_removals WHERE media=? AND state IN ('planned','conflict')",
                               (str(media),)).fetchall():
@@ -278,7 +460,7 @@ def _present(path):
     try:
         path.lstat()
         return True
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
 
 
@@ -446,6 +628,9 @@ def _record(db, job, media, language, target, old, content, temp, version):
     key = (job_id, language, attempt)
     quality = {'review': review or None, 'export': job.get('export_checks', {}).get(language),
                'findings': len(job.get('review_findings', {}).get(language, []))}
+    decision = job.get('target_outcomes', {}).get(language)
+    if decision:
+        quality['decision'] = dict(decision, attempt=attempt)
     db.execute('INSERT INTO subtitle_results(job_id,language,attempt,sha,quality) VALUES (?,?,?,?,?)',
                (*key, hashlib.sha256(content).hexdigest(), json.dumps(quality, ensure_ascii=False, default=str)))
     db.execute("""INSERT INTO subtitle_outputs VALUES
@@ -454,7 +639,15 @@ def _record(db, job, media, language, target, old, content, temp, version):
                 str(target), old,
                 hashlib.sha256(content).hexdigest(), str(temp), review.get('mode'),
                 review.get('reviewed'), review.get('planned')))
+    db.execute('INSERT INTO subtitle_places VALUES (?,?,?,?,NULL)', (*key, place_of(media)))
     return key
+
+
+def _earlier_film(db, media, language, sha, version):
+    row = db.execute("""SELECT video,job_id FROM subtitle_outputs WHERE media=? AND language=? AND state='published'
+                        AND new_sha=? ORDER BY job_id DESC,attempt DESC LIMIT 1""", (str(media), language, sha)).fetchone()
+    return bool(row and row[0] and version and same_generation(
+        row[0], version, proof_of(db, row[1]), lambda: content_proof(media)) is False)
 
 
 def _state(db, key, state):
@@ -599,11 +792,18 @@ def publish(database, job, media, language, text, count, cancelled):
             if active['media_path'] != str(media):
                 raise ValueError('Videon tillhör inte det aktiva jobbet.')
             version = version or video_id(media)
-        target, old = _verify(media, language, intent, version)
+        approval = _approval(db, job['id'], language) if language != 'sv' else None
+        target, old = _verify(media, language, intent, version, approval)
         queued_proof = proof_of(db, job['id'])
         if queued_proof and content_proof(media) != queued_proof:
             raise ValueError('Videon har ändrats under jobbet.')
         ensure_settled(db, media, language)
+        from target_outcome import protected
+        decision = job.get('target_outcomes', {}).get(language)
+        if (decision and old and decision['grade'] != 'approved' and protected(db, target, old)
+                and not _earlier_film(db, media, language, old, version)):
+            decision.update(grade='rejected', reasons=['protected_result'])
+            raise ValueError('En tidigare verifierad undertext skyddades mot en osäkrare version.')
         temp = media.parent / ('.subsynq-' + secrets.token_hex(16) + '.part')
         key = _record(db, job, media, language, target, old, content, temp, version)
         db.commit()
@@ -623,13 +823,15 @@ def publish(database, job, media, language, text, count, cancelled):
                     raise cancelled('Avbruten av användaren')
                 if current['status'] != 'writing':
                     raise ValueError('Jobbet är inte längre i skrivläge.')
-            _verify(media, language, intent, version)
+            _verify(media, language, intent, version, approval)
             if queued_proof and content_proof(media) != queued_proof:
                 raise ValueError('Videon har ändrats under publiceringen.')
             row = _row(db, key)
             if digest(temp) != row['new_sha']:
                 raise ValueError('Arbetsfilen ändrades före publicering.')
             _swap(temp, target, bool(old))
+            if decision:
+                decision.update(phase='written', attempt=key[2])
         except BaseException as error:
             db.rollback()
             # A failed syscall leaves the prepared name intact. Never remove
@@ -659,12 +861,17 @@ def publish(database, job, media, language, text, count, cancelled):
             _mark_conflict(db, row, 'Filkonflikt vid publicering.', 'video' if changed else 'target')
             db.commit()
             raise ValueError('Filkonflikt vid publicering. Båda versionerna bevaras.')
+        if decision:
+            decision.update(phase='read_back')
+        _still_owner(db, job, cancelled)
         if active:
             _finish(db, key, row)
         else:
             _state(db, key, 'published')
             _refresh(db, media, language, target, version)
         db.commit()
+        if decision:
+            decision.update(phase='verified', sha=row['new_sha'])
         # The new text is in place and registered. A leftover copy is a cleaning error, never a failed subtitle.
         try:
             _settle_cleanup(db, _row(db, key), directory)
@@ -725,6 +932,8 @@ def _mark_conflict(db, row, reason, scope):
     _state(db, key, 'conflict')
     db.execute('INSERT OR REPLACE INTO subtitle_conflicts VALUES (?,?,?,?,?,?,?)',
                (*key, scope, state, _evidence(row) if row['temporary'] else None, str(reason)[:300]))
+    db.execute('UPDATE subtitle_places SET gone=? WHERE job_id=? AND language=? AND attempt=?',
+               (1 if isinstance(reason, VideoGone) else None, *key))
     _show_conflicts(db, row['media'])
 
 
@@ -767,11 +976,11 @@ def keep_current_file(database, media, language):
         return kept
 
 
-def report_result(database, job_id, language, error=None):
+def report_result(database, job_id, language, error=None, *, attempt=None):
     with connection(database) as db:
-        db.execute("""UPDATE subtitle_results SET report=? WHERE job_id=? AND language=? AND attempt=
+        db.execute("""UPDATE subtitle_results SET report=? WHERE job_id=? AND language=? AND (? IS NULL OR attempt=?) AND attempt=
                       (SELECT MAX(attempt) FROM subtitle_results WHERE job_id=? AND language=?)""",
-                   (f'Rapportfel: {error}'[:300] if error else 'done', job_id, language, job_id, language))
+                   (f'Rapportfel: {error}'[:300] if error else 'done', job_id, language, attempt, attempt, job_id, language))
 
 
 def results(db, job_id):
@@ -893,7 +1102,11 @@ def reconcile(database, job_id=None):
 
                 db.rollback()
                 if not was_conflict:
-                    deferred.add(row['job_id'])
+                    if proven_gone(db, row['media'], _place(db, row)):
+
+                        _mark_conflict(db, row, VideoGone(), 'video')
+                    else:
+                        deferred.add(row['job_id'])
             except ValueError as error:
                 db.rollback()
                 _mark_conflict(db, row, error, 'video' if isinstance(error, VideoChanged) else 'target')
@@ -902,14 +1115,65 @@ def reconcile(database, job_id=None):
                     _show_conflicts(db, row['media'])
             db.commit()
     if job_id is None:
+        settle_returned(database)
         settle_removals(database)
     return deferred
 
 
+def _returned(db, row):
+    if row['temporary']:
+        return False
+    key = row['job_id'], row['language'], row['attempt']
+    gone = db.execute('SELECT gone FROM subtitle_places WHERE job_id=? AND language=? AND attempt=?', key).fetchone()
+    if not gone or not gone[0]:
+        return False
+    try:
+        if _check_published(db, row) != 'ok':
+            return False
+    except (OSError, ValueError):
+        return False
+    _state(db, key, 'published')
+    db.execute('DELETE FROM subtitle_conflicts WHERE job_id=? AND language=? AND attempt=?', key)
+    db.execute('UPDATE subtitle_places SET gone=NULL WHERE job_id=? AND language=? AND attempt=?', key)
+    return True
+
+
+def settle_returned(database):
+    settled = 0
+    with connection(database) as db:
+        initialize(db)
+        rows = db.execute("""SELECT o.* FROM subtitle_outputs o JOIN subtitle_places p USING(job_id,language,attempt)
+                             WHERE o.state='conflict' AND p.gone=1""").fetchall()
+        db.commit()
+        for row in rows:
+            key = row['job_id'], row['language'], row['attempt']
+            try:
+                if not _present(Path(row['media'])):
+                    continue
+                if not _archive_replaced(db, row):
+                    if row['temporary']:
+                        _resolve(db, row)
+                    else:
+                        db.execute('BEGIN IMMEDIATE')
+                        _returned(db, _row(db, key))
+            except OSError:
+                db.rollback()
+                continue
+            except ValueError as error:
+                db.rollback()
+                _mark_conflict(db, row, error, 'video' if isinstance(error, VideoChanged) else 'target')
+            if _row(db, key)['state'] != 'conflict':
+                db.execute('UPDATE subtitle_places SET gone=NULL WHERE job_id=? AND language=? AND attempt=?', key)
+                _show_conflicts(db, row['media'])
+                settled += 1
+            db.commit()
+    return settled
+
+
 def plan_removal(db, media, target, held, video, sha, job_id, name, proof):
-    return db.execute("""INSERT INTO subtitle_removals(job_id,media,name,target,held,video,sha,state,proof)
-                         VALUES (?,?,?,?,?,?,?,'planned',?)""",
-                      (job_id, str(media), name, str(target), str(held), video, sha, proof)).lastrowid
+    return db.execute("""INSERT INTO subtitle_removals(job_id,media,name,target,held,video,sha,state,proof,place)
+                         VALUES (?,?,?,?,?,?,?,'planned',?,?)""",
+                      (job_id, str(media), name, str(target), str(held), video, sha, proof, place_of(media))).lastrowid
 
 
 def _removal_language(row):
@@ -963,8 +1227,9 @@ def _removal_outcome(row, live):
     if not _present(media) and folder_empty(target.parent):
         raise OSError('Mappen är tom. Lagringen kan vara frånkopplad.')
     if any(seen(path) == row['sha'] for path in others):
-        return 'aborted', None, None      # renamed by someone else, so the text was never removed
-    return 'done', None, None
+        return 'aborted', None, None
+
+    return 'done' if row['moved'] else 'absent', None, None
 
 
 def _settle_removal(db, row, stamp, live=False):
@@ -982,6 +1247,7 @@ def _settle_removal(db, row, stamp, live=False):
                 (row['media'], row['name'], row['target'], stamp, stamp)).lastrowid
             db.execute("INSERT INTO subtitle_intents(job_id,origin,video) VALUES (?,'delete',?)", (job_id, row['video']))
             db.execute('UPDATE subtitle_removals SET job_id=? WHERE id=?', (job_id, row['id']))
+    if state in ('done', 'absent'):
         forget_target(db, row['media'], target.name)
     if 'conflict' in (state, row['state']):
         _show_conflicts(db, row['media'])
@@ -994,10 +1260,11 @@ def forget_target(db, media, name):
         library = json.loads(saved[0])
         for item in library.get('items', []):
             if item.get('path') == str(media):
-                left = next((path for path in existing_targets(media) if path.name != name), None)
+                left = next(iter(existing_targets(media)), None)
                 item['ai_sv_exists'] = left is not None
                 item['ai_sv_path'] = str(left) if left else None
-                item.get('sidecar_versions', {}).pop(name, None)
+                if not os.path.lexists(Path(media).with_name(name)):
+                    item.get('sidecar_versions', {}).pop(name, None)
         db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_scan', ?)", (json.dumps(library, ensure_ascii=False),))
 
 
@@ -1018,8 +1285,14 @@ def settle_removals(database, media=None):
                     if row:
                         _settle_removal(db, row, datetime.now(timezone.utc).isoformat())
                     db.commit()
-            except (OSError, ValueError):
+            except (OSError, ValueError) as error:
                 db.rollback()
+                if isinstance(error, OSError) and row and proven_gone(db, row['media'], row['place']):
+                    if row['state'] == 'planned':
+                        db.execute("UPDATE subtitle_removals SET state='conflict',scope='video',reason=? WHERE id=?",
+                                   (str(VideoGone()), row['id']))
+                        db.commit()
+                    continue
                 waiting += 1
     return waiting
 
@@ -1031,6 +1304,10 @@ def status_note(db, job_id):
         if found.get(language) != 'published' or state in ('conflict', 'archived'):
             found[language] = state
     conflict = ('conflict', 'archived')
+    if db.execute("""SELECT 1 FROM sqlite_master WHERE name='subtitle_places'""").fetchone() and db.execute(
+            """SELECT 1 FROM subtitle_places JOIN subtitle_outputs USING(job_id,language,attempt)
+               WHERE job_id=? AND gone=1 AND state='conflict'""", (job_id,)).fetchone():
+        return 'Filkonflikt. Videon eller dess mapp har flyttats eller tagits bort. Bevarade filer behöver stämmas av.'
     if found.get('sv') in conflict or (found.get('sv') != 'published' and found.get('en') in conflict):
         return 'Filkonflikt vid publicering. Bevarade filer behöver stämmas av.'
     if found.get('sv') != 'published':
@@ -1041,7 +1318,12 @@ def status_note(db, job_id):
         note = 'Svenska klar · Engelska har en filkonflikt, bevarade filer behöver stämmas av'
     else:
         intent = db.execute('SELECT english_planned FROM subtitle_intents WHERE job_id=?', (job_id,)).fetchone()
-        note = 'Svenska klar · Engelska avbruten' if 'en' in found or (intent and intent[0]) else 'Svenska klar'
+        kept = db.execute("SELECT 1 FROM sqlite_master WHERE name='subtitle_approvals'").fetchone() and db.execute(
+            "SELECT reason FROM subtitle_approvals WHERE job_id=? AND language='en' AND reason IS NOT NULL", (job_id,)).fetchone()
+        if kept and intent and intent[0] and 'en' not in found:
+            note = f'Svenska klar · Engelska behölls, {kept[0]}'
+        else:
+            note = 'Svenska klar · Engelska avbruten' if 'en' in found or (intent and intent[0]) else 'Svenska klar'
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='subtitle_results'").fetchone():
         rows = db.execute('SELECT report,cleanup FROM subtitle_results WHERE job_id=?', (job_id,)).fetchall()
         if any(str(row[0]).startswith('Rapportfel') for row in rows):
@@ -1066,8 +1348,14 @@ def _check_published(db, row):
     media, target = Path(row['media']), Path(row['target'])
     try:
         actual = video_id(media)
-    except FileNotFoundError:
-        # An absent or empty folder is an unmounted share. Beside other files the video itself is gone.
+    except (FileNotFoundError, NotADirectoryError):
+        place = _place(db, row)
+        if place:
+            if proven_gone(db, media, place):
+                raise VideoGone() from None
+            raise StorageWait('Biblioteket är inte anslutet eller kan inte bekräftas.') from None
+
+
         with os.scandir(media.parent) as entries:
             if not any(entries):
                 raise
@@ -1141,7 +1429,31 @@ def _ending(db, job_id, status, found):
     return 'cancelled' if cancelled else 'completed', note
 
 
+_waits = {}
+
+
+def _wait_seconds(count):
+    return 0 if count < 3 else min(30, 2 ** count)
+
+
 def settle_end(database, job_id, status, message, owner=None):
+    key = str(database), job_id
+    count, earliest = _waits.get(key, (0, 0))
+    if time.monotonic() < earliest and status != 'cancelled':
+        with connection(database) as db:
+            current = db.execute('SELECT status FROM subtitle_jobs WHERE id=?', (job_id,)).fetchone()
+        if current and current[0] != 'cancel_requested':
+            raise StorageWait('Väntar på lagring före nästa kontroll.')
+    try:
+        result = _settle_end(database, job_id, status, message, owner)
+    except StorageWait:
+        _waits[key] = count + 1, time.monotonic() + _wait_seconds(count + 1)
+        raise
+    _waits.pop(key, None)
+    return result
+
+
+def _settle_end(database, job_id, status, message, owner=None):
     """How a run that ends without a restart is stored: (status, message, path of the Swedish file or None).
 
     Uses the same evidence as a restart. Raises StorageWait while the files cannot be inspected."""

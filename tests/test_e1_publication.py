@@ -85,13 +85,14 @@ class Publication(unittest.TestCase):
         self.media.write_bytes(b'new video')
         self.start()
         self.publish()
-        with self.assertRaises(FileExistsError):
-            self.publish('en')
-        with pub.connection(self.db) as db:
-            item = json.loads(db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()[0])['items'][0]
-        self.assertEqual(item['ai_sv_state'], 'current')
-        self.assertEqual(item['ai_en_state'], 'stale')
-        self.assertEqual(self.en.read_text(), NEW)
+        states = []
+        for text in (None, NEW.replace('.', '!')):
+            if text:
+                self.publish('en', text)
+            with pub.connection(self.db) as db:
+                item = json.loads(db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()[0])['items'][0]
+            states.append((item['ai_sv_state'], item['ai_en_state'], self.en.read_text() == NEW))
+        self.assertEqual(states, [('current', 'stale', True), ('current', 'current', False)])
 
     def test_controlled_restart_does_not_remove_before_gpu_failure(self):
         self.start()

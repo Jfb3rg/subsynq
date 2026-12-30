@@ -2,14 +2,23 @@ import contextlib
 import contextvars
 from dataclasses import dataclass
 import hashlib
-import http.client
 import json
+import math
+import queue
+import threading
 import time
 import uuid
 
 POLL_SECONDS = 10
 STATUS_TIMEOUT = 30
-TRANSFER_TIMEOUT = 90  # Per socket operation, never for the whole transfer.
+TRANSFER_TIMEOUT = 90
+
+TRANSFER_START_SECONDS = 120
+TRANSFER_BYTES_PER_SECOND = 64*1024
+TRANSFER_MAX_SECONDS = 7200
+BLOCK_BYTES = 16*1024
+RECEIVING_SECONDS = 60
+RESULT_SECONDS = 600
 CONTACT_SECONDS = 90
 WARN_SECONDS = 900
 STALL_SECONDS = 1800
@@ -24,6 +33,10 @@ class CloudRequestError(RuntimeError):
     code = None  # HTTP status; None means that no answer arrived.
     kind = None  # The operation service's own reason.
     unusable = False  # The server must be closed by the supervisor.
+
+
+def transfer_seconds(size):
+    return min(TRANSFER_MAX_SECONDS, TRANSFER_START_SECONDS+math.ceil(size/TRANSFER_BYTES_PER_SECOND))
 
 
 @dataclass
@@ -83,16 +96,66 @@ class Stop:
         self(force=True)
 
 
+def interruptible(call, check, end, late, feed=None):
+    box, done = {}, threading.Event()
+
+    def work():
+        try:
+            box['answer'] = call()
+        except BaseException as error:
+            box['error'] = error
+        finally:
+            done.set()
+    threading.Thread(target=contextvars.copy_context().run, args=(work,), name='cloud-request', daemon=True).start()
+    while not done.is_set():
+        check()
+        if _clock() >= end:
+            raise failure(late, 'upload_timeout' if feed else 'contact_lost')
+        if feed is None or not feed():
+            done.wait(.05)
+    if 'error' in box:
+        raise box['error']
+    return box['answer']
+
+
 class Upload:
-    """A file body that notices a cancelled job between blocks."""
     timeout = TRANSFER_TIMEOUT
 
     def __init__(self, source, check):
         self.source, self.check = source, check
+        self.blocks = queue.Queue(2)
+        self.block = None
+        self.whole = False
 
     def read(self, size=-1):
-        self.check()
-        return self.source.read(size)
+        block = self.blocks.get()
+        if isinstance(block, BaseException):
+            raise block
+        return block
+
+    def feed(self):
+        if self.whole:
+            return False
+        if self.block is None:
+            self.block = self.source.read(BLOCK_BYTES)
+        try:
+            self.blocks.put(self.block, timeout=.05)
+        except queue.Full:
+            return True
+        self.whole, self.block = not self.block, None
+        return True
+
+    def send(self, call, end):
+        try:
+            return interruptible(lambda: call(self), self.check, end,
+                                 'Överföringen till molntjänsten överskred sin totala tidsgräns.', self.feed)
+        except BaseException:
+
+            with contextlib.suppress(queue.Empty):
+                while True:
+                    self.blocks.get_nowait()
+            self.blocks.put_nowait(OSError('Överföringen är avbruten.'))
+            raise
 
 
 class Client:
@@ -101,6 +164,7 @@ class Client:
         self.binding = binding
         self.headers = {'Content-Type': 'application/json', 'X-SubSynq-Runtime': runtime}
         self.contact = self.checked = _clock()
+        self.deadline = None
         self.warned = False
 
     def check(self, force=False):
@@ -119,8 +183,12 @@ class Client:
             _sleep(min(1, left))
 
     def call(self, action, timeout=STATUS_TIMEOUT, **body):
-        answer = self.request(self.base, '/full/operations/'+action,
-                              json.dumps({'operation': self.key, **body}).encode(), self.headers, timeout=timeout)
+        def ask():
+            return self.request(self.base, '/full/operations/'+action,
+                                json.dumps({'operation': self.key, **body}).encode(), self.headers, timeout=timeout)
+
+        answer = ask() if action != 'result' else interruptible(
+            ask, self.check, _clock()+RESULT_SECONDS, 'Molnresultatet kom inte fram i tid; ingen lokal reserv används.')
         self.contact = _clock()
         if answer.get('operation') != self.key or not isinstance(answer.get('state'), str):
             raise failure('Molntjänsten lämnade ett ogiltigt operationssvar.', 'invalid')
@@ -132,6 +200,11 @@ class Client:
     def persistent(self, action, **body):
         delay = 1
         while True:
+            if self.deadline is not None:
+                left = self.deadline-_clock()
+                if left <= 0:
+                    raise failure('Överföringen till molntjänsten överskred sin totala tidsgräns.', 'upload_timeout')
+                body['timeout'] = min(STATUS_TIMEOUT, max(1, left))
             try:
                 return self.call(action, **body)
             except CloudRequestError as error:
@@ -146,23 +219,33 @@ class Client:
 
     def upload(self, audio, state):
         size, last = self.binding['audio_bytes'], None
+        self.deadline = _clock()+transfer_seconds(size)
         for _ in range(UPLOAD_ATTEMPTS):
             if state['state'] == 'reserved':
                 try:
                     with open(audio, 'rb') as source:
-                        self.request(self.base, '/full/operations/upload', Upload(source, self.check),
-                                     {**self.headers, 'Content-Type': 'audio/wav', 'Content-Length': str(size),
-                                      'X-SubSynq-Operation': self.key}, timeout=TRANSFER_TIMEOUT)
+                        Upload(source, self.check).send(lambda body: self.request(
+                            self.base, '/full/operations/upload', body,
+                            {**self.headers, 'Content-Type': 'audio/wav', 'Content-Length': str(size),
+                             'X-SubSynq-Operation': self.key}, timeout=TRANSFER_TIMEOUT), self.deadline)
                 except CloudRequestError as error:
                     if error.kind not in (None, 'upload_failed', 'already_received'):
                         raise
                     last = error
                 self.contact = _clock()  # The transfer itself was contact; now ask what arrived.
                 state = self.persistent('status')
+
+            moved, seen = _clock(), state.get('received_bytes')
             while state['state'] == 'receiving':
+                if _clock()-moved >= RECEIVING_SECONDS:
+                    raise failure(f'Molntjänsten tog inte emot något ljud på {RECEIVING_SECONDS} sekunder. '
+                                  'Ljudet skickas inte om.', 'upload_stalled')
                 self.wait(1)
                 state = self.persistent('status')
+                if state.get('received_bytes') != seen:
+                    moved, seen = _clock(), state.get('received_bytes')
             if state['state'] != 'reserved':
+                self.deadline = None
                 return state
         raise failure('Ljudöverföringen till molntjänsten misslyckades: '+str(last)[:300], 'upload_failed') from last
 
@@ -198,6 +281,8 @@ class Client:
                       'acknowledged': 'Molnresultatet är redan hämtat och kvitterat. Ingen omkörning görs.',
                       'cancelled': 'Molnets helspårsläsning avbröts på servern.'}.get(
                           state['state'], 'Molntjänsten avvisade överföringen: '+str(state.get('error'))[:500])
+            if state.get('reason') == 'upload_timeout':
+                reason = 'Överföringen till molntjänsten överskred sin totala tidsgräns.'
             if state.get('reason') == 'stalled':
                 reason = f'Molnets helspårsläsning saknade framsteg i {STALL_SECONDS//60} minuter och avbröts.'
             raise failure(reason, state.get('reason') or state['state'], unusable=state.get('unusable') is True)
@@ -220,7 +305,7 @@ class Client:
         end, sent = _clock()+CANCEL_SECONDS+5, False
         while True:
             try:
-                state = self.call('status' if sent else 'cancel', timeout=10)
+                state = self.call('status' if sent else 'cancel', timeout=max(1, min(10, end-_clock())))
                 sent = True
                 if state.get('unusable'):
                     return 'unusable'

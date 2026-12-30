@@ -4,10 +4,11 @@ import re
 
 from language_readers import TITLE_ABBREVIATIONS, text_offsets, timed_rows
 from speech_intervals import bounds, speaker, speaker_label, subtract, union
-from speech_timing import READABLE_CHARACTERS_PER_SECOND, READABLE_MINIMUM_SECONDS, target_text, visible_text
-from subtitle_layout import _CLAUSE_MARKS, _HOLDS_NEXT, ends_sentence, has_content, is_wide
+from speech_timing import (GRAMMAR, READABLE_CHARACTERS_PER_SECOND, READABLE_MINIMUM_SECONDS, base_language, target_text,
+                           visible_text)
+from subtitle_layout import _CLAUSE_MARKS, ends_sentence, has_content, is_wide
 
-VERSION = 'utterance-boundaries-0.8.578.1'
+VERSION = 'utterance-boundaries-0.8.590.1'
 SAMPLE_RATE = 16000
 MINIMUM_GAP_SAMPLES = 8000
 PAUSE_RULE_SAMPLES = 19200
@@ -26,6 +27,8 @@ GENERALIST_READER = 'whisper-large-v3-generalist'
 _CHANNEL_KEYS = ('track', 'track_id', 'audio_track', 'channel')
 _PASS_KEYS = ('segmentation', 'speaker_pass')
 _CLOSERS = '"\'”’»)]」』）'
+
+_SHORT_FORMS = frozenset('st vs nr kl ca hr mr mrs ms dr'.split())
 _OPENERS = '"“„«‘\''
 _TOKENS = re.compile(r'[^\W_]+')
 COUNTERS = ('rows', 'candidates', 'split', 'forced', 'uncertain', 'protected', 'no_room', 'pause_rule', 'rows_split',
@@ -118,7 +121,35 @@ def _speaker_changes(row, words):
     return [], differ
 
 
-def _protected(left_text, right_text, before_text, language):
+def _closes(word, language):
+    if ends_sentence(word):
+        return True
+    bare = _bare(word)
+    letters = re.sub(r'[^\w]', '', bare.casefold())
+    return (bare.endswith('.') and not bare.endswith('..') and len(letters) > 1 and not letters.isdigit()
+            and letters not in _SHORT_FORMS and language in SUPPORTED_LANGUAGES
+            and letters not in GRAMMAR[base_language(language)][0])
+
+
+def _grammar(left, right, language, pending):
+    word = left.rstrip('.,;:!?…–—').casefold()
+    binding, open_words = GRAMMAR[base_language(language)]
+    if word in binding:
+        return 'grammar'
+    if word not in open_words:
+        return None
+    if left.endswith(('…', '..')):
+        return 'grammar'
+    if _closes(left, language):
+        return None
+    if pending and left[-1:].isalnum():
+        first = next((c for c in right if c.isalpha()), '')
+        pronoun = base_language(language) == 'en' and re.match(r"i(?:\b|['’])", right, re.I)
+        return 'name' if first.isupper() and not pronoun else None
+    return 'grammar'
+
+
+def _protected(left_text, right_text, before_text, language, pending=False):
     left, right = _bare(left_text), str(right_text)
     if language not in SUPPORTED_LANGUAGES:
         return 'unknown_language'
@@ -128,12 +159,13 @@ def _protected(left_text, right_text, before_text, language):
     folded = left.casefold()
     if folded in TITLE_ABBREVIATIONS or word.casefold() in {t.rstrip('.') for t in TITLE_ABBREVIATIONS}:
         return 'title'
-    if '.' in word or (left.endswith('.') and len(_tokens(word)) == 1 and len(word) == 1 and word.isalpha()):
+    if (left.endswith('.') and word.casefold() in _SHORT_FORMS) or '.' in word or (left.endswith('.') and len(_tokens(word)) == 1 and len(word) == 1 and word.isalpha()):
         return 'abbreviation'
     if (any(c.isdigit() for c in word) and right[:1].isdigit()) or (word.isdigit() and left.endswith('.')):
         return 'number'
-    if word.casefold() in _HOLDS_NEXT:
-        return 'grammar'
+    code = _grammar(left, right, language, pending)
+    if code:
+        return code
     # Inside an open quotation: an odd number of straight or curly double quotes („…“ and “…” both close with the second mark), or
     # more « than ». Apostrophes are never counted (don’t, l’homme).
     curly = sum(before_text.count(q) for q in '"“”„')
@@ -200,7 +232,7 @@ def _second_reading_end(row, words, index, plan, cache):
         before = ' '.join(w['text'] for w in inside[:index + 1])
         marked = _bare(left).endswith(('.', '!', '?', '…'))
         code = _protected(left, right, before, row.get('source_language')) if marked else None
-        if not code and not (ends_sentence(left) and _bare(left).casefold() not in TITLE_ABBREVIATIONS):
+        if not code and not (_closes(left, row.get('source_language')) and _bare(left).casefold() not in TITLE_ABBREVIATIONS):
             outcomes.append('no_sentence_end')
             continue
         first = next((c for c in right if c.isalpha() or c.isdigit()), '')
@@ -208,6 +240,10 @@ def _second_reading_end(row, words, index, plan, cache):
             code = 'grammar'               # a full stop before a lower-case continuation is not two utterances
         outcomes.append(('protected', code) if code else 'sentence_end')
     if not covering:
+        left, right = words[index]['text'], words[index + 1]['text']
+        first = next((c for c in right if c.isalpha() or c.isdigit()), '')
+        if not ends_sentence(left) and _closes(left, row.get('source_language')) and first.isupper():
+            return 'split', 'own_sentence_end'
         return 'observation', 'no_second_reading'
     ends = [o for o in outcomes if o == 'sentence_end']
     if ends and len(ends) != len(outcomes):
@@ -374,7 +410,8 @@ def _decide(row, rows, maps, plan, cache, counts, decisions, kind, evidence):
                   else ('observation', 'non_positive_times') if not valid_times else ('observation', 'no_offsets') if spans is None
                   else None)
         if status is None:
-            code = _protected(words[index]['text'], words[index + 1]['text'], row['source'][:spans[index][1]], language)
+            code = _protected(words[index]['text'], words[index + 1]['text'], row['source'][:spans[index][1]], language,
+                              pending=kind == 'source')
             if code is None and _name(words[index]['text'], words[index + 1]['text']):
                 code = 'name'
             status = ('protected', code) if code else _gap(row, words, index, maps, plan)
@@ -459,16 +496,16 @@ def split_rows(rows, routing, plan):
     return counts
 
 
-def _target_marks(target):
+def _target_marks(target, language):
     tokens = [(m.start(), m.end()) for m in re.finditer(r'\S+', target)]
     marks = [(i, e) for i, (s, e) in enumerate(tokens[:-1])
-             if _bare(target[s:e]).endswith(tuple(_CLAUSE_MARKS)) or ends_sentence(target[s:e])]
+             if _bare(target[s:e]).endswith(tuple(_CLAUSE_MARKS)) or _closes(target[s:e], language)]
     return tokens, marks
 
 
 def _source_marks(row, words):
     return [i for i, w in enumerate(words[:-1])
-            if _bare(w['text']).endswith(tuple(_CLAUSE_MARKS)) or ends_sentence(w['text'])]
+            if _bare(w['text']).endswith(tuple(_CLAUSE_MARKS)) or _closes(w['text'], row.get('source_language'))]
 
 
 def split_display(rows, routing, plan, *, target_key, target_language, reviewed_ids):
@@ -480,7 +517,7 @@ def split_display(rows, routing, plan, *, target_key, target_language, reviewed_
 
     def target_slices(row, words, spans, cuts):
         target = target_text(row, target_key)
-        tokens, marks = _target_marks(target)
+        tokens, marks = _target_marks(target, target_language)
         sources = _source_marks(row, words)
         edges = [0, *[tokens[marks[sources.index(c)][0] + 1][0] for c in cuts], len(target)]
         cuts_by_row[id(row)] = edges[1:-1]
@@ -496,7 +533,7 @@ def split_display(rows, routing, plan, *, target_key, target_language, reviewed_
         if is_wide(target):
             return 'protected', 'no_spaces_script'
         sources = _source_marks(row, words)
-        tokens, marks = _target_marks(target)
+        tokens, marks = _target_marks(target, target_language)
         if index not in sources:
             return 'observation', 'no_source_clause'
         if len(sources) != len(marks):

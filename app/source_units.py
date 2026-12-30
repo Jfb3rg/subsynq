@@ -85,12 +85,12 @@ def spans(row):
     positions = text_offsets(original, words)
     if not positions:
         return None
+    from word_validity import in_order, inside
     previous = zero = 0
     for part, (pos, end) in zip(words, positions):
         a, b = part.get('start'), part.get('end')
         if (any(type(t) not in (int, float) or not math.isfinite(t) for t in (a, b))
-                or a < 0 or a < previous - .00001 or b < a
-                or a < row.get('start', a) - .001 or b > row.get('end', b) + .001):
+                or a < 0 or not in_order(previous, a) or b < a or not inside(row, a, b)):
             return None
         if ((part.get('language') and part['language'] != row.get('source_language'))
                 or (speaker(part) is not None and speaker(part) != speaker(row))

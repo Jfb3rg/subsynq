@@ -115,6 +115,11 @@ def enqueue_job(database, media_path, media_name, audio_track=None, *, origin='m
             wanted_track = None
             if origin == 'retry':
                 audio_track, wanted_track = track_choice.inherited(db, media_path, track_video(media_path))
+            elif audio_track is not None and scanned_item:
+                tracks = (scanned_item.get('probe') or {}).get('audio') or ()
+                picked = next((t for t in tracks if t.get('index') == audio_track), None)
+                if picked:
+                    wanted_track = track_choice.identity(picked)
             cursor = db.execute(
                 "INSERT INTO subtitle_jobs(media_path,media_name,status,progress,message,created_at,updated_at,"
                 "audio_track,execution_mode) VALUES (?,?, 'queued',0,'Väntar på AI-worker',?,?,?,?)",
@@ -173,26 +178,39 @@ def deletion_version(media, target, video, subtitle, video_ctime, subtitle_ctime
     return hashlib.sha256(pair.encode()).hexdigest()
 
 
+ALREADY_GONE = 'Undertexten saknades redan. Ingen fil togs bort.'
+
+
 def remove_with_journal(db, media, target, video, subtitle, digest, directory, *, proof, change_times=None, job_id=None, name=''):
     held = media.parent / ('.subsynq-delete-' + secrets.token_hex(8)) / 'subtitle'
     removal = publication.plan_removal(db, media, target, held, video, digest, job_id, name or media.name, proof)
     db.commit()
     db.execute('BEGIN IMMEDIATE')
-    try:
-        _remove_confirmed(media, target, video, subtitle, digest, directory, proof=proof, change_times=change_times, private=held.parent)
-    except Exception:
-        row = db.execute('SELECT * FROM subtitle_removals WHERE id=?', (removal,)).fetchone()
-        with contextlib.suppress(OSError):      # storage is away: startup or the scan loop settles it later
-            publication._settle_removal(db, row, now(), live=True)
+
+    def moved():
+
+        db.execute('UPDATE subtitle_removals SET moved=1 WHERE id=?', (removal,))
         db.commit()
+        db.execute('BEGIN IMMEDIATE')
+    try:
+        _remove_confirmed(media, target, video, subtitle, digest, directory, proof=proof, change_times=change_times,
+                          private=held.parent, moved=moved)
+    except Exception as error:
+        row = db.execute('SELECT * FROM subtitle_removals WHERE id=?', (removal,)).fetchone()
+        state = None
+        with contextlib.suppress(OSError):      # storage is away: startup or the scan loop settles it later
+            state = publication._settle_removal(db, row, now(), live=True)
+        db.commit()
+        if state == 'absent':
+            raise publication.AlreadyGone(ALREADY_GONE) from error
         raise
     db.execute("UPDATE subtitle_removals SET state='done' WHERE id=?", (removal,))
     return removal
 
 
-def _remove_confirmed(media, target, video, subtitle, digest, directory, *, proof, change_times=None, private=None):
+def _remove_confirmed(media, target, video, subtitle, digest, directory, *, proof, change_times=None, private=None, moved=None):
 
-    # directory first. Never unlink the public path after checking its identity.
+
     if (not proof or publication.content_proof(media) != proof
             or ambiguous_target(media) or publication.video_id(media) != video or publication.video_id(target) != subtitle
             or (change_times and (media.lstat().st_ctime_ns, target.lstat().st_ctime_ns) != change_times)):
@@ -209,6 +227,8 @@ def _remove_confirmed(media, target, video, subtitle, digest, directory, *, proo
                     or (change_times and media.lstat().st_ctime_ns != change_times[0])):
                 raise publication.ViewChanged('Filbyte under borttagningen. Ingen undertext raderades.')
             publication._sync_parent(held)
+            if moved:
+                moved()
             held.unlink()
         except Exception:
             # If the video changed, leave the held text to the journal. Putting
@@ -231,6 +251,9 @@ def delete_subtitle_now(database, media_path, media_name, subtitle_path, roots=M
     media = Path(media_path).resolve()
     if not any(media.is_relative_to(root) for root in roots) or Path(media_path).is_symlink():
         raise ValueError('Borttagningen avvisades: videon ligger utanför de anslutna biblioteken.')
+    if not media.is_file():
+
+        raise publication.ViewChanged('Videon kunde inte bekräftas. Ingen undertext togs bort.')
     if ambiguous_target(media):
         raise ValueError('Flera videor delar undertextens filnamn.')
     requested = Path(subtitle_path or '')
@@ -239,39 +262,58 @@ def delete_subtitle_now(database, media_path, media_name, subtitle_path, roots=M
     if requested.is_symlink():
         raise ValueError('Borttagningen avvisades: symboliska länkar är inte tillåtna.')
     stamp = now()
-    video = publication.video_id(media) if media.exists() else None
+    video = publication.video_id(media)
     subtitle = publication.video_id(requested) if os.path.lexists(requested) else None
-    times = (media.lstat().st_ctime_ns, requested.lstat().st_ctime_ns) if video and subtitle else None
+    times = (media.lstat().st_ctime_ns, requested.lstat().st_ctime_ns) if subtitle else None
     digest = publication.digest(requested) if subtitle else None
-    proof = publication.content_proof(media) if video and subtitle else None
-    if subtitle and (not video or not proof or (confirmed is not None and
-            deletion_version(media, requested, video, subtitle, *times, digest, proof) not in confirmed)):
+    proof = publication.content_proof(media)
+    if not proof or (subtitle and confirmed is not None and
+            deletion_version(media, requested, video, subtitle, *times, digest, proof) not in confirmed):
         raise publication.ViewChanged('Videon eller undertexten ändrades. Läs in biblioteket igen.')
-    guard = publication.locked(media.parent) if media.parent.is_dir() else contextlib.nullcontext()
-    with guard as directory, publication.connection(database) as db:
+    with publication.locked(media.parent) as directory, publication.connection(database) as db:
         db.execute("BEGIN IMMEDIATE")
         publication.ensure_settled(db, media)
         if db.execute("SELECT 1 FROM subtitle_jobs WHERE media_path=? AND status IN (" +
                       ",".join("?" for _ in ACTIVE) + ")", (str(media_path), *ACTIVE)).fetchone():
             raise ValueError("Ett jobb för videon pågår.")
         if subtitle:
-            if directory is None or requested.is_symlink() or not digest:
+            if requested.is_symlink() or not digest:
                 raise ValueError('Borttagningen avvisades. Filen har ändrats.')
         elif os.path.lexists(requested):
             raise ValueError('En ny undertext har tillkommit.')
-        removal = None
-        if subtitle:
+        if not subtitle:
+            if confirmed is not None and not _confirmed_absent(db, media_path, requested, video,
+                                                               media.lstat().st_ctime_ns, proof, confirmed):
+                raise publication.ViewChanged('Videon eller undertexten ändrades. Läs in biblioteket igen.')
+            publication.forget_target(db, media_path, requested.name)
+            return None
+        try:
             removal = remove_with_journal(db, media, requested, video, subtitle, digest, directory,
                                           proof=proof, change_times=times, name=media_name)
+        except publication.AlreadyGone:
+            return None
         publication.forget_target(db, media_path, requested.name)
         cursor = db.execute(
             "INSERT INTO subtitle_jobs(media_path,media_name,status,progress,message,output_path,created_at,updated_at) "
             "VALUES (?,?,'deleted',100,'AI-undertexten är borttagen',?,?,?)", (str(media_path), media_name, str(subtitle_path), stamp, stamp))
         db.execute("INSERT INTO subtitle_intents(job_id,origin,video) VALUES (?,'delete',?)",
                    (cursor.lastrowid, video))
-        if removal:
-            db.execute('UPDATE subtitle_removals SET job_id=? WHERE id=?', (cursor.lastrowid, removal))
+        db.execute('UPDATE subtitle_removals SET job_id=? WHERE id=?', (cursor.lastrowid, removal))
         return cursor.lastrowid
+
+
+def _confirmed_absent(db, media_path, requested, video, video_ctime, proof, confirmed):
+    saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
+    item = next((item for item in (json.loads(saved[0]).get('items', []) if saved else ())
+                 if item.get('path') == str(media_path)), None)
+    if not item or existing_targets(media_path):
+        return False
+    if (item.get('video_id'), item.get('video_ctime_ns'), item.get('content_proof')) != (video, video_ctime, proof):
+        return False
+    entry = item.get('sidecar_versions', {}).get(requested.name, {})
+    shown = deletion_version(media_path, requested, video, entry.get('file'), video_ctime, entry.get('ctime_ns'),
+                             entry.get('sha256'), proof)
+    return bool(shown) and shown in confirmed
 
 
 def enqueue_restart(database, media_path, media_name, subtitle_path, *, shown=None):

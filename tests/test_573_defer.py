@@ -21,7 +21,7 @@ SHA = hashlib.sha256(b'pcm').hexdigest()
 
 def fingerprint(media, total=38.):
     return {'media_path': str(media), 'size_bytes': media.stat().st_size, 'mtime_ns': media.stat().st_mtime_ns,
-            'audio_track': 1, 'duration_seconds': total, 'pause_map_profile': 'whole-track-then-silero-v1',
+            'audio_track': 1, 'generation': cache.generation(media, '0:a:0'), 'duration_seconds': total, 'pause_map_profile': 'whole-track-then-silero-v1',
             'audio_clock': 'container-presentation-v1'}
 
 

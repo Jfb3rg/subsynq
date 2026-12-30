@@ -10,7 +10,7 @@ ENTRIES = (
     ":stream=index,start_time,codec_type,codec_name,profile,width,height,r_frame_rate,avg_frame_rate,"
     "bit_rate,pix_fmt,bits_per_raw_sample,color_transfer,channels,channel_layout"
     ":stream_tags=language,title,BPS"
-    ":stream_disposition=default,forced,hearing_impaired,comment,visual_impaired,attached_pic"
+    ":stream_disposition=default,original,dub,forced,hearing_impaired,comment,visual_impaired,attached_pic"
     ":stream_side_data=side_data_type"
 )
 
@@ -106,13 +106,14 @@ def probe_media(path):
                 "hearing_impaired": bool(flags.get("hearing_impaired")),
                 "commentary": bool(flags.get("comment")),
                 "visual_impaired": bool(flags.get("visual_impaired")),
+                **({key: True for key in ('original', 'dub') if flags.get(key)} if kind == 'audio' else {}),
                 **({"start_seconds": _start(stream)} if kind == "audio" else {}),
             })
         total_bit_rate = _number(data.get("format", {}).get("bit_rate"))
         return {"status": "ok", "duration_seconds": data.get("format", {}).get("duration"),
                 "bit_rate": int(total_bit_rate) if total_bit_rate else None,
                 "start_seconds": _start(data.get("format", {})),
-                "video": video, **tracks}
+                "video": video, **tracks, "audio_roles_version": 1}
     except subprocess.TimeoutExpired:
         return {"status": "error", "message": "Analysen tog för lång tid. Skanna igen för att försöka på nytt."}
     except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError):

@@ -64,10 +64,10 @@ class DeleteNowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.delete(media=outside, subtitle=outside.with_suffix('.ai.sv.srt'))
 
-    def test_a_subtitle_already_gone_is_still_recorded(self):
+    def test_a_subtitle_already_gone_is_reported_and_never_recorded(self):
         self.subtitle.unlink()
-        self.delete()
-        self.assertEqual(latest_jobs(self.database)[str(self.media)]['status'], 'deleted')
+        self.assertIsNone(self.delete())
+        self.assertFalse(latest_jobs(self.database))
 
 
 class RereadOnTheRentedServerTests(unittest.TestCase):
@@ -90,7 +90,6 @@ class RereadOnTheRentedServerTests(unittest.TestCase):
             worker.reread_whisper('large-v3')
         local.assert_called_once()
         self.assertEqual(local.call_args.kwargs['device'], 'cpu')
-
 
 
 class VisibleDeleteButtonTests(unittest.TestCase):

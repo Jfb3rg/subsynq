@@ -53,7 +53,7 @@ import subtitle_cleanup
 from file_generation import same_generation
 from subtitle_paths import existing_targets, is_target, subtitle_candidates, isolated as isolated_outputs  # noqa: F401
 
-VERSION = "0.8.589"
+VERSION = "0.8.590"
 CLEANUP_ROOTS = (Path("/movies"), Path("/tv"), Path("/extra"))
 # Vast.ai and Runpod.io can both rent a server running the whole AI chain
 # (ai/worker.py rent_cloud_chain() via cloud_gpu.py's provider facade). A saved
@@ -244,7 +244,17 @@ def render_audio_track_choice(item, lang="sv", *, selected=None):
     tracks = probe.get('audio', []) if probe.get('status') == 'ok' else []
     if len(tracks) < 2:
         return ''
-    options = [f"<option value=''>{escape(t('audio_track_auto', lang))}</option>"]
+    from language_readers import choose_full_audio_track
+    suggested = choose_full_audio_track(tracks)
+    auto = t('audio_track_auto', lang)
+    why = {'original': ('originalmarkering', 'original flag'), 'default': ('filens förval', 'file default'),
+           'only': ('enda dialogspåret', 'only dialogue track'), 'first': ('dialogspår', 'dialogue track')}
+    reason = why[suggested['method']][lang == 'en']
+    summary = f"{auto} · {t('audio_track_word', lang)} {suggested['index']} · {reason}"
+    if probe.get('audio_roles_version') != 1 and not any('original' in t or 'dub' in t for t in tracks):
+        summary = auto + (' · Scan again to see suggested track' if lang == 'en' else
+                          ' · Skanna om för att se föreslaget spår')
+    options = [f"<option value=''>{escape(summary)}</option>"]
     for track in tracks:
         language = TRACK_LANGUAGES.get(str(track.get('language', 'und')).lower(), track.get('language', 'und'))
         parts = [f"{t('audio_track_word', lang)} {track['index']}", language, str(track.get('codec', '')).upper()]
@@ -254,6 +264,10 @@ def render_audio_track_choice(item, lang="sv", *, selected=None):
             # A long track name must not make the drop-down (and with it the table) as wide as the name.
             title = ' '.join(str(track['title']).split())
             parts.append(title if len(title) <= AUDIO_TRACK_TITLE_LIMIT else title[:AUDIO_TRACK_TITLE_LIMIT - 1].rstrip() + '…')
+        for flag, sv, en in (('default','förval','default'), ('original','original','original'),
+                             ('dub','dubbning','dubbed'), ('commentary','kommentar','commentary')):
+            if track.get(flag):
+                parts.append(en if lang == 'en' else sv)
         chosen = ' selected' if selected == track['index'] else ''
         options.append(f"<option value='{int(track['index'])}'{chosen}>{escape(' · '.join(part for part in parts if part))}</option>")
     return (f"<label class='audio-pick'>{escape(t('audio_track_label', lang))} "
@@ -273,6 +287,13 @@ class BusyError(Exception):
     """Raised when a library scan is already running."""
 
 
+def _track_on_disk(media_path, name, entry):
+    try:
+        return publication.video_id(Path(media_path).with_name(name)) == (entry or {}).get('file')
+    except (OSError, ValueError):
+        return False
+
+
 def keep_concurrent_updates(db, saved, items):
     """Do not overwrite a publication or deletion committed while files were being inspected."""
     current = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
@@ -280,6 +301,10 @@ def keep_concurrent_updates(db, saved, items):
         return
     original = {m['path']: m for m in json.loads(saved[0]).get('items', [])} if saved else {}
     changes = {m['path']: m for m in json.loads(current[0]).get('items', []) if original.get(m['path']) != m}
+
+    scanned = {item['path'] for item in items}
+    items.extend(m for path, m in changes.items()
+                 if path not in scanned and path not in original and Path(path).is_file())
     for index, item in enumerate(items):
         path = item['path']
         latest = changes.get(path)
@@ -301,9 +326,18 @@ def keep_concurrent_updates(db, saved, items):
         prior, newer = (row.get('sidecar_versions', {}) for row in (old, latest))
         for name in prior.keys() | newer.keys():
             if name not in newer:
-                versions.pop(name, None)
+                if not _track_on_disk(path, name, versions.get(name)):
+                    versions.pop(name, None)
             elif prior.get(name) != newer[name]:
+                if name in versions and _track_on_disk(path, name, versions[name]) and not _track_on_disk(path, name, newer[name]):
+                    continue
                 versions[name] = newer[name]
+
+        fetched = opensubtitles.target_path(path).name
+        if (latest.get('opensub_sv_exists') and not old.get('opensub_sv_exists')
+                and _track_on_disk(path, fetched, newer.get(fetched))):
+            item['opensub_sv_exists'] = True
+            item['sidecar_langs'] = sorted({*(item.get('sidecar_langs') or ()), 'sv'})
 
 
 def perform_library_scan(choice=scan_state.ALL, quick=False):
@@ -340,6 +374,7 @@ def perform_library_scan(choice=scan_state.ALL, quick=False):
             with contextlib.closing(sqlite3.connect(DATABASE)) as connection, connection as db:
                 db.execute("BEGIN IMMEDIATE")
                 keep_concurrent_updates(db, saved, result['items'])
+                result['items'].sort(key=scan_state._rank)
                 publication.annotate(db, result['items'])
                 db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_scan', ?)", (json.dumps(result),))
                 db.execute("INSERT OR REPLACE INTO metadata VALUES ('library_directories', ?)", (json.dumps(directories),))
@@ -381,6 +416,7 @@ def render_scan_buttons(selected, library, scanning, token, lang="sv", show="all
 def run_background_scan(choice):
     """Run a scan started from a button, so the page can show live status instead of waiting for the answer."""
     try:
+        settle_interrupted_files()
         perform_library_scan(choice)
     except BusyError:
         pass
@@ -566,6 +602,18 @@ def shown_versions(form):
     return {value for value in form.get('view_version', []) if value}
 
 
+ALREADY_GONE = {'sv': 'Undertexten saknades redan. Ingen fil togs bort.',
+                'en': 'The subtitle was already missing. No file was deleted.'}
+BULK_GONE = {'sv': '{n} undertexter saknades redan. Inget togs bort för dem.',
+             'en': '{n} subtitles were already missing. Nothing was deleted for them.'}
+ENGLISH_TOO = {'sv': ' När engelska är påslaget ersätts även den engelska AI-filen, men bara om den är oförändrad sedan SubSynq skrev den.',
+               'en': ' With English switched on, the English AI file is replaced too, but only if it is unchanged since SubSynq wrote it.'}
+
+
+def confirm_rerun(key, item, lang):
+    return t(key, lang) + (ENGLISH_TOO['en' if lang == 'en' else 'sv'] if item is None or item.get('ai_en_exists') else '')
+
+
 def add_media_to_library(media, wait=60):
     root = next((Path(root) for root in scan_state.LIBRARY_ROOTS.values()
                  if str(media) == root or str(media).startswith(root.rstrip("/") + "/")), None)
@@ -623,6 +671,7 @@ def queue_webhook_media(media, ignore_existing, item=None):
 
 def settle_interrupted_files():
     try:
+        publication.settle_returned(DATABASE)
         publication.settle_removals(DATABASE)
         waiting = subtitle_cleanup.settle_trash(CONFIG / "trash")
         if waiting:
@@ -765,7 +814,7 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
         job_html += (
             f"<small class='job-message'>{escape(t('stale_video_note', lang))}</small>"
             "<form action='/jobs/restart' method='post' class='restart-job-form preserve-seasons' "
-            f"onsubmit=\"return confirm('{escape(t('confirm_restart', lang), quote=True)}')\">"
+            f"onsubmit=\"return confirm('{escape(confirm_rerun('confirm_restart', item, lang), quote=True)}')\">"
             f"<input type='hidden' name='token' value='{escape(token)}'>"
             f"<input type='hidden' name='media_path' value='{escape(item['path'])}'>"
             f"<input type='hidden' name='view_version' value='{publication.item_view(item)}'>"
@@ -789,7 +838,7 @@ def render_media_row(item, nested=False, token="", job=None, ignore_existing=Fal
         # The "Run again" button above covers a replaced video; this one recreates a subtitle the user is unhappy with.
         job_html += (
             "<form action='/jobs/restart' method='post' class='restart-job-form preserve-seasons' "
-            f"onsubmit=\"return confirm('{escape(t('confirm_recreate', lang), quote=True)}')\">"
+            f"onsubmit=\"return confirm('{escape(confirm_rerun('confirm_recreate', item, lang), quote=True)}')\">"
             f"<input type='hidden' name='token' value='{escape(token)}'>"
             f"<input type='hidden' name='media_path' value='{escape(item['path'])}'>"
             f"<input type='hidden' name='return_kind' value='{escape(item['kind'])}'>{show_input(show)}"
@@ -894,7 +943,7 @@ def render_bulk_bar(selected, token, lang="sv", show="all", *, compact=False):
 
     confirm_start = escape(t("bulk_confirm_start", lang), quote=True)
     confirm_delete = escape(t("bulk_confirm_delete", lang), quote=True)
-    confirm_recreate = escape(t("bulk_confirm_recreate", lang), quote=True)
+    confirm_recreate = escape(confirm_rerun("bulk_confirm_recreate", None, lang), quote=True)
     return (
         "<form id='bulk-form' class='bulk-bar preserve-seasons' data-bulk-bar action='/jobs/bulk' method='post'>"
         f"<input type='hidden' name='token' value='{escape(token, quote=True)}'>"
@@ -1200,7 +1249,6 @@ def render_extra_page(library, paths, items, jobs, ignore_existing, show, token,
             f"<p>{escape(t(help_key, lang))}</p><table><thead><tr>"
             f"<th>{escape(t('extra_folder', lang))}</th><th>{escape(t('models_col_state', lang))}</th>"
             f"</tr></thead><tbody>{''.join(folders)}</tbody></table></details></div>")
-
 
 
 def render_library(items, selected, token="", jobs=None, ignore_existing=False, lang="sv", show="all", *, rich=False, skeleton=False):
@@ -1528,7 +1576,6 @@ def render_overview_job_card(jobs, library_by_path, lang="sv"):
     )
 
 
-
 QUEUE_STATUS_KEYS = {
     "queued": "queue_queued", "transcribing": "queue_transcribing", "translating": "queue_translating",
     "verifying": "queue_verifying", "writing": "queue_writing",
@@ -1657,7 +1704,7 @@ def render_queue_job_row(job, library_by_path, token, *, cancellable, lang="sv",
     item = library_by_path.get(job.get('media_path'))
     if not cancellable and status in RERUNNABLE_STATUSES and token and item:
         replace = bool(item.get('ai_sv_exists'))
-        confirmation = (f" onsubmit=\"return confirm('{escape(t('confirm_restart', lang), quote=True)}')\""
+        confirmation = (f" onsubmit=\"return confirm('{escape(confirm_rerun('confirm_restart', item, lang), quote=True)}')\""
                         if replace else '')
         retry_html = (
             f"<form action='/jobs/retry' method='post'{confirmation}>{page_field}"
@@ -2828,7 +2875,7 @@ class Handler(BaseHTTPRequestHandler):
                         db.execute("INSERT OR REPLACE INTO metadata VALUES ('opensubtitles_requests', ?)",
                                    (json.dumps(pending + [{'media_path': item['path'], 'video_id': version, 'audio_track': track}]),))
                     raise opensubtitles.OpenSubtitlesError(f"{item['name']}: {check} Det tar ungefär en halv minut; ladda om sidan.") from check
-                opensubtitles.mark_in_library(DATABASE, item['path'])
+                opensubtitles.mark_in_library(DATABASE, item['path'], video=version)
                 notice = (f"{item['name']}: svensk undertext hämtad från OpenSubtitles (matchad på {result['how']}"
                           + (f", utgåva {result['release']}" if result.get('release') else '') + ')'
                           + (f" · {result['remaining']} nedladdningar kvar i dag" if result.get('remaining') is not None else '') + '.')
@@ -2874,7 +2921,7 @@ class Handler(BaseHTTPRequestHandler):
                 if item.get('embedded_sv_exists') and not ignore_existing:
                     raise ValueError('Avsnittet har redan en inbäddad svensk undertext.')
                 enqueue_job(DATABASE, item['path'], item['name'],
-                            requested_audio_track(form.get('audio_track', [''])[0], item), expected_video=item.get('video_id'),
+                            requested_audio_track(form.get('audio_track', [''])[0], item), scanned_item=item, expected_video=item.get('video_id'),
                             shown=shown_versions(form))
             except publication.ViewChanged:
                 return self.review_changed_view(form, item['kind'])
@@ -2904,7 +2951,7 @@ class Handler(BaseHTTPRequestHandler):
             except (sqlite3.Error, OSError, ValueError):
                 self.respond(503, 'text/plain', 'Biblioteket kunde inte läsas.')
                 return
-            done = skipped = changed = 0
+            done = skipped = changed = gone = 0
             # Same rules as the single-file buttons; a file that no longer qualifies
             # (or already has an active job) is skipped, never forced.
             for media_path in media_paths:
@@ -2924,9 +2971,11 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError('not eligible')
                         if action == 'recreate':
                             enqueue_restart(DATABASE, item['path'], item['name'], item['ai_sv_path'], shown=shown_versions(form))
-                        else:
-                            delete_subtitle_now(DATABASE, item['path'], item['name'], item['ai_sv_path'],
-                                                confirmed=set(form.get('delete_version', [])))
+                        elif delete_subtitle_now(DATABASE, item['path'], item['name'], item['ai_sv_path'],
+                                                 confirmed=set(form.get('delete_version', []))) is None:
+                            gone += 1
+                            skipped += 1
+                            continue
                     done += 1
                 except publication.ViewChanged:
                     refresh_changed_view(media_path, wait=0)
@@ -2938,7 +2987,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(303)
             self.send_header('Location', library_return_path(return_kind, 'bulk', form.get('return_show', [''])[0])
                              + f'&bulk_action={action}&done={done}&skipped={skipped}'
-                             + ('&review=1' if changed else ''))
+                             + (f'&gone={gone}' if gone else '') + ('&review=1' if changed else ''))
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
@@ -2949,17 +2998,19 @@ class Handler(BaseHTTPRequestHandler):
                     saved = db.execute("SELECT value FROM metadata WHERE key='library_scan'").fetchone()
                 library = json.loads(saved[0]) if saved else {'items': []}
                 item = next((candidate for candidate in library['items']
-                             if candidate.get('path') == media_path and candidate.get('ai_sv_exists')), None)
+                             if candidate.get('path') == media_path), None)
                 job = latest_jobs(DATABASE).get(media_path)
-                if item is None or not item.get('ai_sv_path'):
+                if item is None:
                     raise ValueError('Undertextfilen finns inte i den aktuella biblioteksskanningen.')
                 active_statuses = {'queued', 'transcribing', 'translating', 'verifying', 'writing',
                                    'cancel_requested', 'delete_queued', 'deleting',
                                    'restart_queued', 'restarting'}
                 if job and job.get('status') in active_statuses:
                     raise ValueError('Ett aktivt jobb måste avslutas innan AI-undertexten kan tas bort.')
-                delete_subtitle_now(DATABASE, item['path'], item['name'], item['ai_sv_path'],
-                                    confirmed=set(form.get('delete_version', [])))
+
+                removed = (delete_subtitle_now(DATABASE, item['path'], item['name'], item['ai_sv_path'],
+                                               confirmed=set(form.get('delete_version', [])))
+                           if item.get('ai_sv_exists') and item.get('ai_sv_path') else None)
             except publication.ViewChanged:
                 kind = 'queue' if form.get('return_kind', [''])[0] == 'queue' else item['kind']
                 return self.review_changed_view(form, kind)
@@ -2967,8 +3018,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(400, 'text/plain', str(error))
                 return
             self.send_response(303)
-            self.send_header('Location', '/queue?job=deleted' if form.get('return_kind', [''])[0] == 'queue'
-                             else library_return_path(item['kind'], 'deleted', form.get('return_show', [''])[0]))
+            event = 'gone' if removed is None else 'deleted'
+            self.send_header('Location', f'/queue?job={event}' if form.get('return_kind', [''])[0] == 'queue'
+                             else library_return_path(item['kind'], event, form.get('return_show', [''])[0]))
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
@@ -3712,6 +3764,9 @@ class Handler(BaseHTTPRequestHandler):
                         query.get('bulk_action', [''])[0], 'bulk_notice_deleted')
                     queued_notice = ('<p class="success" role="status">' + escape(t(notice_key, data["ui_language"]).format(
                         done=query.get("done", ["0"])[0][:9], skipped=query.get("skipped", ["0"])[0][:9])) + '</p>')
+                    if re.fullmatch('[1-9][0-9]{0,8}', query.get('gone', [''])[0]):
+                        gone_note = BULK_GONE['en' if data['ui_language'] == 'en' else 'sv'].format(n=query['gone'][0])
+                        queued_notice += f'<p role="status">{escape(gone_note)}</p>'
                     if query.get('review', [''])[0] == '1':
                         message = escape(t('bulk_review', data['ui_language']))
                         queued_notice += f'<p role="alert">{message}</p>'
@@ -3725,6 +3780,9 @@ class Handler(BaseHTTPRequestHandler):
             if path in ('/queue', '/library') and event in ('review', 'unverified'):
                 notice = escape(t('view_' + event, data["ui_language"]))
                 content = f'<div class="card" role="alert">{notice}</div>' + content
+            elif path in ('/queue', '/library') and event == 'gone':
+                notice = escape(ALREADY_GONE['en' if data['ui_language'] == 'en' else 'sv'])
+                content = f'<div class="card" role="status">{notice}</div>' + content
             body = render_page(page_title, active_nav, content, data["theme"], data["accent"],
                                 jobs, display_hardware, SCAN_TOKEN, data["ui_language"])
             self.respond(200, "text/html", body)

@@ -24,9 +24,10 @@ def words(start, end, count=6, **extra):
 
 
 def row(i, start, end, text, **extra):
-    base = dict(id=i, start=start, end=end, source='x', sv=text, source_language='en', words=words(start, end),
+    base = dict(id=i, start=start, end=end, sv=text, source_language='en', words=words(start, end),
                 reading_time_limit='next_cue')
     base.update(extra)
+    base.setdefault('source', ' '.join(w.get('word', '') for w in base.get('words') or ()) or 'x')
     return base
 
 
@@ -163,7 +164,7 @@ class Balance(unittest.TestCase):
         base = row(1, 10.0, 18.0, TWO)
         cases = [(dict(words=[dict(w, speaker=n % 2) for n, w in enumerate(base['words'])]), 'speaker_change'),
                  (dict(words=None), 'no_word_times'),
-                 (dict(words=[dict(base['words'][0], end=10.1), dict(base['words'][1], start=10.7, end=17.9)]), 'pause'),
+                 (dict(source='w0 w1', words=[dict(base['words'][0], end=10.1), dict(base['words'][1], start=10.7, end=17.9)]), 'pause'),
                  (dict(sv='- ' + TWO), 'dialogue_or_format')]
         for changes, reason in cases:
             with self.subTest(reason=reason):
@@ -279,7 +280,7 @@ class Boundary(unittest.TestCase):
         self.assertEqual(len(layout([rows[0], dict(rows[1], **{BREAK_KEY: True})], duration=10)[0]), 2)
 
         def lead(i, start, end, text):
-            return dict(id=i, start=start, end=end, source='x', sv=text, speaker='A', source_language='en',
+            return dict(id=i, start=start, end=end, source='w0 w1', sv=text, speaker='A', source_language='en',
                         reading_time_limit='next_cue', words=words(start, end, 2))
         rows = [lead(1, 1.0, 1.3, 'Vänta'), lead(2, 1.3, 3.0, 'Vi kommer snart.')]
         self.assertEqual(len(layout(rows, duration=10, join_short=True)[0]), 1)
@@ -442,8 +443,8 @@ class Report(unittest.TestCase):
         self.assertEqual((report['balance']['rows'], report['balance']['screens']), (1, 3))
         self.assertGreater(report['balance']['moved_ms'], 0)
         self.assertEqual(report['same_id']['comparison']['status'], 'improved')
-        self.assertEqual(report['stops'], dict(reference=False, published=False))
-        self.assertEqual(report['published']['short'], 0)
+        self.assertEqual(report['stops'], dict(reference=False, computed=False))
+        self.assertEqual(report['computed']['short'], 0)
         self.assertEqual(report['reference']['short'], 1)
         row2 = next(r for r in report['ids'] if r['id'] == 2)
         self.assertEqual((row2['reference_minimum_ms'],row2['divided_minimum_ms'],row2['minimum_ms'],row2['reasons']),
@@ -455,14 +456,14 @@ class Report(unittest.TestCase):
             off = rb.report(Display, job, rows, 'sv')
         self.assertEqual(off['balance']['comparison']['status'], 'unchanged')
         self.assertEqual((off['balance']['enabled'], off['balance']['rows']), (False, 0))
-        self.assertEqual(off['published'], off['divided'])
+        self.assertEqual(off['computed'], off['divided'])
 
     def test_uncertain_source_unchanged_and_reasons_reported(self):
         job, rows = self.job_rows(source_retry_fragment='Vi måste')
         report = rb.report(Display, job, rows, 'sv')
         self.assertEqual(report['same_id']['comparison']['status'], 'unchanged')
         self.assertEqual(report['balance']['rows'], 0)
-        self.assertEqual(report['published'], report['reference'])
+        self.assertEqual(report['computed'], report['reference'])
         row2 = next(r for r in report['ids'] if r['id'] == 2)
         self.assertEqual(row2['reasons'], ['layout_split'])
         self.assertEqual(report['remaining'], {'layout_split': 1})
@@ -478,11 +479,11 @@ class Report(unittest.TestCase):
         self.assertEqual(earlier['counts']['eligible'], 0)                    # no boundary or gap information
         self.assertEqual(earlier['eligible_comparison']['status'], 'unchanged')
         self.assertIn(earlier['comparison']['status'], ('improved', 'unchanged'))
-        published = rb.report(Display, job, rows, 'sv')['published']
+        published = rb.report(Display, job, rows, 'sv')['computed']
         known = copy.deepcopy(job)
         known['reading_context'].update(boundaries=[], open_gaps=[])
         again = rb.report(Display, known, rows, 'sv')
-        self.assertEqual(again['published'], published)                       # a preview never changes the published SRT
+        self.assertEqual(again['computed'], published)
 
 
 class ShortFormBudget(unittest.TestCase):

@@ -501,7 +501,6 @@ def _handled(key):
             or key.startswith(("trial_", "risk_")))
 
 
-
 # Each entry: (key, allowed codes, counters per code). Counters are the worker's own
 # registered uses; a missing counter means no recorded use, never an estimated effect.
 TRIALS = (
@@ -578,6 +577,10 @@ def _trial_attempt(attempt, lang):
                 f"<small>{_lines(raw)}</small></p></div>")
     partial = bool(metrics.get("metrics_dropped"))
     rows = [_trial_row(key, codes, counters, metrics, partial, lang) for key, codes, counters in TRIALS]
+    for key, count in (("reader_groups", "reader_hits"), ("label_groups", "labels_reordered"),
+                       ("repair_batch", "batch_attempts")):
+        if "trial_" + key in metrics:
+            rows.append(_trial_row("trial_" + key, (1,), {1: (("trial_" + count,),)}, metrics, partial, lang))
     if metrics.get("trial_review") == 1 and "trial_brief_saved_chars" in metrics:
         rows.append(t("perf_trial_brief_saved_chars", lang).format(count=metrics["trial_brief_saved_chars"]))
     memory = _trial_memory(metrics, partial, lang)
@@ -982,7 +985,6 @@ def _pressure(attempt, lang):
     rows.append(label('En minnesdipp visar inte vilken process som orsakade ett motorfel.',
                       'A memory dip does not identify the process responsible for an engine failure.'))
     return f'<h2>{escape(title)}</h2><p>{_lines(rows)}</p>'
-
 
 
 def _cleanup(attempt, lang):

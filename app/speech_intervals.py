@@ -11,6 +11,16 @@ def bounds(item):
             return a, b
 
 
+def quantized(start, end, total=None):
+    if (any(type(t) not in (float, int) or not isfinite(t) for t in (start, end)) or not 0 <= start <= end
+            or total is not None and end > total + .00001):
+        raise ValueError('Talkontrollen gav ogiltiga ljudintervall.')
+    a, b = round(start * 16000), round(end * 16000)
+    if total is not None:
+        b = min(b, round(total * 16000))
+    return (a / 16000, b / 16000) if a < b else None
+
+
 def union(spans):
     result = []
     for a, b in sorted(spans):
@@ -43,7 +53,6 @@ def subtract(spans, covered):
 
 def speaker(item):
     return item.get('speaker_id') if item.get('speaker_id') is not None else item.get('speaker')
-
 
 
 # track, executor and segmentation pass that produced it; ID 0 is a speaker. Nothing here infers a speaker from text, rhythm,
@@ -191,11 +200,28 @@ class Index:
                 yield item
 
 
-def distribute(candidates, limit, stats, *, risk=lambda item: 0):
+def track_part(item, total):
+    return min(2, max(0, int(3 * (item['start'] + item['end']) / 2 / total)))
+
+
+def track_parts(items, chosen, total):
+    parts = []
+    for part in range(3):
+        here = [i for i in items if track_part(i, total) == part]
+        left = [i for i in here if id(i) not in chosen]
+        parts.append(dict(start=round(total * part / 3, 3), end=round(total * (part + 1) / 3, 3), possible=len(here),
+                          selected=len(here) - len(left), remaining=len(left),
+                          remaining_seconds=round(sum(i['end'] - i['start'] for i in left), 3)))
+    return parts
+
+
+def distribute(candidates, limit, stats, *, risk=lambda item: 0, total=None):
     items = sorted(candidates, key=lambda x: (x['start'], x['end']))
     stats.update(
         possible=len(items), selected=min(limit, len(items)), performed=0, recovered=0, skipped=[], limit=limit
     )
+    if total:
+        stats['parts'] = track_parts(items, {id(i) for i in items}, total)
     if len(items) <= limit:
         return items
     spans = union((i['start'], i['end']) for i in items)
@@ -206,7 +232,7 @@ def distribute(candidates, limit, stats, *, risk=lambda item: 0):
         mid = (item['start'] + item['end']) / 2
         k = bisect_right(ends, mid)
         point = elapsed[k] + mid - spans[k][0]
-        bins[min(2, int(3 * point / elapsed[-1]))].append(index)
+        bins[track_part(item, total) if total else min(2, int(3 * point / elapsed[-1]))].append(index)
     for group in bins:
         # Break equal risk by distance to the middle of the section.
         center = (group[0] + group[-1]) / 2 if group else 0
@@ -222,6 +248,8 @@ def distribute(candidates, limit, stats, *, risk=lambda item: 0):
         for i, r in enumerate(items)
         if i not in selected
     ]
+    if total:
+        stats['parts'] = track_parts(items, {id(items[i]) for i in selected}, total)
     return [items[i] for i in sorted(selected)]
 
 
@@ -229,3 +257,7 @@ def skip_selected(stats, item, reason):
     stats['selected'] -= 1
     stats['skipped'].append(dict(start=item['start'], end=item['end'], language=item.get('language'),
                                  speaker=speaker(item), reason=reason))
+    if stats.get('parts'):
+        part = stats['parts'][track_part(item, stats['parts'][-1]['end'])]
+        part.update(selected=part['selected'] - 1, remaining=part['remaining'] + 1,
+                    remaining_seconds=round(part['remaining_seconds'] + item['end'] - item['start'], 3))

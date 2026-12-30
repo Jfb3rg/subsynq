@@ -120,7 +120,7 @@ class QueueRetryTests(unittest.TestCase):
         job['status'] = 'transcribing'
         self.assertNotIn("action='/jobs/delete'", server.render_queue_job_row(job, {self.item['path']: self.item}, 'safe', cancellable=True))
 
-    def test_delete_from_the_queue_returns_to_the_queue(self):
+    def test_delete_without_file_proof_returns_to_the_queue_without_recording_a_move(self):
         self.item.update(ai_sv_exists=True, ai_sv_path='/extra/clip.ai.sv.srt')
         self.save_scan()
         self.set_status('completed')
@@ -137,8 +137,9 @@ class QueueRetryTests(unittest.TestCase):
         with patch.object(server, 'DATABASE', self.db), patch.object(server, 'SCAN_TOKEN', 'safe'):
             handler.do_POST()
         handler.send_response.assert_called_once_with(303)
-        handler.send_header.assert_any_call('Location', '/queue?job=deleted')
-        self.assertEqual(latest_jobs(self.db)[self.item['path']]['status'], 'deleted')     # removed at once, not queued (0.8.358)
+
+        handler.send_header.assert_any_call('Location', '/queue?job=unverified')
+        self.assertEqual(latest_jobs(self.db)[self.item['path']]['status'], 'completed')
 
     def test_waiting_reruns_and_removals_are_counted_and_shown_like_the_menu_does(self):
         jobs = {f'/extra/{n}.mp4': {'id': n, 'status': status, 'media_path': f'/extra/{n}.mp4', 'media_name': f'{n}.mp4', 'updated_at': f'2026-10-25T18:0{n}'}

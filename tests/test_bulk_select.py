@@ -120,17 +120,33 @@ class BulkRouteTests(unittest.TestCase):
         self.assertFalse(latest_jobs(self.database))
 
     def test_delete_queues_only_files_with_an_ai_subtitle(self):
-        status, location = self.post({"token": server.SCAN_TOKEN, "action": "delete", "return_kind": "movie",
-                                      "media_path": [MISSING["path"], HAS_AI["path"]]})
+        root = Path(self.folder.name).resolve()
+        media, target = root / "film.mkv", root / "film.ai.sv.srt"
+        media.write_bytes(b"video")
+        target.write_text("1\n00:00:01,000 --> 00:00:02,000\nHej\n", encoding="utf-8")
+        pub = server.publication
+        times = {"video_ctime_ns": media.lstat().st_ctime_ns, "content_proof": pub.content_proof(media)}
+        real = {**HAS_AI, **times, "path": str(media), "name": media.name, "ai_sv_path": str(target), "video_id": pub.video_id(media),
+                "sidecar_versions": {target.name: {"file": pub.video_id(target), "ctime_ns": target.lstat().st_ctime_ns,
+                                                   "sha256": pub.digest(target)}}}
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE metadata SET value=? WHERE key='library_scan'",
+                       (json.dumps({"scanned_at": None, "items": [MISSING, HAS_AI, real]}),))
+        remove = server.delete_subtitle_now
+        self.enterContext(mock.patch.object(server, "delete_subtitle_now", lambda *a, **k: remove(*a, roots=(root,), **k)))
+
+        form = {"token": server.SCAN_TOKEN, "action": "delete", "return_kind": "movie",
+                "media_path": [MISSING["path"], HAS_AI["path"], str(media)], "delete_version": [server.removal_version(real)]}
+        status, location = self.post(form)
         self.assertEqual(status, 303)
-        self.assertIn("done=1", location)
+        self.assertIn("done=1&skipped=2", location)
         jobs = latest_jobs(self.database)
-        self.assertEqual(set(jobs), {HAS_AI["path"]})
-        self.assertEqual(jobs[HAS_AI["path"]]["status"], "deleted")          # removed at once, not queued (0.8.358)
+        self.assertEqual({path: job["status"] for path, job in jobs.items()}, {str(media): "deleted"})
+        self.assertFalse(target.exists())
         # A second click finds nothing left to delete.
-        _, location = self.post({"token": server.SCAN_TOKEN, "action": "delete", "return_kind": "movie",
-                                 "media_path": [HAS_AI["path"]]})
+        _, location = self.post(form)
         self.assertIn("done=0", location)
+        self.assertEqual(latest_jobs(self.database), jobs)
 
     def test_recreate_queues_a_safe_delete_and_rerun_only_for_files_with_an_ai_subtitle(self):
 

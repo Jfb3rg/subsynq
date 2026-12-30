@@ -6,6 +6,14 @@ De äldre posterna nedan beskriver läget vid respektive version. Senare
 rättelser gäller framför äldre slutsatser. Detta är inte en fullständig lista
 över varje version; mellanliggande ändringar finns i Git-historiken.
 
+## 0.8.590
+
+* Säkrare val av ljudspår, kontroll av språkbyten och omläsning av luckor. Ord från intilliggande repliker och olika talare hålls isär.
+* Granskningen följer betydelse och upprepningar fram till den skrivna undertexten. Korta repliker kan visas tillsammans när talare och ordtider ger stöd för det.
+* Kön, biblioteket och rapporten skiljer på resultatet av ett försök och den sparade filen för varje språk. Förbättrat skydd vid omkörning, borttagning, lagringsavbrott och samtidig skanning.
+* Molnöverföringar har en total tidsgräns. Avbrott och väntande överföringar hanteras tydligare. Försök att minska modellbyten och antalet granskningsanrop är avstängda från början.
+* Avsluta pågående jobb och molnsessioner före uppdateringen. Uppdatera webb och worker tillsammans. Skanna om äldre biblioteksposter om ljudspårsinformation saknas.
+
 ## 0.8.589
 
 * Äldre skanningar kompletteras med uppgifter om video och undertext. Köning, omkörning och borttagning jämför versionerna på sidan med filerna på disk.

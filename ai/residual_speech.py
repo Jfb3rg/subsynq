@@ -10,11 +10,13 @@ from language_readers import reader_for, timed_rows
 from reader_timing import align_result
 from unread_speech import confirm_gap
 from language_packs import LanguagePackOff
-from language_regions import fitting_rows, UNREAD_MAXIMUM_REGIONS, RETRY_WINDOW_SECONDS
+from language_map import LANGUAGE_CODES, MIN_LANGUAGE_PROBABILITY
+from language_regions import answer_support, fitting_rows, UNREAD_MAXIMUM_REGIONS, RETRY_WINDOW_SECONDS
+from language_registry import same_language
 from model_families import family, FAMILIES
 from model_pause import ModelPaused, ModelStatusUnknown
 from optional_steps import FAILURES, failure_code
-from speech_intervals import distribute, speaker_origin, speaker
+from speech_intervals import distribute, speaker_origin, speaker, track_parts
 from speech_risks import residuals, samples, RATE
 from translation_qa import source_is_cut_off
 
@@ -296,10 +298,70 @@ def local_language(worker, job, models, device, audio, item, folder):
         return None
 
 
+def heard_language(unit):
+    if unit.get('status') == 'candidate':
+        return unit.get('language')
+    whisper = unit.get('whisper') or {}
+    language = whisper.get('language')
+    if language not in LANGUAGE_CODES or (whisper.get('probability') or 0) < MIN_LANGUAGE_PROBABILITY:
+        return None
+
+    qwen = (unit.get('qwen') or {}).get('language')
+    agreed = (qwen and same_language(qwen, language)) or answer_support(unit.get('third'), language) == 'confident'
+    return language if agreed and not reader_for(language) else None
+
+
+def forced_conflicts(routing, rows, plan):
+    check = routing.get('inside_check')
+    if not check:
+        return []
+    record = plan['forced_language'] = dict(checked=0, confirmed=0, unconfirmed=0, conflict=0, replaced=[],
+                                             skipped=len(check.get('skipped') or ()),
+                                             **({'unavailable': check['unavailable']} if check.get('unavailable') else {}))
+    found = []
+    for unit in check.get('units') or ():
+        a, b = unit['start'], unit['end']
+        near = [r for r in rows if r['start'] < b and a < r['end']]
+        touched = [r for r in near if any(w['start'] < b and a < w['end'] for w in r.get('asr_words') or [r])]
+        if not touched:
+            continue
+        record['checked'] += 1
+        language = heard_language(unit)
+        if language is None:
+            record['unconfirmed'] += 1
+            continue
+        wrong = [r for r in touched if not same_language(r.get('source_language') or '', language)]
+        if not wrong:
+            record['confirmed'] += 1
+            continue
+        record['conflict'] += 1
+        for row in wrong:
+            row.update(source_unclear=True, local_language_conflict=dict(
+                start=a, end=b, language=language, forced_language=unit.get('forced_language')))
+        low, high = unit.get('context_start', a), unit.get('context_end', b)
+        whole = near == wrong and all(low <= r['start'] < r['end'] <= high for r in wrong)
+        item = dict(start=a, end=b, first_sample=samples(a), stop_sample=samples(b), language=language, speaker=None,
+                    strict_ms=round((b - a) * 1000), status='pending' if whole else 'mixed_row', hint=False,
+                    forced_language=unit.get('forced_language'), owner=[low, high])
+        found.append((item, wrong))
+    return found
+
+
+def covers(new, old):
+    words = [w for r in new for w in r.get('asr_words') or ()]
+    return all(any(n['start'] - .15 < w['end'] and w['start'] < n['end'] + .15 for n in words)
+               for r in old for w in r.get('asr_words') or [r])
+
+
+def priority(item):
+    known = 1 if item.get('language') and not item.get('local_check') else 0
+    return (3 if item['hint'] else 2 if item.get('forced_language') else known), item['strict_ms']
+
+
 def recover(worker, job, media, models, device, audio, routing, rows, plan, folder, total):
     items = residuals(routing, rows, plan.get('readings', ()), total)
     limit = capacity(job, plan, total)
-    stats = {}
+    stats = plan.setdefault('budgets', {})['residual'] = {}
     first_reading = len(plan.get('readings', ()))
     stale = plan.get('execution_device', device) != device or routing.get(
         'audio_sha256', plan.get('audio_sha256')
@@ -322,20 +384,34 @@ def recover(worker, job, media, models, device, audio, routing, rows, plan, fold
             item['status'] = reason
         else:
             ready.append(item)
-    selected = []
-    for priority in (True, False):
-        group = [i for i in ready if i['hint'] is priority]
-        selected.extend(distribute(group, limit - len(selected), stats, risk=lambda i: i['strict_ms']))
+    forced = {}
+    for item, replaced in [] if stale else forced_conflicts(routing, rows, plan):
+        items.append(item)
+        forced[id(item)] = replaced
+        if item['status'] == 'pending':
+            ready.append(item)
+    items.sort(key=lambda i: (i['start'], i['end']))
+    selected = distribute(ready, limit, stats, risk=priority, total=total)
+    chosen = {id(i) for i in selected}
+
+    queue = [*selected, *sorted((i for i in ready if id(i) not in chosen), key=priority, reverse=True)]
     used = 0
+
+    def others(item):
+        replaced = {id(r) for r in forced.get(id(item), ())}
+        return [r for r in rows if id(r) not in replaced] if replaced else rows
     from spanish_reader import _speech_maps
 
     maps, failed = _speech_maps(routing), set()
     # Prefer first reads over expansions. Keep all existing requests and models on their selected route.
     for extended in (False, True):
-        for item in selected:
-            if (not extended and item['status'] != 'pending') or (extended and item['status'] != 'fragment'):
+        for item in queue:
+
+
+            if (not extended and item['status'] != 'pending') or (
+                    extended and item['status'] not in ('fragment', 'witness_window_edge')):
                 continue
-            if used >= limit or not free(item, rows):
+            if used >= limit or not free(item, others(item)):
                 if not extended:
                     item['status'] = 'budget_exhausted' if used >= limit else 'occupied'
                 continue
@@ -371,7 +447,8 @@ def recover(worker, job, media, models, device, audio, routing, rows, plan, fold
                     item['status'] = 'language_check_unavailable' if item.get('language_failure') else 'unknown_language'
                     job['_edge_window_misses'] = job.get('_edge_window_misses', 0) + 1
                     continue
-            region, reason = region_for(item, routing, plan, total, extended)
+            place = dict(item, start=item['owner'][0], end=item['owner'][1]) if item.get('owner') else item
+            region, reason = region_for(place, routing, plan, total, extended)
             if region and item.get('local_check'):
                 x, y = item['language_window']
                 region.update(start=x, end=y, context=[round(item['start'] - x, 6), round(y - item['end'], 6)],
@@ -401,7 +478,18 @@ def recover(worker, job, media, models, device, audio, routing, rows, plan, fold
                 if x / RATE < item['end'] and item['start'] < y / RATE
             ]
             region['voice_maps'] = maps
-            item['status'] = read(worker, job, media, models, device, audio, rows, plan, folder, region, used)
+            present = others(item)
+            before = {id(r) for r in present}
+            item['status'] = read(worker, job, media, models, device, audio, present, plan, folder, region, used)
+            if present is not rows and item['status'] == 'inserted':
+                replaced, new = forced[id(item)], [r for r in present if id(r) not in before]
+                if covers(new, replaced):
+                    plan['forced_language']['replaced'].extend(dict(r) for r in replaced)
+                    rows[:] = present
+                else:
+                    item['status'] = 'partial_replacement'
+                    for record in plan.get('readings', ())[-1:]:
+                        record.update(status='rejected', risk_status='partial_replacement', rows=[])
             if item['status'] in ('model_error', 'model_timeout', 'model_memory', 'model_paused'):
                 failed.add(region['reader']['id'])
             if item['status'] != 'inserted':
@@ -409,6 +497,13 @@ def recover(worker, job, media, models, device, audio, routing, rows, plan, fold
     for item in items:
         if item['status'] == 'pending':
             item['status'] = 'budget_exhausted'
+
+    entry = lambda i, reason: dict(start=i['start'], end=i['end'], language=i['language'], speaker=speaker(i), reason=reason)
+    stats.update(possible=len(items), selected=sum('window_id' in i for i in items), performed=used,
+                 recovered=sum(i['status'] == 'inserted' for i in items),
+                 skipped=[entry(i, 'budget') for i in items if i['status'] == 'budget_exhausted'],
+                 excluded=[entry(i, i['status']) for i in items if 'window_id' not in i and i['status'] != 'budget_exhausted'],
+                 parts=track_parts(items, {id(i) for i in items if 'window_id' in i}, total) if total else [])
     counts = Counter(i['status'] for i in items)
     details = sorted(items, key=lambda i: 'window_id' not in i)[: edges.DETAIL_LIMIT]
     attempts = plan.get('readings', ())[first_reading:]
@@ -425,6 +520,7 @@ def recover(worker, job, media, models, device, audio, routing, rows, plan, fold
                 'unverified_witness',
                 'invalid_witness_times',
                 'witness_outside_gap',
+                'witness_window_edge',
                 'model_error',
                 'model_timeout',
                 'model_memory',
@@ -447,6 +543,7 @@ def recover(worker, job, media, models, device, audio, routing, rows, plan, fold
         selected=len(selected),
         windows=used,
         limit=limit,
+        parts=stats['parts'],
         statuses=dict(counts),
         details=details,
         omitted=len(items) - len(details),

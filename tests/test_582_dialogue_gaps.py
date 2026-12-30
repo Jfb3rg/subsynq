@@ -118,10 +118,13 @@ class DialogueGaps(TestCase):
             with self.subTest(total=total, count=len(units)):
                 self.assertIs(evidence.withhold_dialogue_gaps(units, total, checks_for(units), primary()), units)
 
-    def recover(self, device, fail=False):
+    def recover(self, device, fail=False, *, cache_dir=None, identity=None, observe=None):
         worker, models = Mock(), Mock()
         worker.STANDARD_PIPELINE = worker.GENERALIST_FALLBACK_ENABLED = True
-        worker.MODEL_JOB = worker.LANGUAGE_UNIT_CACHE_DIR = None
+        worker.MODEL_JOB = None
+        worker.LANGUAGE_UNIT_CACHE_DIR = cache_dir
+        worker.audio_map.return_value = '0:1'
+        worker.cloud_label_identity.return_value = identity
         worker.QWEN_LANGUAGE_HINTS = worker.QWEN_TO_WHISPER = {}
         worker.routing_speech_spans.return_value = []
 
@@ -164,14 +167,16 @@ class DialogueGaps(TestCase):
         with wave.open(str(audio), 'wb') as output:
             output.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
             output.writeframes(bytes(90*16000*2))
-        with patch('region_routing.selected_pcm', return_value=(audio, 90., 'fixture')), \
-                patch('region_routing.cache_conditions', return_value={}), \
+        with patch('region_routing.selected_pcm', return_value=(audio, 90., 'a'*64 if cache_dir else 'fixture')), \
+                patch('region_routing.cache_conditions', return_value={'unverified': None} if cache_dir else {}), \
                 patch('reader_language_evidence.skipped', return_value=None), \
                 patch('reader_language_evidence.split_by_pauses', return_value=[]), \
                 patch('reader_language_evidence.gather', side_effect=gather):
             regions, _ = region_routing.route(worker, job, None, models, device, mapped, folder,
                                                    primary=[dict(owner_start=0., owner_end=5.)])
         self.assertEqual(regions, [])
+        if observe:
+            observe(worker)
         return job['language_routing']
 
     def test_real_route_and_report_on_each_device_with_simulated_responses(self):

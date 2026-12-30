@@ -273,6 +273,19 @@ def reader_revisions(device, evidence, root=Path('/models')):
     return result if all(result.values()) else None
 
 
+def generation(media, stream):
+    from file_generation import content_proof
+    from selected_audio import decode_command
+    def version():
+        st = media.lstat()
+        return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    before = version()
+    proof = content_proof(media)
+    if not proof or version() != before:
+        raise ValueError('Videon ändrades eller kunde inte identifieras inför språkanalysen.')
+    return dict(schema=2, file=before, proof=proof, decoder=decode_command('input', stream, 'pcm.wav'))
+
+
 def inventory_digest(data):
     fields = ('source', 'execution_device', 'decoder_profile', 'primary_revision', 'audio_sha256',
               'audio_timeline', 'languages', 'language_observations', 'pause_map', 'generator_exhausted',
@@ -349,3 +362,14 @@ def remote_reader_revision(health):
             and reader.get('model') == 'large-v3' and reader.get('loaded_from') == 'snapshot'):
         return revision
     return None
+
+
+def remote_labels(directory, audio, device, track, runtime, revision):
+    valid = (str(device).startswith('cloud-') and _hex64(audio) and _hex64(runtime)
+             and isinstance(revision, str) and len(revision) == 40
+             and all(c in '0123456789abcdef' for c in revision)
+             and isinstance(track, str) and track.startswith('0:'))
+    return LanguageUnitCache(directory if valid else None, audio, device, conditions=dict(
+        protocol='full/languages-v1', model='large-v3', task='language-label',
+        parameters='unhinted-no-vad', precision='float16', backend='cuda',
+        revision=revision, runtime=runtime, track=track))

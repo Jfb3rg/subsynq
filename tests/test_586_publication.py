@@ -435,6 +435,14 @@ class Evidence(Base):
 
 
 class Storage(Base):
+    def setUp(self):
+        super().setUp()
+
+
+        self.enterContext(patch('subtitle_paths.MEDIA_ROOTS', tuple(
+            self.root / name for name in ('clip', 'other', 'offline-False', 'offline-True',
+                                          'transcribing', 'deleting', 'restarting', 'cancel_requested'))))
+
     def test_unreachable_storage_waits_while_other_jobs_run(self):
         first = self.claim()
         self.publish()

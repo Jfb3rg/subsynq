@@ -257,7 +257,8 @@ def recover_short_gaps(worker, job, media, models, device, audio, routing, rows,
     stats['excluded'] = [dict(start=g.get('start',g.get('owner_start')), end=g.get('end',g.get('owner_end')),
                               language=g['language'], speaker=speaker(g), reason=g['status']) for g in checks]
     pool = available_readers(worker, device, pool, stats['excluded'], witness=True)
-    chosen = distribute(pool, MAX_CHECKS, stats, risk=lambda g:g.get('native_probability', 0.))
+    chosen = distribute(pool, MAX_CHECKS, stats, risk=lambda g:g.get('native_probability', 0.),
+                        total=routing.get('duration_seconds'))
     supported = [g for g in chosen if 'pair' not in g]
     for index, gap in enumerate(supported):
         if any(row['start'] < gap['end'] and gap['start'] < row['end'] for row in rows):
@@ -405,7 +406,7 @@ def recover_unread_language(worker, job, media, models, device, audio, routing, 
     stats = plan.setdefault('budgets', {})['unread_language'] = {}
     stats['excluded'] = []
     candidates = available_readers(worker, device, candidates, stats['excluded'])
-    for selected in distribute(candidates, MAX_CHECKS, stats, risk=lambda g:g['risk']):
+    for selected in distribute(candidates, MAX_CHECKS, stats, risk=lambda g:g['risk'], total=total):
         a,b,lang = selected['start'], selected['end'], selected['language']
         if any(r['start'] < b and r['end'] > a for r in rows):
             skip_selected(stats, selected, 'already_recovered')
